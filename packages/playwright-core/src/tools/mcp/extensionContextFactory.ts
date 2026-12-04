@@ -27,7 +27,11 @@ const debugLogger = debug('pw:mcp:relay');
 
 export async function createExtensionBrowser(channel: string, executablePath: string | undefined, clientName: string): Promise<playwrightTypes.Browser> {
   // Custom executablePath may target a browser in a different filesystem (e.g. Windows chrome.exe from WSL2), so the local profile path is not meaningful.
-  if (!executablePath) {
+  // A provisioned token lets the extension authenticate the connection itself.
+  // Its on-disk install probe is only a convenience check: macOS TCC can deny
+  // the daemon access to profiles even though the running extension is ready.
+  // Keep the normal missing-install diagnostic for interactive, tokenless use.
+  if (!executablePath && !process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN) {
     const userDataDir = process.env.PWTEST_EXTENSION_USER_DATA_DIR ?? defaultUserDataDirForChannel(channel);
     if (userDataDir && !await isPlaywrightExtensionInstalled(userDataDir))
       throw new Error(`Playwright Extension not found in "${userDataDir}". Install it from ${playwrightExtensionInstallUrl}`);
