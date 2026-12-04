@@ -56,7 +56,28 @@ const resize = defineTabTool({
   },
 });
 
+const setColorScheme = defineTabTool({
+  capability: 'core',
+  schema: {
+    name: 'browser_set_color_scheme',
+    title: 'Set color scheme',
+    description: 'Emulate the prefers-color-scheme media feature for this session (light, dark, or system). Persists across navigations and newly-opened tabs in the session.',
+    inputSchema: z.object({
+      colorScheme: z.enum(['light', 'dark', 'system']).describe('The color scheme to emulate: "light", "dark", or "system" (follow the real OS/browser theme)'),
+    }),
+    type: 'action',
+  },
+
+  handle: async (tab, params, response) => {
+    const colorScheme = params.colorScheme === 'system' ? null : params.colorScheme;
+    response.addCode(`await page.emulateMedia({ colorScheme: ${colorScheme === null ? 'null' : `'${colorScheme}'`} });`);
+    await tab.context.setEmulatedColorScheme(colorScheme);
+    response.addTextResult(`Color scheme set to "${params.colorScheme}".`);
+  },
+});
+
 export default [
   close,
-  resize
+  resize,
+  setColorScheme
 ];

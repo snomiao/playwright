@@ -185,6 +185,42 @@ test('resize', async ({ cli, server }) => {
   expect(output).toContain('480x320');
 });
 
+test('color-scheme', async ({ cli, server }) => {
+  await cli('open', server.PREFIX);
+
+  await cli('color-scheme', 'dark');
+  {
+    const { output } = await cli('eval', `() => matchMedia('(prefers-color-scheme: dark)').matches`);
+    expect(output).toContain('true');
+  }
+
+  await cli('color-scheme', 'light');
+  {
+    const { output } = await cli('eval', `() => matchMedia('(prefers-color-scheme: light)').matches`);
+    expect(output).toContain('true');
+  }
+
+  // persists across a newly opened tab
+  await cli('color-scheme', 'dark');
+  await cli('tab-new');
+  await cli('goto', server.PREFIX);
+  {
+    const { output } = await cli('eval', `() => matchMedia('(prefers-color-scheme: dark)').matches`);
+    expect(output).toContain('true');
+  }
+
+  // system resets to no-override (accepted)
+  const { exitCode } = await cli('color-scheme', 'system');
+  expect(exitCode).toBe(0);
+});
+
+test('color-scheme rejects an invalid value', async ({ cli, server }) => {
+  await cli('open', server.PREFIX);
+  const { exitCode, error } = await cli('color-scheme', 'sepia');
+  expect(exitCode).not.toBe(0);
+  expect(error).toContain('expected one of "light"|"dark"|"system"');
+});
+
 test('snapshot', async ({ cli, server }, testInfo) => {
   {
     const { output } = await cli('open', server.HELLO_WORLD);

@@ -107,6 +107,10 @@ export class Context {
   private _disposables: Disposable[] = [];
 
   private _runningToolName: string | undefined;
+  // Session-level emulated prefers-color-scheme. `undefined` = never set (follow page/context
+  // default); otherwise re-applied to every tab (including ones opened later) so the choice
+  // survives a tab close+reopen. `null` maps to Playwright's 'no-override' (follow the real OS).
+  private _emulatedColorScheme: 'light' | 'dark' | null | undefined;
   private _pendingUnhandledRejections: unknown[] = [];
   private _unhandledRejectionListeners = new Set<(reason: unknown) => void>();
   private _onUnhandledRejection = (reason: unknown) => {
@@ -249,6 +253,18 @@ export class Context {
     if (!this._currentTab)
       this._currentTab = tab;
     this._startPageVideo(page).catch(() => {});
+    // Re-apply the session's emulated color scheme to a freshly-opened tab so the choice
+    // persists across a tab close+reopen (page.emulateMedia is otherwise per-page).
+    if (this._emulatedColorScheme !== undefined)
+      page.emulateMedia({ colorScheme: this._emulatedColorScheme }).catch(() => {});
+  }
+
+  // Set the session-level emulated prefers-color-scheme and apply it to all current tabs.
+  // `colorScheme` is 'light' | 'dark' | null (null = 'no-override', follow the real OS).
+  async setEmulatedColorScheme(colorScheme: 'light' | 'dark' | null): Promise<void> {
+    this._emulatedColorScheme = colorScheme;
+    for (const tab of this._tabs)
+      await tab.page.emulateMedia({ colorScheme });
   }
 
   private _onPageClosed(tab: Tab) {
