@@ -290,7 +290,8 @@ test(`--browser <channel> selects channel-specific userDataDir`, {
   });
 });
 
-test(`bypass connection dialog with token`, async ({ browserWithExtension, startClient, server }) => {
+for (const unreadable of [false, true]) test(`bypass connection dialog with token${unreadable ? ' when profile directory cannot be listed' : ''}`, async ({ browserWithExtension, startClient, server }) => {
+  test.skip(unreadable && process.platform === 'win32', 'POSIX directory permissions');
   const browserContext = await browserWithExtension.launch();
 
   const page = await browserContext.newPage();
@@ -298,22 +299,32 @@ test(`bypass connection dialog with token`, async ({ browserWithExtension, start
   const token = await page.locator('.auth-token-code').textContent();
   const [, value] = token?.split('=') || [];
 
-  const { client } = await startClient({
-    args: [`--extension`],
-    env: {
-      PLAYWRIGHT_MCP_EXTENSION_TOKEN: value,
-      PWTEST_EXTENSION_USER_DATA_DIR: browserWithExtension.userDataDir,
-    },
-  });
+  // Search permission still allows the running browser to open known paths,
+  // while the relay cannot enumerate profiles (the same failed probe as TCC).
+  if (unreadable)
+    await fs.chmod(browserWithExtension.userDataDir, 0o111);
+  try {
 
-  const navigateResponse = await client.callTool({
-    name: 'browser_navigate',
-    arguments: { url: server.HELLO_WORLD },
-  });
+    const { client } = await startClient({
+      args: [`--extension`],
+      env: {
+        PLAYWRIGHT_MCP_EXTENSION_TOKEN: value,
+        PWTEST_EXTENSION_USER_DATA_DIR: browserWithExtension.userDataDir,
+      },
+    });
 
-  expect(await navigateResponse).toHaveResponse({
-    snapshot: expect.stringContaining(`- generic [active] [ref=e1]: Hello, world!`),
-  });
+    const navigateResponse = await client.callTool({
+      name: 'browser_navigate',
+      arguments: { url: server.HELLO_WORLD },
+    });
+
+    expect(await navigateResponse).toHaveResponse({
+      snapshot: expect.stringContaining(`- generic [active] [ref=e1]: Hello, world!`),
+    });
+  } finally {
+    if (unreadable)
+      await fs.chmod(browserWithExtension.userDataDir, 0o700);
+  }
 });
 
 test(`pending connection closed when client disconnects`, async ({ startExtensionClient, server, protocolVersion }) => {
