@@ -56,6 +56,8 @@ playwright-cli dialog-accept
 playwright-cli dialog-accept "confirmation text"
 playwright-cli dialog-dismiss
 playwright-cli resize 1920 1080
+# emulate prefers-color-scheme for the session (persists across navigations and new tabs)
+playwright-cli color-scheme light   # or: dark | system
 playwright-cli close
 ```
 

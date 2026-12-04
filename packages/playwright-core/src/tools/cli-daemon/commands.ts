@@ -470,6 +470,17 @@ const resize = declareCommand({
   toolParams: ({ w: width, h: height }) => ({ width, height }),
 });
 
+const colorScheme = declareCommand({
+  name: 'color-scheme',
+  description: 'Emulate prefers-color-scheme for this session (light|dark|system); persists across navigations and new tabs',
+  category: 'core',
+  args: z.object({
+    scheme: z.enum(['light', 'dark', 'system']).describe('Color scheme to emulate: light, dark, or system (follow the real OS/browser theme)'),
+  }),
+  toolName: 'browser_set_color_scheme',
+  toolParams: ({ scheme }) => ({ colorScheme: scheme }),
+});
+
 const runCode = declareCommand({
   name: 'run-code',
   description: 'Run Playwright code snippet',
@@ -1140,6 +1151,7 @@ const commandsArray: AnyCommandSchema[] = [
   dialogAccept,
   dialogDismiss,
   resize,
+  colorScheme,
   runCode,
   deleteData,
 

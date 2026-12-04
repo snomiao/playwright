@@ -174,6 +174,66 @@ test('browser_resize', async ({ client, server }) => {
   });
 });
 
+test('browser_set_color_scheme', async ({ client, server }) => {
+  await client.callTool({ name: 'browser_navigate', arguments: { url: server.HELLO_WORLD } });
+
+  const matches = async (scheme: string) => {
+    const r = await client.callTool({
+      name: 'browser_evaluate',
+      arguments: { function: `() => matchMedia('(prefers-color-scheme: ${scheme})').matches` },
+    });
+    return (r.content[0] as any).text as string;
+  };
+
+  // dark
+  expect(await client.callTool({
+    name: 'browser_set_color_scheme',
+    arguments: { colorScheme: 'dark' },
+  })).toHaveResponse({
+    code: `await page.emulateMedia({ colorScheme: 'dark' });`,
+  });
+  expect(await matches('dark')).toContain('true');
+
+  // light
+  expect(await client.callTool({
+    name: 'browser_set_color_scheme',
+    arguments: { colorScheme: 'light' },
+  })).toHaveResponse({
+    code: `await page.emulateMedia({ colorScheme: 'light' });`,
+  });
+  expect(await matches('light')).toContain('true');
+  expect(await matches('dark')).toContain('false');
+
+  // system → null (no-override)
+  expect(await client.callTool({
+    name: 'browser_set_color_scheme',
+    arguments: { colorScheme: 'system' },
+  })).toHaveResponse({
+    code: `await page.emulateMedia({ colorScheme: null });`,
+  });
+
+  // invalid value rejected by the enum
+  expect(await client.callTool({
+    name: 'browser_set_color_scheme',
+    arguments: { colorScheme: 'sepia' },
+  })).toHaveResponse({ isError: true });
+});
+
+test('browser_set_color_scheme persists across a reopened tab', async ({ client, server }) => {
+  await client.callTool({ name: 'browser_navigate', arguments: { url: server.HELLO_WORLD } });
+  await client.callTool({ name: 'browser_set_color_scheme', arguments: { colorScheme: 'dark' } });
+
+  // Open a brand-new tab and navigate it — the session color scheme must re-apply.
+  await client.callTool({ name: 'browser_tabs', arguments: { action: 'new' } });
+  await client.callTool({ name: 'browser_navigate', arguments: { url: server.HELLO_WORLD } });
+
+  const r = await client.callTool({
+    name: 'browser_evaluate',
+    arguments: { function: `() => matchMedia('(prefers-color-scheme: dark)').matches` },
+  });
+  expect((r.content[0] as any).text).toContain('true');
+});
+
 test('old locator error message', async ({ client, server }) => {
   server.setContent('/', `
     <button>Button 1</button>
