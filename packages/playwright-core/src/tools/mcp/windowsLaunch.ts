@@ -38,11 +38,10 @@ export function quoteWindowsArg(arg: string): string {
       backslashes++;
       continue;
     }
-    if (ch === '"') {
+    if (ch === '"')
       result += '\\'.repeat(backslashes * 2 + 1) + '"';
-    } else {
+    else
       result += '\\'.repeat(backslashes) + ch;
-    }
     backslashes = 0;
   }
   return result + '\\'.repeat(backslashes * 2) + '"';

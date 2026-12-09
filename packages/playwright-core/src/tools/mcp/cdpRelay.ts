@@ -28,7 +28,6 @@
 
 import { spawn } from 'child_process';
 import { BridgeAttempt } from './bridgeAttempt';
-import { launchOutsideJob, shouldLaunchOutsideJob } from './windowsLaunch';
 import http from 'http';
 import os from 'os';
 import path from 'path';
@@ -52,6 +51,7 @@ import { addressToString } from '../utils/mcp/http';
 import { logUnhandledError } from './log';
 import { ExtensionProtocolV1 } from './cdpRelayV1';
 import { ExtensionProtocolV2 } from './cdpRelayV2';
+import { launchOutsideJob, shouldLaunchOutsideJob } from './windowsLaunch';
 import * as protocol from './protocol';
 
 import type websocket from 'ws';
