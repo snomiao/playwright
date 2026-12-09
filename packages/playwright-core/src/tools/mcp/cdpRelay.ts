@@ -51,6 +51,7 @@ import { addressToString } from '../utils/mcp/http';
 import { logUnhandledError } from './log';
 import { ExtensionProtocolV1 } from './cdpRelayV1';
 import { ExtensionProtocolV2 } from './cdpRelayV2';
+import { launchOutsideJob, shouldLaunchOutsideJob } from './windowsLaunch';
 import * as protocol from './protocol';
 
 import type websocket from 'ws';
@@ -220,13 +221,26 @@ export class CDPRelayServer {
     if (os.platform() === 'linux' && channel === 'chromium')
       args.push('--no-sandbox');
     args.push(href);
-    const launcher = spawn(executablePath, args, {
-      windowsHide: true,
-      detached: true,
-      shell: false,
-      stdio: 'ignore',
+    const spawnBrowser = () => {
+      const launcher = spawn(executablePath, args, {
+        windowsHide: true,
+        detached: true,
+        shell: false,
+        stdio: 'ignore',
+      });
+      launcher.on('error', () => this._attempt.record('launch-failed'));
+    };
+    if (!shouldLaunchOutsideJob()) {
+      spawnBrowser();
+      return;
+    }
+    // A supervisor's Job Object would otherwise own the browser and close it on restart.
+    void launchOutsideJob(executablePath, args).then(pid => {
+      if (pid !== undefined)
+        return;
+      debugLogger('Launch outside the job failed, falling back to a plain spawn');
+      spawnBrowser();
     });
-    launcher.on('error', () => this._attempt.record('launch-failed'));
   }
 
   stop(): void {
