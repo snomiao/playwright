@@ -22,6 +22,7 @@ import cookies from './cookies';
 import devtools from './devtools';
 import dialogs from './dialogs';
 import evaluate from './evaluate';
+import fetchTool from './fetch';
 import files from './files';
 import form from './form';
 import keyboard from './keyboard';
@@ -52,6 +53,7 @@ export const browserTools: Tool<any>[] = [
   ...devtools,
   ...dialogs,
   ...evaluate,
+  ...fetchTool,
   ...files,
   ...form,
   ...keyboard,
