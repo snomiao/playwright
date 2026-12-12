@@ -820,6 +820,21 @@ const pdfSave = declareCommand({
   toolParams: ({ filename }) => ({ filename }),
 });
 
+const fetchUrl = declareCommand({
+  name: 'fetch',
+  description: 'Fetch a URL inside the page\'s browser context (the profile\'s cookies are used by the host, never exposed to the caller) and save the response body to a file',
+  category: 'export',
+  args: z.object({
+    url: z.string().describe('The URL to fetch. Same-origin as an open tab unless the host allows any origin.'),
+  }),
+  options: z.object({
+    filename: z.string().optional().describe('File name to save the response body to. Defaults to the Content-Disposition name, else the URL path\'s last segment.'),
+    ['any-origin']: z.boolean().optional().describe('Allow fetching a URL that is not the origin of any open tab. Off by default (same-origin only).'),
+  }),
+  toolName: 'browser_fetch',
+  toolParams: ({ url, filename, ['any-origin']: anyOrigin }) => ({ url, filename, anyOrigin }),
+});
+
 // DevTools
 
 const consoleList = declareCommand({
@@ -1162,6 +1177,7 @@ const commandsArray: AnyCommandSchema[] = [
   // export category
   screenshot,
   pdfSave,
+  fetchUrl,
 
   // tabs category
   tabList,
