@@ -18,6 +18,8 @@
 // the element has to be what the snapshot has shown when the command first uses it (hasAriaRef). From then on it may change: often
 // the command itself changes it. `aria-ref=:e5` only looks, and `aria-ref=e5` is the element whatever has become of it.
 
+import type * as playwright from '../../..';
+
 let lastCommand = 0;
 
 export function newCommand(): string {
@@ -35,4 +37,10 @@ export function scriptFor(command: string, code: string): string {
 
 export function withoutCommand(text: string): string {
   return text.replace(/(aria-ref\s*=)\d*:/g, '$1');
+}
+
+// For what the page keeps by its selector until a later command.
+export function forAnyCommand(page: playwright.Page, locator: playwright.Locator): playwright.Locator {
+  // eslint-disable-next-line no-restricted-syntax -- there is no other way to get at the selector.
+  return page.locator(withoutCommand((locator as any)._selector));
 }

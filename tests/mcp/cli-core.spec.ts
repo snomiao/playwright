@@ -425,7 +425,7 @@ test('a command may change the element that it uses', async ({ cli, server }) =>
   server.setContent('/', `
     <button onclick="this.textContent = this.textContent === 'Play' ? 'Pause' : 'Play'">Play</button>
     <h2 contenteditable onkeydown="if (event.key === 'Enter') { event.preventDefault(); document.title = this.textContent; }">Untitled</h2>
-    <div role="button" draggable="true" ondragstart="document.querySelector('#bin').textContent = 'Drop it here'">Card</div>
+    <div role="button" draggable="true" onmousedown="document.querySelector('#bin').textContent = 'Drop it here'">Card</div>
     <div role="button" id="bin" ondragover="event.preventDefault()" ondrop="document.title = 'dropped'">Bin</div>
   `, 'text/html');
   const { snapshot } = await cli('open', server.PREFIX);
