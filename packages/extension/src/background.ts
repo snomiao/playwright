@@ -18,7 +18,7 @@
 import { RelayConnection, debugLog } from './relayConnection';
 import { PendingConnections } from './pendingConnection';
 import { ConnectedTabGroup, cleanupStalePlaywrightGroups, isNonDebuggableUrl } from './connectedTabGroup';
-import { OwnedTabs, currentId, rechParams, tabBehind } from './ownedTabs';
+import { OwnedTabs, rechParams, tabBehind } from './ownedTabs';
 
 type PageMessage = {
   type: 'connectionRequested';
@@ -53,8 +53,10 @@ export class PlaywrightExtension {
   // rechrome: this starts with the first connection. The worker now also starts for tab events and
   // alarms, and the cleanup ungroups every green group, the user's own included.
   private _cleanupPromise: Promise<void> | undefined;
+  // rechrome: the tabs of clients that are just connecting: the connect page, and the tab picked in it.
+  private _connecting = new Set<number[]>();
   // rechrome: the tabs rech opened. Closes those of lost sessions.
-  private _ownedTabs = new OwnedTabs();
+  private _ownedTabs = new OwnedTabs(tabId => [...this._connecting].flat().includes(tabId) || [...this._activeGroups].some(group => group.holds(tabId)));
 
   constructor() {
     chrome.runtime.onMessage.addListener(this._onMessage.bind(this));
@@ -132,6 +134,8 @@ export class PlaywrightExtension {
 
   private async _connectTab(selectorTabId: number, tab: chrome.tabs.Tab & { id: number }, clientName: string | undefined, connectUrl: string | undefined, pickedByUser: boolean): Promise<void> {
     const { session, task } = rechParams(connectUrl);
+    const connecting = [selectorTabId, tab.id];
+    this._connecting.add(connecting);
     try {
       // Stale-group cleanup is best-effort. A Chrome tabGroups API call can remain pending
       // after a daemon/restart storm; never let it block all future connection messages.
@@ -181,6 +185,8 @@ export class PlaywrightExtension {
     } catch (error: any) {
       debugLog(`Failed to connect tab ${tab.id}:`, error.message);
       throw error;
+    } finally {
+      this._connecting.delete(connecting);
     }
   }
 
@@ -201,7 +207,6 @@ export class PlaywrightExtension {
   // rechrome: `rech session leftovers` opened this page. It gets no tab to drive, only answers.
   private async _listLeftovers(connection: RelayConnection, selectorTabId: number): Promise<void> {
     const behind = await tabBehind(selectorTabId);
-    const connected = () => new Set([...this._activeGroups].flatMap(group => group.connectedTabIds()));
     connection.onclose = async () => {
       // The user gets back the tab they had in front; Chrome would show the one next to this page.
       if (behind !== undefined && (await chrome.tabs.get(selectorTabId).catch(() => undefined))?.active)
@@ -211,16 +216,7 @@ export class PlaywrightExtension {
     connection.oncommand = async (method, { close }: { close?: number[] | 'all' }) => {
       if (method !== 'rechrome.leftovers')
         throw new Error(`Unknown method: ${method}`);
-      const live = connected();
-      const tabs = await this._ownedTabs.leftovers(tabId => live.has(tabId), selectorTabId, behind);
-      if (!close)
-        return { tabs };
-      const asked = close === 'all' ? tabs : tabs.filter(tab => close.includes(tab.id));
-      // With "all", nobody looked at the list first: a tab the user has in front, or in DevTools, stays.
-      const picked = close === 'all' ? asked.filter(tab => !tab.inUse) : asked;
-      const report = await this._ownedTabs.close(picked.map(tab => tab.id), { attached: () => false });
-      const open = new Set((await chrome.tabs.query({})).map(tab => tab.id));
-      return { tabs: asked.map(tab => ({ ...tab, closed: !open.has(currentId(tab.id)) })), report: { ...report, visible: asked.length - picked.length } };
+      return await this._ownedTabs.leftovers(selectorTabId, behind, close);
     };
     connection.didInitialize([{ version: chrome.runtime.getManifest().version, leftovers: true }]);
   }

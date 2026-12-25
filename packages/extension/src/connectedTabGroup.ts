@@ -97,12 +97,14 @@ export class ConnectedTabGroup {
   private _onTabRemovedListener: (tabId: number) => void;
   private _onPageOpenedTabListener: (details: { sourceTabId: number, tabId: number }) => void;
   private _groupTitle: string;
+  private _selectedTabIds: Set<number>;
 
   onclose?: () => void;
 
   constructor(connection: RelayConnection, selectedTabs: chrome.tabs.Tab[], clientName?: string, readonly owner?: GroupOwner, options: { pickedByUser?: boolean, tookBack?: boolean } = {}) {
     this._connection = connection;
     this._groupTitle = groupTitle(clientName, selectedTabs[0].url);
+    this._selectedTabIds = new Set(selectedTabs.map(tab => tab.id!));
     this._connection.onclose = () => this._onConnectionClose();
     this._connection.ontabcreated = (tabId: number) => this._recordTab(tabId);
     this._connection.ontabattached = (tabId: number) => this._onTabAttached(tabId);
@@ -171,6 +173,11 @@ export class ConnectedTabGroup {
 
   connectedTabIds(): number[] {
     return [...this._groupTabIds];
+  }
+
+  // Whether this client has the tab. Unlike connectedTabIds(), from the start: attaching and grouping take a moment.
+  holds(tabId: number): boolean {
+    return this._selectedTabIds.has(tabId) || this._groupTabIds.has(tabId) || this._connection.attachedTabs.has(tabId);
   }
 
   close(reason: string): void {
