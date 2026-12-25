@@ -34,11 +34,14 @@ async function connect() {
 
 for (const method of ['Runtime.evaluate', 'Runtime.callFunctionOn']) {
   test(`${method} that never ends does not make the user's later clicks the client's`, async () => {
-    const { connection, start, later, end } = await connect();
+    const { connection, start, finish, later, end } = await connect();
     expect(connection.isActing).toBe(false);
     await start(method);
     expect(connection.isActing).toBe(true);
     later(7_000);
+    expect(connection.isActing).toBe(false);
+    // The user leaves the page, which ends it.
+    await finish();
     expect(connection.isActing).toBe(false);
     end();
   });

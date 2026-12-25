@@ -74,6 +74,8 @@ export class RelayConnection {
   ontabattached?: (tabId: number) => void;
   ontabdetached?: (tabId: number) => void;
   ontabcreated?: (tabId: number) => void;
+  // rechrome: whether this is the client's own tab group.
+  isOurGroup?: (groupId: number) => boolean;
   // rechrome: commands of our own, `rechrome.*`.
   oncommand?: (method: string, params: any) => Promise<any>;
 
@@ -225,6 +227,10 @@ export class RelayConnection {
         const tab = args[0] as chrome.tabs.Tab;
         // Forward only popups opened by an attached tab; report the opener so cdpRelay
         // can filter / decide. We use the openerTabId for the attached-tab check.
+        // rechrome: Chrome names the tab in front as the opener, but creates the tab in the group of the
+        // page that opened it. In another client's group, it is that client's.
+        if (tab.groupId > -1 && this.isOurGroup && !this.isOurGroup(tab.groupId))
+          return undefined;
         return tab.openerTabId;
       }
       case 'chrome.tabs.onRemoved':
@@ -265,10 +271,11 @@ export class RelayConnection {
       debugLog(`Error handling command ${JSON.stringify(message)}:`, error);
       response.error = error.message;
     } finally {
-      if (finishes)
+      // A script that never settled ends when the user leaves the page. That is not the client's doing.
+      if (finishes) {
         --this._actionsRunning;
-      if (isAction)
         this._lastActionAt = Date.now();
+      }
     }
     this._sendMessage(response);
   }
