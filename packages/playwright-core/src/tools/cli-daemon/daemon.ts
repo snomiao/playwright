@@ -108,12 +108,11 @@ export async function startCliDaemonServer(
             await sendAck();
         } else if (method === 'run') {
           const { toolName, toolParams } = parseCliCommand(params.args);
-          toolParams._meta = { cwd: params.cwd, raw: params.raw || params.json, json: !!params.json };
-          // rechrome: rech's own scripts only read. Not an option in `args`, which a session from before it would refuse.
+          // rechrome: rech's own scripts wait for nothing and say when they only read. Neither is an option in `args`,
+          // which a session from before it would refuse.
+          toolParams._meta = { cwd: params.cwd, raw: params.raw || params.json, json: !!params.json, onlyReads: params.onlyReads };
           if (params.wait)
             toolParams.wait = params.wait;
-          if (params.onlyReads)
-            toolParams._meta.onlyReads = true;
           const response = await backend.callTool(toolName, toolParams, abortController.signal);
           await connection.send({ id, result: formatResult(response) });
         } else if (method === 'wrote') {
