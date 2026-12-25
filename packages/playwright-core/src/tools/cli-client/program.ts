@@ -147,9 +147,16 @@ export async function program(options?: { embedderVersion?: string}) {
       return;
     }
     case 'open': {
-      const { pid } = await startSession(sessionName, registry, clientInfo, args, 'open');
+      const { pid, tookBack } = await startSession(sessionName, registry, clientInfo, args, 'open');
       const newEntry = await registry.loadEntry(clientInfo, sessionName);
       const params = args._.slice(1);
+      // rechrome: the session is back where it was, and nobody asked it to go elsewhere. rech gives
+      // about:blank for a plain `open` and says so with the variable.
+      if (tookBack && (!params.length || process.env.PLAYWRIGHT_MCP_EXTENSION_RESUME)) {
+        const toolText = await runInSessionOrStop(newEntry, clientInfo, { _: ['snapshot'], filename: '<auto>' }, output);
+        output.open(sessionName, pid, toolText);
+        return;
+      }
       // Forward `open`'s navigation options (--wait/--timeout) into the implicit goto
       // so `open <url> --wait none` opens a never-idle page promptly.
       const gotoArgs: MinimistArgs = { _: ['goto', ...(params.length ? params : ['about:blank'])] };

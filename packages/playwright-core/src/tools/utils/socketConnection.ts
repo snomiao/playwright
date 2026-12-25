@@ -34,7 +34,7 @@ export class SocketConnection {
     socket.on('error', e => console.error(`error: ${e.message}`));
   }
 
-  async send(message: { id: number, error?: string, result?: any }) {
+  async send(message: { id: number, error?: string, result?: any } | { method: string, params: any }) {
     await new Promise((resolve, reject) => {
       this._socket.write(`${JSON.stringify(message)}\n`, error => {
         if (error)

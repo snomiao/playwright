@@ -1,0 +1,793 @@
+// Copyright (c) 2026 rechrome contributors.
+// SPDX-License-Identifier: Apache-2.0
+
+// Which tabs rech opened, and closing them once their session is gone (rechrome #184).
+//
+// A tab is rech's when a rech session opened it: the connect page that became the session's tab, a
+// tab the session created, and what its pages opened while it worked in them (popups). Any other tab
+// in a session's group is the user's, and is only ever let go.
+//
+// This lives in the extension because its worker is the one part that is still there when the
+// session process was killed, the daemon was stopped or the connection broke. The list is kept in
+// storage.local: a worker restart loses all memory, and a reload of the extension also empties
+// storage.session.
+//
+// When a session is lost, its tabs stay for a grace period, in a grey group named "closing". The
+// session can take them back by connecting again. The user keeps one by dragging it out of that
+// group, by typing in it or by going to another page in it, and it stays as long as they look at it.
+
+import { debugLog } from './relayConnection';
+
+// What rech says about the session in the connect page's `rech` parameter. Without it (an older
+// rech, or plain Playwright) no tab is recorded, and everything works as it did before.
+export type RechSession = {
+  // The same for every connection of one named rech session, and says nothing about it.
+  session: string;
+  // How long the tabs of a lost session wait for it to come back.
+  graceMs: number;
+  policy: TabPolicy;
+  // The session was closed after it got lost: its old tabs still close, and don't come back.
+  fresh?: boolean;
+};
+
+// rech's RECH_CLOSE_TABS: `auto` keeps Chrome's very last tab off macOS, where closing it quits
+// Chrome; `keep-last` always keeps the session's last tab. Kept tabs show about:blank.
+export type TabPolicy = 'auto' | 'all' | 'keep-last';
+
+type OwnedTab = Omit<RechSession, 'fresh'> & {
+  tabId: number;
+  groupId: number;
+  openedAt: number;
+  // When the session's connection ended. Unset while it is connected.
+  lostAt?: number;
+  // Blanked and kept because it was Chrome's last tab: closed as soon as there is another one.
+  blank?: boolean;
+};
+
+export type CloseReport = { total: number; closed: number; failed: number; visible: number; blanked: boolean };
+export type Leftover = { id: number; url: string; title: string; openedAt?: number; lastUsedAt?: number; inUse: boolean;
+  // Its session was just lost and may still come back for it. If not, the tab closes by itself then.
+  closesAt?: number;
+};
+
+// Why a tab stays open: somebody may be using it, or it isn't ours to close any more.
+type Reason = 'visible' | 'theirs';
+type Outcome = Reason | 'closed' | 'failed' | 'blanked';
+type CloseOptions = {
+  attached: (tabId: number) => boolean;
+  policy?: TabPolicy;
+  skipVisible?: boolean;
+  // Both have a last look at each tab when its turn comes: closing the others took time, and meanwhile its session
+  // may be back, or the user may have turned to it. `ask` may take its time. `check` gets the tab as Chrome sees it
+  // after that, and answers at once.
+  ask?: (tabId: number) => Promise<Reason | undefined>;
+  check?: (tab: chrome.tabs.Tab) => Reason | undefined;
+};
+
+const STORE_KEY = 'rechTabs';
+const ALARM = 'rech-lost-tabs';
+const NO_GROUP = -1;
+const CLOSING_GROUP = { color: 'grey', title: 'closing' } as const;
+// A tab that has to wait (the user is looking at it) is looked at again after this long.
+const RETRY_MS = 30_000;
+// No keyboard or mouse input for this long: nobody is looking at the screen.
+const AWAY_SECONDS = 120;
+// A page load, or a key press, that the session itself started can still land right after it is gone.
+// Behind the name of a session that was closed while its tabs were waiting: nobody comes back for them.
+const LET_GO = ' (closed)';
+const LOAD_SETTLE_MS = 5_000;
+const TYPING_SETTLE_MS = 1_000;
+// How long a page has to answer us. On a busy computer a background tab gets little time, so one that is to
+// be closed as hung, without knowing whether the user typed in it, has longer. A session that takes its tabs
+// back can't wait that long: the connect page gives the worker 10 s.
+const ANSWER_MS = 5_000;
+const PATIENCE_MS = 15_000;
+// How the history says the user went to a page: a search from the address bar, a bookmark. An address
+// typed by hand looks the same as one rech opened.
+const USER_TRANSITIONS = new Set(['address_bar', 'auto_bookmark', 'generated', 'keyword', 'keyword_generated']);
+// The relay gives its connect page this long to connect.
+const CONNECT_MS = 30_000;
+
+export function rechParams(url: string | undefined): { session?: RechSession; task?: string } {
+  try {
+    const value = JSON.parse(new URL(url!).searchParams.get('rech')!);
+    if (typeof value.task === 'string')
+      return { task: value.task };
+    if (typeof value.session !== 'string' || !/^[\w-]{8,64}$/.test(value.session) || !Number.isFinite(value.graceMs) || value.graceMs < 0)
+      return {};
+    const policy = value.policy === 'all' || value.policy === 'keep-last' ? value.policy : 'auto';
+    return { session: { session: value.session, graceMs: value.graceMs, policy, fresh: value.fresh === true } };
+  } catch {
+    return {};
+  }
+}
+
+async function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([promise, new Promise<undefined>(resolve => timer = setTimeout(() => resolve(undefined), ms))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Chrome may give a tab a new id when it discards it. By old id.
+const newIds = new Map<number, number>();
+const currentId = (tabId: number): number => newIds.has(tabId) ? currentId(newIds.get(tabId)!) : tabId;
+
+const getTab = (tabId: number) => chrome.tabs.get(currentId(tabId)).catch(() => undefined);
+const lastUsed = (tab: chrome.tabs.Tab) => (tab as { lastAccessed?: number }).lastAccessed ?? 0;
+
+// Whether a debugger is on the tab: DevTools, another extension, a client on the debugging port.
+const isDebugged = async (tabId: number) => (await chrome.debugger.getTargets()).some(target => target.tabId === tabId && target.attached);
+// Chrome doesn't say which tab a DevTools window belongs to: while there is one, any tab with a debugger may be it.
+const isInDevTools = async (tabId: number) => await isDebugged(tabId) && (await chrome.debugger.getTargets()).some(target => target.url.startsWith('devtools://'));
+
+// Runs a function in the page, out of its own scripts' sight, also while it is still loading. No answers when
+// it can't be asked: an error page, a sleeping tab, a page of Chrome's. Undefined when it doesn't answer in
+// time: it hangs or shows a dialog.
+async function askFrames<T>(tabId: number, func: () => T, allFrames: boolean, ms = ANSWER_MS): Promise<T[] | undefined> {
+  const answers = chrome.scripting.executeScript({ target: { tabId, allFrames }, func, injectImmediately: true }).then(r => r.map(frame => frame.result as T), () => []);
+  return await within(answers, ms);
+}
+
+const askPage = async <T>(tabId: number, func: () => T, ms?: number) => (await askFrames(tabId, func, false, ms))?.[0];
+
+// In a page: remembers when something was last typed, pasted or picked in it. After the session is
+// lost, only the user can do that.
+function watchTyping(): void {
+  const scope = globalThis as { rechTypedAt?: number };
+  if (scope.rechTypedAt !== undefined)
+    return;
+  scope.rechTypedAt = 0;
+  addEventListener('input', event => {
+    if (event.isTrusted)
+      scope.rechTypedAt = Date.now();
+  }, { capture: true, passive: true });
+}
+
+// The tab the user had in front until this one opened in its window.
+export async function tabBehind(tabId: number): Promise<number | undefined> {
+  const tab = await getTab(tabId);
+  const others = tab ? (await chrome.tabs.query({ windowId: tab.windowId })).filter(t => t.id !== tabId && lastUsed(t)) : [];
+  return others.sort((a, b) => lastUsed(b) - lastUsed(a))[0]?.id;
+}
+
+// ─── Closing a tab for good ────────────────────────────────────────────────
+
+async function removeTab(tabId: number, ms: number): Promise<boolean> {
+  await within(chrome.tabs.remove(currentId(tabId)).catch(() => {}), ms);
+  return !await getTab(tabId);
+}
+
+// Runs `action` while the debugger answers the page's dialogs: "leave site?" with yes, any other
+// with cancel, so that no confirm() is agreed to on the user's behalf.
+async function answeringDialogs<T>(tabId: number, attached: boolean, action: () => Promise<T>): Promise<T> {
+  const target = { tabId };
+  const answer = (accept: boolean) => chrome.debugger.sendCommand(target, 'Page.handleJavaScriptDialog', { accept }).catch(() => {});
+  if (!attached) {
+    try {
+      await chrome.debugger.attach(target, '1.3');
+    } catch {
+      return await action(); // A page of Chrome itself: it has no dialogs.
+    }
+    await within(chrome.debugger.sendCommand(target, 'Page.enable').catch(() => {}), 1_000);
+  }
+  const onEvent = (source: chrome.debugger.Debuggee, method: string, params?: any) => {
+    if (source.tabId === tabId && method === 'Page.javascriptDialogOpening')
+      void answer(params?.type === 'beforeunload');
+  };
+  chrome.debugger.onEvent.addListener(onEvent);
+  try {
+    await within(answer(false), 1_000); // One that is open already.
+    return await action();
+  } finally {
+    chrome.debugger.onEvent.removeListener(onEvent);
+    if (!attached)
+      await chrome.debugger.detach(target).catch(() => {});
+  }
+}
+
+// Shows another tab of the window, as Chrome does when its active tab closes.
+async function activateNeighbour(tab: chrome.tabs.Tab): Promise<boolean> {
+  const others = (await chrome.tabs.query({ windowId: tab.windowId })).filter(t => t.id !== tab.id);
+  const next = others.find(t => t.id === tab.openerTabId) ?? others.find(t => t.index > tab.index) ?? others[others.length - 1];
+  if (next?.id === undefined)
+    return false;
+  return !!await chrome.tabs.update(next.id, { active: true }).catch(() => undefined);
+}
+
+// chrome.tabs.remove alone is not enough: a page with unsaved input stays open, and Chrome brings it
+// to the front to ask. A background tab is discarded first, which drops its page without asking and
+// also works on a page that hangs. The only tab of a window can't be discarded, and a tab with a debugger
+// on it must not be: if that one changed the page's size (DevTools' device toolbar does), the discard
+// crashes the whole browser (seen in Chrome 148, not in 159). There the question is answered through the
+// debugger.
+async function closeTab(tabId: number, attached: boolean): Promise<boolean> {
+  const tab = await getTab(tabId);
+  if (!tab)
+    return true;
+  if (!attached && !await isDebugged(tabId) && (!tab.active || await activateNeighbour(tab))) {
+    const discarded = await within(chrome.tabs.discard(tabId).catch(() => undefined), 2_000);
+    // onReplaced says so as well, but maybe later.
+    if (discarded?.id !== undefined && discarded.id !== tabId)
+      newIds.set(tabId, discarded.id);
+    if ((await getTab(tabId))?.discarded !== false && await removeTab(tabId, 2_000))
+      return true;
+  }
+  return await answeringDialogs(currentId(tabId), attached, () => removeTab(tabId, 5_000));
+}
+
+async function blankTab(tabId: number, attached: boolean): Promise<void> {
+  await answeringDialogs(tabId, attached, async () => {
+    await within(chrome.tabs.update(tabId, { url: 'about:blank' }).catch(() => undefined), 2_000);
+  });
+}
+
+// ─── The list ──────────────────────────────────────────────────────────────
+
+export class OwnedTabs {
+  private _tabs = new Map<number, OwnedTab>();
+  // Tabs that were rech's and that the user, or `rech close --keep-tabs`, decided to keep.
+  private _kept = new Set<number>();
+  private _saving: Promise<void> = Promise.resolve();
+  private _timer: ReturnType<typeof setTimeout> | undefined;
+  private _sweeping: Promise<void> | undefined;
+  // Tabs that are closing right now. Their session doesn't get them back.
+  private _going = new Set<number>();
+  private _sweptAt = 0;
+  readonly ready: Promise<void>;
+
+  private _updatedListener = (tabId: number, change: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void this.ready.then(() => this._onTabUpdated(tabId, change, tab));
+  // The user moved on, or another tab opened: a tab that had to wait may go now.
+  private _recheckListener = () => void this.ready.then(() => {
+    if ([...this._tabs.values()].some(t => t.lostAt !== undefined && Date.now() >= t.lostAt + t.graceMs))
+      this._wake(1_000);
+  });
+
+  // `_isConnected` says whether a client has a tab, or is about to get it, and `_isComingBack` whether a lost session
+  // is just connecting.
+  // Listeners must be added while the worker's script runs, or the event that woke it is lost.
+  constructor(private _isConnected: (tabId: number) => boolean, private _isComingBack: (session: string) => boolean = () => false) {
+    chrome.alarms.onAlarm.addListener(alarm => {
+      if (alarm.name === ALARM)
+        void this._sweep();
+    });
+    // Tab ids mean nothing after a browser restart.
+    chrome.runtime.onStartup.addListener(() => void this.ready.then(() => {
+      this._tabs.clear();
+      this._kept.clear();
+      this._save();
+    }));
+    chrome.tabs.onRemoved.addListener(tabId => void this.ready.then(() => this._forget(tabId)));
+    chrome.tabs.onReplaced.addListener((added, removed) => {
+      newIds.set(removed, added);
+      void this.ready.then(() => {
+        const tab = this._tabs.get(removed);
+        if (tab)
+          this._tabs.set(added, { ...tab, tabId: added });
+        if (this._kept.has(removed))
+          this._kept.add(added);
+        if (this._going.has(removed))
+          this._going.add(added);
+        this._forget(removed);
+      });
+    });
+    this._listen(true);
+    this.ready = this._load().catch(error => debugLog('Error reading the tab list:', error)).then(() => this._listen(!!this._tabs.size));
+  }
+
+  // Chrome wakes the worker for these events whenever the user does something with any tab, so they are
+  // off while there is no tab to look after.
+  private _listen(on: boolean): void {
+    const method = on ? 'addListener' : 'removeListener';
+    chrome.tabs.onUpdated[method](this._updatedListener);
+    chrome.tabs.onActivated[method](this._recheckListener);
+    chrome.tabs.onCreated[method](this._recheckListener);
+  }
+
+  // A worker that starts has no connection yet, so every recorded session is lost.
+  private async _load(): Promise<void> {
+    const stored = (await chrome.storage.local.get(STORE_KEY))[STORE_KEY] as { tabs?: OwnedTab[], kept?: number[] } | undefined;
+    const now = Date.now();
+    const lost: OwnedTab[] = [];
+    for (const record of stored?.tabs ?? []) {
+      const tab = await getTab(record.tabId);
+      if (!tab)
+        continue;
+      // In another group, or in none: the user took it while the worker was away.
+      if (tab.groupId !== record.groupId) {
+        this._kept.add(record.tabId);
+        continue;
+      }
+      if (record.lostAt === undefined)
+        lost.push(record);
+      this._tabs.set(record.tabId, { ...record, lostAt: record.lostAt ?? now });
+    }
+    for (const tabId of stored?.kept ?? []) {
+      if (await getTab(tabId))
+        this._kept.add(tabId);
+    }
+    if (!stored?.tabs?.length)
+      return;
+    this._save();
+    this._schedule();
+    void this._startWaiting(lost);
+  }
+
+  private _save(): void {
+    this._listen(!!this._tabs.size);
+    const value = { tabs: [...this._tabs.values()], kept: [...this._kept] };
+    this._saving = this._saving.then(() => chrome.storage.local.set({ [STORE_KEY]: value })).catch(error => debugLog('Error saving the tab list:', error));
+  }
+
+  private _forget(tabId: number): void {
+    if (this._tabs.delete(tabId) || this._kept.delete(tabId))
+      this._save();
+  }
+
+  // ─── Used by a connected session ─────────────────────────────────────────
+
+  add(tabId: number, { session, graceMs, policy }: RechSession): void {
+    const known = this._tabs.get(tabId);
+    this._kept.delete(tabId);
+    this._tabs.set(tabId, { session, graceMs, policy, tabId, groupId: known?.groupId ?? NO_GROUP, openedAt: known?.openedAt ?? Date.now() });
+    this._save();
+    this._schedule();
+  }
+
+  setGroup(tabId: number, groupId: number): void {
+    const tab = this._tabs.get(tabId);
+    if (!tab || tab.groupId === groupId)
+      return;
+    tab.groupId = groupId;
+    this._save();
+  }
+
+  // The tab is the user's: it is never closed, nor listed as left behind.
+  keep(tabId: number): void {
+    this._tabs.delete(tabId);
+    this._kept.add(tabId);
+    this._save();
+  }
+
+  has(tabId: number): boolean {
+    return this._tabs.has(tabId);
+  }
+
+  isWaiting(tabId: number): boolean {
+    return this._tabs.get(tabId)?.lostAt !== undefined;
+  }
+
+  ofSession(session: string): number[] {
+    return [...this._tabs.values()].filter(t => t.session === session).map(t => t.tabId);
+  }
+
+  // The session's connection ended without `rech close`: its tabs start waiting. Only `own`, the ones this connection
+  // had: the relay refuses a second connection of a session, and the first one goes on.
+  // `groupId`: the session's group. A popup that Chrome had just created in it may not be recorded there yet, and would
+  // look like one the user put somewhere.
+  async lost(session: string, own: Iterable<number>, groupId?: number): Promise<void> {
+    await this.ready;
+    const ids = new Set([...own].map(currentId));
+    const tabs = [...this._tabs.values()].filter(t => t.session === session && t.lostAt === undefined && ids.has(t.tabId));
+    for (const tab of tabs)
+      tab.lostAt = Date.now();
+    await Promise.all(tabs.filter(t => t.groupId === NO_GROUP).map(async record => {
+      if (groupId !== undefined && (await getTab(record.tabId))?.groupId === groupId)
+        record.groupId = groupId;
+    }));
+    this._save();
+    this._schedule();
+    await this._startWaiting(tabs);
+  }
+
+  // The connection ended while Chrome was putting this tab into its group. That looks like the user's doing.
+  async lostWhileGrouping(tabId: number, session: RechSession, groupId: number): Promise<void> {
+    const tab = await getTab(tabId);
+    // It may be back in the session by now, or really be the user's.
+    if (!tab || tab.pinned || tab.groupId !== groupId || this._tabs.has(tab.id!) && !this.isWaiting(tab.id!))
+      return;
+    if (!this._tabs.has(tab.id!))
+      this.add(tab.id!, session);
+    const record = this._tabs.get(tab.id!)!;
+    record.lostAt ??= Date.now();
+    record.groupId = groupId;
+    this._save();
+    this._schedule();
+    await this._startWaiting([record]);
+  }
+
+  // The session was closed while its tabs were waiting. They close when their time is up, whatever a new session of
+  // the same name does.
+  async letGo(session: string): Promise<void> {
+    await this.ready;
+    for (const tab of this._tabs.values()) {
+      if (tab.session === session && tab.lostAt !== undefined)
+        tab.session = `${session}${LET_GO}`;
+    }
+    this._save();
+  }
+
+  // A lost session is back: its tabs that still answer, the last used first. One that the user typed in is
+  // theirs. One that hangs, sleeps or shows a dialog would block the new connection: its time is up.
+  async takeBack(session: string): Promise<(chrome.tabs.Tab & { id: number })[]> {
+    await this.ready;
+    // In one go, as _closeOne() does it: a tab either comes back or closes.
+    const lost = [...this._tabs.values()].filter(t => t.session === session && t.lostAt !== undefined && !this._going.has(t.tabId)).map(t => ({ ...t }));
+    for (const { tabId } of lost) {
+      const record = this._tabs.get(tabId)!;
+      delete record.lostAt;
+      delete record.blank;
+    }
+    this._save();
+    const back: (chrome.tabs.Tab & { id: number })[] = [];
+    await Promise.all(lost.map(async lostTab => {
+      const tab = await getTab(lostTab.tabId);
+      const [answers, typedIn] = tab && !tab.discarded ? await Promise.all([askPage(lostTab.tabId, () => true), this._wasTypedIn(lostTab.tabId, lostTab.lostAt!, ANSWER_MS)]) : [];
+      const record = this._tabs.get(lostTab.tabId);
+      if (answers && typedIn)
+        await this._handOver(lostTab.tabId);
+      else if (answers)
+        back.push({ ...tab!, id: tab!.id! });
+      else if (record)
+        Object.assign(record, { lostAt: lostTab.lostAt, graceMs: 0 });
+    }));
+    this._save();
+    void this._sweep();
+    await this._releaseOthers(lost.map(t => t.groupId));
+    return back.sort((a, b) => lastUsed(b) - lastUsed(a));
+  }
+
+  async close(tabIds: number[], options: CloseOptions): Promise<CloseReport> {
+    return reportOf(await this._closeTabs(tabIds, options));
+  }
+
+  private async _closeTabs(tabIds: number[], options: CloseOptions): Promise<Map<number, Outcome>> {
+    const outcomes = new Map<number, Outcome>();
+    // Background tabs first, so that no window shows one tab after the other.
+    const tabs = await Promise.all(tabIds.map(async id => ({ id, active: !!(await getTab(id))?.active })));
+    tabs.sort((a, b) => Number(a.active) - Number(b.active));
+    for (const { id } of tabs)
+      outcomes.set(id, await this._closeOne(id, tabIds, options));
+    // One that took longer may be gone by now.
+    for (const [id, outcome] of outcomes) {
+      if (outcome === 'failed' && !await getTab(id))
+        outcomes.set(id, 'closed');
+    }
+    return outcomes;
+  }
+
+  private async _closeOne(id: number, all: number[], options: CloseOptions): Promise<Outcome> {
+    if (options.skipVisible && await this._isVisible(currentId(id)))
+      return 'visible';
+    const reason = await options.ask?.(id);
+    if (reason)
+      return reason;
+    const policy = options.policy ?? this._tabs.get(currentId(id))?.policy ?? 'auto';
+    const mustStay = await this._mustStay(currentId(id), all, policy);
+    const tab = await getTab(id);
+    if (!tab)
+      return 'closed';
+    // From here until it is marked as closing in one go: whatever happened before counts, and a session that comes
+    // back after that doesn't get it.
+    const tabId = tab.id!;
+    const stays = this._kept.has(tabId) || this._going.has(tabId) ? 'theirs' : options.check?.(tab);
+    if (stays)
+      return stays;
+    this._going.add(tabId);
+    try {
+      if (mustStay) {
+        await blankTab(tabId, options.attached(tabId));
+        const record = this._tabs.get(tabId);
+        if (policy === 'keep-last')
+          this.keep(tabId);
+        else if (record)
+          record.blank = true;
+        this._save();
+        return 'blanked';
+      }
+      if (!await closeTab(tabId, options.attached(tabId)))
+        return 'failed';
+      this._forget(tabId);
+      return 'closed';
+    } finally {
+      this._going.delete(tabId);
+      this._going.delete(currentId(tabId));
+    }
+  }
+
+  // Whether no session has the tab and the user didn't take it over, by pinning it or putting it in a group.
+  // `closingGroups` are those a restart of Chrome brought back.
+  // Until when a lost session can still come back for this tab.
+  private _waitsUntil(tabId: number): number | undefined {
+    const record = this._tabs.get(tabId);
+    const until = record?.lostAt === undefined || record.session.endsWith(LET_GO) ? 0 : record.lostAt + record.graceMs;
+    return until > Date.now() ? until : undefined;
+  }
+
+  private _isNobodys(tab: chrome.tabs.Tab, closingGroups?: Set<number>): boolean {
+    const tabId = tab.id!;
+    if (tab.pinned || this._kept.has(tabId) || this._going.has(tabId) || this._isConnected(tabId))
+      return false;
+    const record = this._tabs.get(tabId);
+    if (record)
+      return record.lostAt !== undefined && tab.groupId === record.groupId && !this._isComingBack(record.session);
+    return tab.groupId === NO_GROUP || !!closingGroups?.has(tab.groupId);
+  }
+
+  // ─── Lost sessions ───────────────────────────────────────────────────────
+
+  private _onTabUpdated(tabId: number, change: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab): void {
+    const record = this._tabs.get(tabId);
+    if (record?.lostAt === undefined)
+      return;
+    // Dragged out of the "closing" group, or pinned: the user keeps it.
+    if (change.groupId !== undefined && change.groupId !== record.groupId)
+      this.keep(tabId);
+    // No session is there to load another page, so with the user in front of it, it was the user.
+    else if (change.url !== undefined && !record.blank && tab.active && Date.now() > record.lostAt + LOAD_SETTLE_MS)
+      void this._isLookedAt(tabId).then(async looking => looking && await this._handOver(tabId));
+    else if (change.url !== undefined && record.blank && change.url !== 'about:blank')
+      void this._handOver(tabId);
+    else if (change.status === 'complete')
+      void askFrames(tabId, watchTyping, true);
+  }
+
+  private async _handOver(tabId: number): Promise<void> {
+    this.keep(tabId);
+    await chrome.tabs.ungroup(tabId).catch(() => {});
+  }
+
+  private async _startWaiting(tabs: OwnedTab[]): Promise<void> {
+    await Promise.all([
+      ...tabs.map(t => askFrames(t.tabId, watchTyping, true)),
+      ...[...new Set(tabs.map(t => t.groupId))].filter(groupId => groupId !== NO_GROUP)
+          .map(groupId => chrome.tabGroups.update(groupId, { ...CLOSING_GROUP }).catch(() => {})),
+    ]);
+    await this._releaseOthers(tabs.map(t => t.groupId));
+  }
+
+  // A tab of the user's in a "closing" group is not closing.
+  private async _releaseOthers(groupIds: number[]): Promise<void> {
+    for (const groupId of new Set(groupIds)) {
+      const tabs = groupId === NO_GROUP ? [] : await chrome.tabs.query({ groupId });
+      const others = tabs.map(t => t.id!).filter(tabId => !this._tabs.has(tabId));
+      if (others.length)
+        await chrome.tabs.ungroup(others).catch(() => {});
+    }
+  }
+
+  // By the user, since the session was lost. Undefined when the page doesn't say in time. The page itself is
+  // also asked alone, because one frame that hangs holds up the answer of all.
+  private async _wasTypedIn(tabId: number, lostAt: number, ms: number): Promise<boolean | undefined> {
+    const typedAt = () => (globalThis as { rechTypedAt?: number }).rechTypedAt ?? 0;
+    const [page, frames] = await Promise.all([false, true].map(allFrames => askFrames(tabId, typedAt, allFrames, ms)));
+    if (page || frames)
+      return [...page ?? [], ...frames ?? []].some(at => at > lostAt + TYPING_SETTLE_MS);
+  }
+
+  // The same, and the tab is the user's then, unless its session got it back meanwhile.
+  private async _tookOverByTyping(tabId: number, lostAt: number, ms: number): Promise<boolean | undefined> {
+    const typedIn = await this._wasTypedIn(tabId, lostAt, ms);
+    if (typedIn && this._tabs.get(tabId)?.lostAt !== undefined)
+      await this._handOver(tabId);
+    return typedIn;
+  }
+
+  private _schedule(): void {
+    const tabs = [...this._tabs.values()];
+    const waiting = tabs.filter(t => t.lostAt !== undefined && !t.blank);
+    clearTimeout(this._timer);
+    if (!waiting.length) {
+      // While a session is connected, this only matters if Chrome stops the worker: started again, the
+      // worker finds the session lost.
+      if (tabs.some(t => t.lostAt === undefined))
+        void chrome.alarms.create(ALARM, { delayInMinutes: 1 });
+      else
+        void chrome.alarms.clear(ALARM);
+      return;
+    }
+    // What the last sweep saw and left open had a reason to stay, so it waits for the next round.
+    const next = Math.min(...waiting.map(t => t.lostAt! + t.graceMs).map(due => due > this._sweptAt ? due : this._sweptAt + RETRY_MS));
+    this._wake(Math.max(next - Date.now(), 0));
+  }
+
+  // The timer is exact but dies with the worker, which Chrome stops after 30 idle seconds. The alarm
+  // wakes the worker again.
+  private _wake(ms: number): void {
+    // setTimeout can't wait longer than this, and fires at once instead. The sweep then schedules the rest.
+    ms = Math.min(ms, 2 ** 31 - 1);
+    clearTimeout(this._timer);
+    this._timer = setTimeout(() => void this._sweep(), ms);
+    void chrome.alarms.create(ALARM, { when: Date.now() + ms + 500 });
+  }
+
+  private async _sweep(): Promise<void> {
+    await this.ready;
+    this._sweeping ??= (async () => {
+      this._sweptAt = Date.now();
+      const due = [...this._tabs.values()].filter(t => t.lostAt !== undefined && Date.now() >= t.lostAt + t.graceMs);
+      // All at once, because a page that hangs takes the whole time.
+      const hangs = new Set<number>();
+      await Promise.all(due.map(async ({ tabId, lostAt }) => {
+        if (await this._wasTypedIn(tabId, lostAt!, PATIENCE_MS) === undefined)
+          hangs.add(tabId);
+      }));
+      // One session at a time: the keep-last rule is about a session's own tabs.
+      const usedAt = new Map<number, number>();
+      for (const session of new Set(due.map(t => t.session))) {
+        await this.close(due.filter(t => t.session === session).map(t => t.tabId), {
+          attached: () => false,
+          ask: async tabId => {
+            const now = await getTab(tabId);
+            const lostAt = this._tabs.get(tabId)?.lostAt;
+            if (!now || lostAt === undefined)
+              return 'theirs';
+            usedAt.set(now.id!, lastUsed(now));
+            const typedIn = await this._tookOverByTyping(tabId, lostAt, hangs.has(tabId) ? 1_000 : ANSWER_MS);
+            if (typedIn)
+              return 'theirs';
+            // A page that answered before and is silent now gets its next chance later.
+            return typedIn === undefined && !hangs.has(tabId) || await this._isLookedAt(tabId) ? 'visible' : undefined;
+          },
+          check: tab => !this._isNobodys(tab) ? 'theirs' : lastUsed(tab) !== usedAt.get(tab.id!) ? 'visible' : undefined,
+        });
+      }
+      await this._releaseOthers(due.map(t => t.groupId));
+    })().catch(error => debugLog('Error closing the tabs of a lost session:', error)).finally(() => {
+      this._sweeping = undefined;
+      this._schedule();
+    });
+    await this._sweeping;
+  }
+
+  private async _isVisible(tabId: number, ms?: number): Promise<boolean> {
+    const tab = await getTab(tabId);
+    if (!tab?.active || (await chrome.windows.get(tab.windowId).catch(() => undefined))?.state === 'minimized')
+      return false;
+    // Also "hidden" when other windows cover this one. No answer: it is the active tab, so assume it is seen.
+    return await askPage(tabId, () => document.visibilityState, ms) !== 'hidden';
+  }
+
+  private async _isLookedAt(tabId: number): Promise<boolean> {
+    return await isInDevTools(tabId) || await this._isVisible(tabId) && await chrome.idle.queryState(AWAY_SECONDS) === 'active';
+  }
+
+  // Whether closing this tab, the last of `closing`, breaks the policy.
+  private async _mustStay(tabId: number, closing: number[], policy: TabPolicy): Promise<boolean> {
+    if (policy === 'all')
+      return false;
+    if (policy === 'keep-last') {
+      const others = closing.filter(id => currentId(id) !== tabId);
+      return !(await Promise.all(others.map(getTab))).some(tab => !!tab);
+    }
+    if ((await chrome.runtime.getPlatformInfo()).os === 'mac')
+      return false;
+    const windows = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] });
+    return !windows.some(w => w.tabs?.some(t => t.id !== tabId));
+  }
+
+  // ─── Tabs left behind before there was a list ────────────────────────────
+
+  // Tabs that provably came from rech and belong to no session: on the list and lost, or with this
+  // extension's own connect page as the first entry of their history. A tab the session opened as a
+  // second one (`tab-new`) starts at about:blank, like any other, so it can't be told apart.
+  // Reading a tab's history takes the debugger, so this runs only when rech asks for it.
+  // `askingTabId` is rech's page that asks, and `behind` the tab it covers. With `close`, closes them.
+  async leftovers(askingTabId: number, behind: number | undefined, close?: 'all' | number[]): Promise<{ tabs: (Leftover & { closed?: boolean })[], report?: CloseReport }> {
+    await this.ready;
+    // Chrome brings tabs and their groups back after a restart, but the list is empty then.
+    const closingGroups = new Set((await chrome.tabGroups.query(CLOSING_GROUP)).map(group => group.id));
+    const isNobodys = (tab: chrome.tabs.Tab) => this._isNobodys(tab, closingGroups);
+    const look = (tabId: number) => within(this._leftover(tabId, isNobodys, behind), 5_000);
+    const candidates = (await chrome.tabs.query({})).filter(tab => tab.id !== undefined && tab.id !== askingTabId && isNobodys(tab));
+    const usedAtStart = new Map(candidates.map(tab => [tab.id!, lastUsed(tab)]));
+    const tabs: Leftover[] = [];
+    for (let i = 0; i < candidates.length; i += 8)
+      tabs.push(...(await Promise.all(candidates.slice(i, i + 8).map(tab => look(tab.id!)))).filter(tab => !!tab));
+    tabs.sort((a, b) => (a.openedAt ?? 0) - (b.openedAt ?? 0));
+    if (!close)
+      return { tabs };
+
+    // With "all", nobody looked at the list first: a tab whose session may still come back is left alone, and one the
+    // user has in front, or in DevTools, stays. One picked by its number goes even then, but not when the user turned
+    // to it only after the search began.
+    const waits = (tabId: number) => close === 'all' && this._waitsUntil(tabId) !== undefined;
+    const asked = new Map(tabs.filter(tab => close === 'all' ? tab.closesAt === undefined : close.includes(tab.id)).map(tab => [tab.id, tab]));
+    const picked = [...asked.values()].filter(tab => close !== 'all' || !tab.inUse);
+    const usedSince = (tab: chrome.tabs.Tab, before: Leftover) => lastUsed(tab) !== usedAtStart.get(before.id);
+    const outcomes = await this._closeTabs(picked.map(tab => tab.id), {
+      attached: () => false,
+      ask: async tabId => {
+        const now = await look(tabId);
+        if (now === null)
+          return 'theirs';
+        return !now || now.inUse && !asked.get(tabId)!.inUse ? 'visible' : undefined;
+      },
+      check: tab => !isNobodys(tab) || waits(tab.id!) ? 'theirs' : usedSince(tab, picked.find(({ id }) => currentId(id) === tab.id)!) ? 'visible' : undefined,
+    });
+    for (const id of asked.keys()) {
+      if (!outcomes.has(id))
+        outcomes.set(id, 'visible');
+      // By now it is somebody's, so it wasn't left behind.
+      else if (outcomes.get(id) === 'theirs')
+        asked.delete(id);
+    }
+    return { tabs: [...asked.values()].map(tab => ({ ...tab, closed: outcomes.get(tab.id) === 'closed' })), report: reportOf(outcomes) };
+  }
+
+  // What leftovers() says about a tab. Null if rech didn't open it, or if it is somebody's.
+  private async _leftover(id: number, isNobodys: (tab: chrome.tabs.Tab) => boolean, behind: number | undefined): Promise<Leftover | null> {
+    const tab = await getTab(id);
+    if (!tab || !isNobodys(tab))
+      return null;
+    const tabId = tab.id!;
+    const record = this._tabs.get(tabId);
+    const openedAt = record ? record.openedAt : await connectPageTime(tab);
+    if (openedAt === undefined)
+      return null;
+    const [typedIn, inUse] = await Promise.all([
+      record && !tab.discarded ? this._tookOverByTyping(tabId, record.lostAt!, 2_000) : false,
+      isInDevTools(tabId).then(inDevTools => inDevTools || this._isVisible(tabId, 2_000)),
+    ]);
+    if (typedIn)
+      return null;
+    // This extension's own page: its address holds the token, and Chrome may show the address as its title.
+    const own = !!tab.url?.startsWith(chrome.runtime.getURL(''));
+    return {
+      id,
+      url: own ? tab.url!.replace(/[?#].*/, '') : tab.url ?? '',
+      title: own ? '' : tab.title ?? '',
+      openedAt: openedAt || undefined,
+      lastUsedAt: lastUsed(tab) || undefined,
+      // A page that doesn't say whether the user typed in it may be in use.
+      inUse: id === behind || inUse || typedIn === undefined,
+      closesAt: this._waitsUntil(tabId),
+    };
+  }
+}
+
+function reportOf(outcomes: Map<number, Outcome>): CloseReport {
+  const count = (outcome: Outcome) => [...outcomes.values()].filter(o => o === outcome).length;
+  return { total: outcomes.size - count('theirs'), closed: count('closed'), failed: count('failed'), visible: count('visible'), blanked: !!count('blanked') };
+}
+
+// When rech's connect page opened the tab. Undefined if another page did, if the user went on in the tab, or while a
+// client may still connect through the page.
+async function connectPageTime(tab: chrome.tabs.Tab): Promise<number | undefined> {
+  const own = connectTime(tab.url);
+  if (own !== undefined)
+    return Date.now() > own + CONNECT_MS ? own : undefined;
+  if (!tab.url || !/^(https?|file|about|data|blob):/.test(tab.url))
+    return undefined;
+  const target = { tabId: tab.id! };
+  try {
+    await chrome.debugger.attach(target, '1.3');
+  } catch {
+    return undefined;
+  }
+  try {
+    const history: any = await chrome.debugger.sendCommand(target, 'Page.getNavigationHistory');
+    const entries: { url: string, transitionType: string }[] = history?.entries ?? [];
+    return entries.some(entry => USER_TRANSITIONS.has(entry.transitionType)) ? undefined : connectTime(entries[0]?.url);
+  } catch {
+    return undefined;
+  } finally {
+    await chrome.debugger.detach(target).catch(() => {});
+  }
+}
+
+// Only rech's relay names the attempt in its connect page. Plain Playwright uses the same page of the same
+// extension, and its tabs are none of rech's business.
+function connectTime(value: string | undefined): number | undefined {
+  try {
+    const url = new URL(value!);
+    if (url.protocol !== 'chrome-extension:' || url.host !== chrome.runtime.id || url.pathname !== '/connect.html'
+        || !url.searchParams.get('mcpRelayUrl') || !/^[0-9a-f-]{36}$/.test(url.searchParams.get('attempt') ?? ''))
+      return undefined;
+    return Math.max(Number(url.searchParams.get('expires')) - CONNECT_MS, 0) || 0;
+  } catch {
+    return undefined;
+  }
+}

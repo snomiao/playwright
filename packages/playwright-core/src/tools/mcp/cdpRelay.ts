@@ -44,6 +44,7 @@ function defaultChromeUserDataDir(): string {
 import debug from 'debug';
 import ws, { WebSocketServer as wsServer } from 'ws';
 import { ManualPromise } from '@isomorphic/manualPromise';
+import { makeWaitForNextTask } from '@utils/task';
 import { registry } from '../../server/registry/index';
 
 import { playwrightExtensionId } from '../utils/extension';
@@ -75,7 +76,35 @@ type CDPCommand = {
 
 type CDPResponse = CDPMessage;
 
-export class CDPRelayServer {
+// rechrome: what the session process needs from the relay beyond CDP. The extension closes the tabs
+// it opened for the session, and the way its connection ended says why the session did.
+export type ExtensionInfo = { version?: string, graceMs?: number, tookBack?: number };
+export type SessionEnd = { cause: 'command' | 'tab-closed' | 'disconnected' | 'extension-gone' | 'relay-lost', detail: string };
+export interface ExtensionSession {
+  // Undefined for an extension that says nothing about itself (an older one).
+  readonly info: ExtensionInfo | undefined;
+  readonly end: SessionEnd | undefined;
+  endTabs(params: any): Promise<any>;
+}
+
+// The extension closes the connection itself with code 1000 and a reason. Chrome sends 1001 when the
+// extension's worker stops or the extension is reloaded, and nothing (1006) when it quits.
+export function sessionEnd(code: number, reason: string): SessionEnd {
+  // An extension from before rechrome #184 says the same whoever closed the last tab.
+  if (code === 1000 && reason === 'All controlled tabs detached')
+    return { cause: 'tab-closed', detail: 'it has no tab left (this version of the extension does not say why)' };
+  if (code === 1000 && reason === 'User disconnected')
+    return { cause: 'disconnected', detail: 'the user disconnected it in the extension, and keeps its tabs' };
+  if (code === 1000 && /cancelled in Chrome$/.test(reason))
+    return { cause: 'extension-gone', detail: reason };
+  if (code === 1000)
+    return { cause: /by command$|^replaced by /.test(reason) ? 'command' : 'tab-closed', detail: reason || 'the extension closed the connection' };
+  if (code === 1001)
+    return { cause: 'extension-gone', detail: 'the extension was reloaded, turned off or its worker stopped' };
+  return { cause: 'relay-lost', detail: `the connection to Chrome broke (code ${code}): Chrome quit or crashed` };
+}
+
+export class CDPRelayServer implements ExtensionSession {
   private _attempt = new BridgeAttempt();
   private _attemptExpires = 0;
   private _wsHost: string;
@@ -89,6 +118,8 @@ export class CDPRelayServer {
   private _protocolVersion: number;
   private _handler: ExtensionProtocolHandler;
   private _extensionConnectionPromise = new ManualPromise<void>();
+  info: ExtensionInfo | undefined;
+  end: SessionEnd | undefined;
 
   constructor(server: http.Server, browserChannel: string, executablePath?: string) {
     this._wsHost = addressToString(server.address(), { protocol: 'ws' });
@@ -186,6 +217,9 @@ export class CDPRelayServer {
     const token = process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN;
     if (token)
       url.searchParams.set('token', token);
+    // rechrome: which rech session this is, for the extension's list of tabs. JSON, not read here.
+    if (process.env.PLAYWRIGHT_MCP_EXTENSION_SESSION)
+      url.searchParams.set('rech', process.env.PLAYWRIGHT_MCP_EXTENSION_SESSION);
     // Recovery is coordinated by the profile's worker. A stalled client must
     // never reload the extension and disconnect unrelated live clients.
     const href = url.toString();
@@ -227,6 +261,12 @@ export class CDPRelayServer {
       stdio: 'ignore',
     });
     launcher.on('error', () => this._attempt.record('launch-failed'));
+  }
+
+  async endTabs(params: any): Promise<any> {
+    if (!this.info?.version)
+      throw new Error('This extension does not close tabs itself');
+    return await this._extensionConnection!.send('rechrome.endTabs', [params]);
   }
 
   stop(): void {
@@ -300,13 +340,18 @@ export class CDPRelayServer {
     }
     this._attempt.record('ws-accepted');
     this._extensionConnection = new ExtensionConnection(ws);
-    this._extensionConnection.onclose = reason => {
-      debugLogger('Extension WebSocket closed:', reason);
-      this._attempt.record('closed');
-      this._handler.onExtensionDisconnect(reason);
-      this._closeCDPConnection(`Extension disconnected: ${reason}`);
+    this._extensionConnection.onclose = (code, reason) => {
+      debugLogger('Extension WebSocket closed:', code, reason);
+      this.end = sessionEnd(code, reason);
+      this._attempt.record('closed', this.end.cause);
+      this._handler.onExtensionDisconnect(reason || this.end.detail);
+      this._closeCDPConnection(`Extension disconnected: ${reason || code}`);
     };
-    this._extensionConnection.onmessage = (method, params) => this._handler.handleExtensionEvent(method, params);
+    this._extensionConnection.onmessage = (method, params) => {
+      if (method === 'extension.initialized')
+        this.info = (params as ExtensionInfo[])[0];
+      this._handler.handleExtensionEvent(method, params);
+    };
     this._extensionConnectionPromise.resolve();
   }
 
@@ -365,12 +410,17 @@ class ExtensionConnection {
   private _lastId = 0;
 
   onmessage?: <M extends keyof ExtensionEvents>(method: M, params: ExtensionEvents[M]['params']) => void;
-  onclose?: (reason: string) => void;
+  onclose?: (code: number, reason: string) => void;
 
   constructor(ws: WebSocket) {
     this._ws = ws;
-    this._ws.on('message', this._onMessage.bind(this));
-    this._ws.on('close', this._onClose.bind(this));
+    // rechrome: one task per message, as Playwright's own transports do it. The 'ws' module handles messages
+    // that arrive together in one go, and events are passed on at once but answers only after a few promise
+    // steps. So the script contexts of a page that was already loaded overtook its frame tree, Playwright
+    // dropped them, and every script in that page hung.
+    const waitForNextTask = makeWaitForNextTask();
+    this._ws.on('message', event => waitForNextTask(() => this._onMessage(event)));
+    this._ws.on('close', (code, reason) => waitForNextTask(() => this._onClose(code, reason)));
     this._ws.on('error', this._onError.bind(this));
   }
 
@@ -427,10 +477,11 @@ class ExtensionConnection {
     }
   }
 
-  private _onClose(event: websocket.CloseEvent) {
-    debugLogger(`<ws closed> code=${event.code} reason=${event.reason}`);
+  // An EventEmitter listener gets the code and the reason, not a CloseEvent.
+  private _onClose(code: number, reason: Buffer) {
+    debugLogger(`<ws closed> code=${code} reason=${reason}`);
     this._dispose();
-    this.onclose?.(event.reason);
+    this.onclose?.(code, reason.toString());
   }
 
   private _onError(event: websocket.ErrorEvent) {

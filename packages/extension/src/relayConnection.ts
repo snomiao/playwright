@@ -44,6 +44,14 @@ const CHROME_EVENT_METHODS = [
   'chrome.tabs.onRemoved',
 ];
 
+// rechrome: CDP commands after which a page may open a tab: input, scripts and navigation. Chrome lets
+// a page do so for 5 seconds after a click.
+const ACTIONS = /^(Input\.|Runtime\.(evaluate|callFunctionOn)$|Page\.(navigate|navigateToHistoryEntry|reload|handleJavaScriptDialog)$)/;
+const ACTION_WINDOW_MS = 6_000;
+// These are answered when they are done. A script may never be: it waits for a promise of the page. What it is
+// allowed to open, it opens right after it starts.
+const FINISHES = /^(Input|Page)\./;
+
 export class RelayConnection {
   private _ws: WebSocket;
   private _handler: ProtocolHandler;
@@ -54,13 +62,35 @@ export class RelayConnection {
   private _eventListeners: Array<{ remove: () => void }> = [];
   private _closed = false;
   private _keepAliveInterval: ReturnType<typeof setInterval>;
+  // rechrome: tabs the client is closing, to tell them from tabs closed in Chrome.
+  private _removing = new Set<number>();
+  private _actionsRunning = 0;
+  private _lastActionAt = 0;
+  // rechrome: while set, the connection outlives its last tab, so that the answer to "close the
+  // tabs" still gets through.
+  keepOpen = false;
 
   onclose?: () => void;
   ontabattached?: (tabId: number) => void;
   ontabdetached?: (tabId: number) => void;
+  ontabcreated?: (tabId: number) => void;
+  // rechrome: whether this is the client's own tab group.
+  isOurGroup?: (groupId: number) => boolean;
+  // rechrome: commands of our own, `rechrome.*`.
+  oncommand?: (method: string, params: any) => Promise<any>;
+
+  get closed(): boolean {
+    return this._closed;
+  }
 
   get attachedTabs(): ReadonlySet<number> {
     return this._attachedTabs;
+  }
+
+  // rechrome: the client is doing something in its tabs, or just did. A tab that one of them opens now
+  // comes from the client; otherwise the user clicked there.
+  get isActing(): boolean {
+    return this._actionsRunning > 0 || Date.now() < this._lastActionAt + ACTION_WINDOW_MS;
   }
 
   constructor(ws: WebSocket, protocolVersion: number) {
@@ -70,6 +100,8 @@ export class RelayConnection {
       sendMessage: msg => this._sendMessage(msg),
       notifyTabAttached: tabId => this._notifyTabAttached(tabId),
       notifyTabDetached: tabId => this._notifyTabDetached(tabId),
+      notifyTabsRemoving: tabIds => [tabIds].flat().forEach(tabId => this._removing.add(tabId)),
+      notifyTabCreated: tabId => this.ontabcreated?.(tabId),
     };
     this._handler = protocolVersion === 1
       ? new ProtocolV1Handler(context)
@@ -88,8 +120,8 @@ export class RelayConnection {
   // Signals the end of the initial-tab handshake — call after the initial
   // round of `attachTab` invocations. For v2 this sends `extension.initialized`
   // so the relay can unblock Playwright CDP traffic; v1 has no handshake.
-  didInitialize(): void {
-    this._handler.didInitialize();
+  didInitialize(params?: any[]): void {
+    this._handler.didInitialize(params);
   }
 
   close(message: string): void {
@@ -118,10 +150,15 @@ export class RelayConnection {
     });
     this._notifyTabDetached(tabId);
     this._handler.onUserDetachRequest(tabId);
-    this._checkLastTabDetached();
+    this._checkLastTabDetached('its last tab was taken out of the tab group in Chrome');
   }
 
   private _notifyTabAttached(tabId: number): void {
+    // rechrome: the client went away meanwhile.
+    if (this._closed) {
+      chrome.debugger.detach({ tabId }).catch(() => {});
+      return;
+    }
     this._attachedTabs.add(tabId);
     this._hasEverAttached = true;
     this.ontabattached?.(tabId);
@@ -158,9 +195,10 @@ export class RelayConnection {
     this.onclose?.();
   }
 
-  private _checkLastTabDetached(): void {
-    if (this._hasEverAttached && this._attachedTabs.size === 0)
-      this.close('All controlled tabs detached');
+  // `reason` goes to the relay, which has rech log it.
+  private _checkLastTabDetached(reason: string): void {
+    if (this._hasEverAttached && this._attachedTabs.size === 0 && !this.keepOpen)
+      this.close(reason);
   }
 
   // Filters chrome.* events to attached tabs, delegates wire formatting to the
@@ -173,7 +211,9 @@ export class RelayConnection {
     // chrome.debugger.onDetach is the single source of truth for detach bookkeeping.
     if (fullMethod === 'chrome.debugger.onDetach') {
       this._notifyTabDetached(tabId);
-      this._checkLastTabDetached();
+      this._checkLastTabDetached(args[1] === 'canceled_by_user' ? 'debugging was cancelled in Chrome'
+        : this._removing.has(tabId) ? 'its last tab was closed by command'
+          : 'its last tab was closed in Chrome');
     }
   }
 
@@ -187,6 +227,10 @@ export class RelayConnection {
         const tab = args[0] as chrome.tabs.Tab;
         // Forward only popups opened by an attached tab; report the opener so cdpRelay
         // can filter / decide. We use the openerTabId for the attached-tab check.
+        // rechrome: Chrome names the tab in front as the opener, but creates the tab in the group of the
+        // page that opened it. In another client's group, it is that client's.
+        if (tab.groupId > -1 && this.isOurGroup && !this.isOurGroup(tab.groupId))
+          return undefined;
         return tab.openerTabId;
       }
       case 'chrome.tabs.onRemoved':
@@ -212,11 +256,26 @@ export class RelayConnection {
     const response: ProtocolResponse = {
       id: message.id,
     };
+    const isAction = message.method === 'chrome.debugger.sendCommand' && ACTIONS.test(message.params?.[1]);
+    const finishes = isAction && FINISHES.test(message.params?.[1]);
+    if (isAction)
+      this._lastActionAt = Date.now();
+    if (finishes)
+      ++this._actionsRunning;
     try {
-      response.result = await this._handler.handleCommand(message);
+      if (this.oncommand && message.method?.startsWith('rechrome.'))
+        response.result = await this.oncommand(message.method, message.params?.[0] ?? {});
+      else
+        response.result = await this._handler.handleCommand(message);
     } catch (error: any) {
       debugLog(`Error handling command ${JSON.stringify(message)}:`, error);
       response.error = error.message;
+    } finally {
+      // A script that never settled ends when the user leaves the page. That is not the client's doing.
+      if (finishes) {
+        --this._actionsRunning;
+        this._lastActionAt = Date.now();
+      }
     }
     this._sendMessage(response);
   }

@@ -112,7 +112,7 @@ export class Session {
     return false;
   }
 
-  static async startDaemon(clientInfo: ClientInfo, cliArgs: MinimistArgs, mode: 'open' | 'attach'): Promise<{ pid: number | undefined, sessionName: string, endpoint: string | undefined }> {
+  static async startDaemon(clientInfo: ClientInfo, cliArgs: MinimistArgs, mode: 'open' | 'attach'): Promise<{ pid: number | undefined, sessionName: string, endpoint: string | undefined, tookBack: number }> {
     await fs.promises.mkdir(clientInfo.daemonProfilesDir, { recursive: true });
 
     const cliPath = libPath('entry', 'cliDaemon.js');
@@ -166,6 +166,8 @@ export class Session {
     process.on('SIGTERM', onSignal);
 
     let outLog = '';
+    // rechrome: tabs a lost session of this name had left, which the new one drives again.
+    let tookBack = 0;
     const rejectWithPid = (reject: (e: Error) => void, message: string) =>
       reject(Object.assign(new Error(`Daemon pid=${child.pid}: ${message}`), { daemonPid: child.pid }));
     await new Promise<void>((resolve, reject) => {
@@ -180,9 +182,11 @@ export class Session {
           rejectWithPid(reject, error + (errLogContent ? '\n' + errLogContent : ''));
         }
 
-        const successMatch = outLog.match(/### Success\nDaemon listening on (.*)\n<EOF>/);
-        if (successMatch)
+        const successMatch = outLog.match(/### Success\nDaemon listening on (.*)\n(?:Took back (\d+) tab.*\n)?<EOF>/);
+        if (successMatch) {
+          tookBack = Number(successMatch[2] ?? 0);
           resolve();
+        }
       });
       child.on('close', code => {
         if (!signalled) {
@@ -197,7 +201,7 @@ export class Session {
     child.stdout!.destroy();
     child.unref();
 
-    return { pid: child.pid, sessionName, endpoint: cliArgs.endpoint as string | undefined };
+    return { pid: child.pid, sessionName, endpoint: cliArgs.endpoint as string | undefined, tookBack };
   }
 
   private async _stopDaemon(): Promise<void> {
