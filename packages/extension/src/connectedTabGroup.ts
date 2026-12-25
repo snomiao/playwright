@@ -101,6 +101,8 @@ export class ConnectedTabGroup {
   // The tabs this connection put on the list. Another connection of the same session has its own.
   private _recorded = new Set<number>();
   private _closed = false;
+  // One tab at a time: tabs that are attached together would each get a group of their own.
+  private _grouping: Promise<void> = Promise.resolve();
 
   onclose?: () => void;
 
@@ -109,6 +111,7 @@ export class ConnectedTabGroup {
     this._groupTitle = groupTitle(clientName, selectedTabs[0].url);
     this._selectedTabIds = new Set(selectedTabs.map(tab => tab.id!));
     this._connection.onclose = () => this._onConnectionClose();
+    this._connection.isOurGroup = groupId => groupId === this._groupId;
     this._connection.ontabcreated = (tabId: number) => this._recordTab(tabId);
     this._connection.ontabattached = (tabId: number) => this._onTabAttached(tabId);
     this._connection.ontabdetached = (tabId: number) => this._onTabDetached(tabId);
@@ -198,6 +201,9 @@ export class ConnectedTabGroup {
     this.owner.tabs.add(tabId, this.owner.session);
     if (this._groupTabIds.has(tabId))
       this.owner.tabs.setGroup(tabId, this._groupId!);
+    // The client went away while Chrome was creating the tab.
+    if (this._closed)
+      void this.owner.tabs.lost(this.owner.session.session, [tabId], this._groupId ?? undefined);
   }
 
   // A page opened a tab: a popup, or a link with target=_blank. Chrome puts it in the page's own group,
@@ -266,7 +272,7 @@ export class ConnectedTabGroup {
 
   private _onTabAttached(tabId: number): void {
     void this._updateBadge(tabId, CONNECTED_BADGE);
-    void this._addTabToGroup(tabId);
+    this._grouping = this._grouping.then(() => this._addTabToGroup(tabId));
   }
 
   // The debugger detached (drag-out, tab close, or external action). Clear the
@@ -312,9 +318,10 @@ export class ConnectedTabGroup {
   // that arrives concurrently (`_groupId` still null, wasInGroup still false)
   // becomes a harmless no-op rather than taking the drag-out branch.
   private async _addTabToGroup(tabId: number): Promise<void> {
-    if (this._groupTabIds.has(tabId))
+    if (this._closed || this._groupTabIds.has(tabId))
       return;
     try {
+      const isNew = this._groupId === null;
       await this._retryOnDrag(async () => {
         if (this._groupId === null) {
           this._groupId = await chrome.tabs.group({ tabIds: [tabId] });
@@ -329,6 +336,11 @@ export class ConnectedTabGroup {
       }
       this._groupTabIds.add(tabId);
       this.owner?.tabs.setGroup(tabId, this._groupId!);
+      // rechrome: a page may have opened a tab in the group before we knew the group's id.
+      for (const tab of isNew ? await chrome.tabs.query({ groupId: this._groupId! }) : []) {
+        if (!this._closed)
+          this._onTabGroupChanged(tab.id!, tab);
+      }
     } catch (error: any) {
       debugLog('Error adding tab to group:', error);
     }
