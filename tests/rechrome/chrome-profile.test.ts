@@ -5,7 +5,7 @@
 // user's: pinned tabs, or those that Chrome offers to restore after a crash.
 
 import { afterAll, afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { mayLoadWithoutWindow, mayOpenFirstWindow, offersTabs } from '../../packages/playwright-core/src/tools/mcp/chromeProfile';
@@ -92,6 +92,8 @@ test('no first window for a profile in which Chrome may still offer to restore t
     // On macOS, Chrome goes on without a window, and keeps the profile loaded.
     ['loaded after a crash, had a window', 'since', closed(loadedAfter('crash'), 'Crashed', 1), false],
     ['had a window before the crash', 'since', loadedAfter('good', 'good', 'crash'), true],
+    ['loaded after a crash, tabs restored', 'since', { ...CRASHED, sessions: { event_log: [{ type: 0, crashed: true }, { type: 1, window_count: 1 }] } }, false],
+    ['tabs restored before the crash', 'since', { ...CRASHED, sessions: { event_log: [{ type: 0, crashed: false }, { type: 1, window_count: 1 }, { type: 0, crashed: true }] } }, true],
     // Chrome hasn't saved the file since it started.
     ['the last run ended well', 'before', closed(loadedAfter('crash'), 'Normal'), false],
     ['the last run crashed', 'before', loadedAfter('good', 'good'), true],
@@ -119,6 +121,31 @@ test('no first window for a profile in which Chrome may still offer to restore t
     expect(offersTabs(files('since', closed(loadedAfter('good'), 'Crashed', 1), false), 'Profile 1')).toBe(true);
     expect(offersTabs(files('since', closed(loadedAfter('good'), 'Normal'), false), 'Profile 1')).toBe(false);
   }
+});
+
+test('settings that Chrome replaces just then are not taken for those of this run', () => {
+  on('linux');
+  // The run that crashed had begun well. Chrome has been back for some seconds, and saves for the first time.
+  const before = { ...CRASHED, sessions: { event_log: [{ type: 0, crashed: false }] } };
+  const now = { ...CRASHED, sessions: { event_log: [{ type: 0, crashed: false }, { type: 0, crashed: true }] } };
+  const dir = userData({ runs: true, open: ['Profile 1'], profiles: { 'Profile 1': { Preferences: before } } });
+  const file = path.join(dir, 'Profile 1', 'Preferences');
+  utimesSync(file, Date.now() / 1000 - 60, Date.now() / 1000 - 60);
+  const { readFileSync } = fs;
+  let saved = false;
+  fs.readFileSync = ((...args: Parameters<typeof readFileSync>) => {
+    const content = readFileSync(...args);
+    if (!saved && String(content) === JSON.stringify(before)) {
+      saved = true;
+      writeFileSync(`${file}.new`, JSON.stringify(now));
+      utimesSync(`${file}.new`, Date.now() / 1000 + 60, Date.now() / 1000 + 60);
+      renameSync(`${file}.new`, file);
+    }
+    return content;
+  }) as typeof readFileSync;
+  cleanups.push(() => fs.readFileSync = readFileSync);
+  expect([offersTabs(dir, 'Profile 1'), saved]).toEqual([true, true]);
+  expect(offersTabs(dir, 'Profile 1')).toBe(true);
 });
 
 test('a session that names no profile leaves the first window to Chrome', () => {

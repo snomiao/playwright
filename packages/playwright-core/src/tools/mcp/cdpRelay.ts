@@ -229,7 +229,7 @@ export class CDPRelayServer implements ExtensionSession {
     const folder = directory && path.join(userDataDir, directory);
     // If it takes longer, the connect page still has time to connect before the client gives up.
     const signal = AbortSignal.timeout(linkTimeout());
-    const ask = async (more: { started?: boolean, firstWindow?: boolean } = {}): Promise<{ opened?: boolean, closed?: boolean, windowless?: boolean }> => {
+    const ask = async (more: { started?: boolean, firstWindow?: boolean, usersWindow?: boolean } = {}): Promise<{ opened?: boolean, closed?: boolean, windowless?: boolean, start?: boolean }> => {
       const response = await fetch(opener, { method: 'POST', headers: { authorization: `Bearer ${ticket}` }, body: JSON.stringify({ url: url.href, folder, ...more }), signal });
       return await response.json();
     };
@@ -241,32 +241,34 @@ export class CDPRelayServer implements ExtensionSession {
       return await ask({ started: true });
     };
     // After a crash, Chrome offers to restore the tabs in the first window that it opens itself. That one is the user's, as
-    // from Chrome's icon: it stays when the session ends, and with it the offer. The session's tab comes behind it.
+    // from Chrome's icon: it stays when the session ends, and with it the offer. The session's tab comes behind it. Each
+    // start of this kind opens another window, so the daemon lets only one of the sessions do it that come back at once.
     const openUsersWindow = async () => {
-      this._attempt.record('plain-launch');
-      this._startChrome();
-      let answer;
-      do {
-        await new Promise(resolve => setTimeout(resolve, 300));
+      let answer = await ask({ usersWindow: true });
+      if (answer.start) {
+        this._attempt.record('plain-launch');
+        this._startChrome();
+      }
+      while (!answer.opened) {
+        // Without the extension, the connect page comes next. By then, the user's window has to be there.
+        await new Promise(resolve => setTimeout(resolve, 1_000));
         answer = await ask({ started: true });
-      } while (answer.windowless);
+        if (!answer.windowless)
+          break;
+      }
       return answer;
     };
     const open = async () => {
       try {
         let answer = await ask();
-        if (answer.closed) {
-          if (mayLoadWithoutWindow(userDataDir, directory))
-            answer = await load();
-          else if (offersTabs(userDataDir, directory))
-            answer = await openUsersWindow();
-        }
-        if (answer.windowless) {
-          if (mayOpenFirstWindow(userDataDir, directory))
-            answer = await ask({ firstWindow: true });
-          else if (offersTabs(userDataDir, directory))
-            answer = await openUsersWindow();
-        }
+        if (!answer.closed && !answer.windowless)
+          return answer.opened === true;
+        if (answer.closed && mayLoadWithoutWindow(userDataDir, directory))
+          answer = await load();
+        if (answer.windowless && mayOpenFirstWindow(userDataDir, directory))
+          answer = await ask({ firstWindow: true });
+        if (!answer.opened && offersTabs(userDataDir, directory))
+          answer = await openUsersWindow();
         return answer.opened === true;
       } catch (error) {
         debugLogger('No link to the extension:', error);

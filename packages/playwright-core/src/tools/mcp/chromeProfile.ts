@@ -23,42 +23,48 @@ type Settings = { pinned: boolean, atStart: number | undefined, crashed: boolean
 // Chrome makes it at its start. Except on Windows, it is a link to `<host>-<pid>`, and stays behind after a crash.
 const lockOf = (userDataDir: string) => path.join(userDataDir, process.platform === 'win32' ? 'lockfile' : 'SingletonLock');
 
-function readJson(...file: string[]): any {
+// Chrome puts a new file in the place of the old one, maybe right now. So the time has to be that of the file that was read.
+function readJson(...file: string[]): { json: any, savedAt: number } | undefined {
+  let fd: number | undefined;
   try {
-    return JSON.parse(fs.readFileSync(path.join(...file), 'utf8'));
+    fd = fs.openSync(path.join(...file), 'r');
+    return { json: JSON.parse(fs.readFileSync(fd, 'utf8')), savedAt: fs.fstatSync(fd).mtimeMs };
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined)
+      fs.closeSync(fd);
   }
 }
 
 function settingsOf(userDataDir: string, profile: string): Settings | undefined {
-  const preferences = readJson(userDataDir, profile, 'Preferences');
-  if (!preferences)
+  const file = readJson(userDataDir, profile, 'Preferences');
+  if (!file?.json)
     return undefined;
+  const preferences = file.json;
   // On macOS and Windows, Chrome keeps the settings here that it guards against other programs.
-  const guarded = readJson(userDataDir, profile, 'Secure Preferences');
+  const guarded = readJson(userDataDir, profile, 'Secure Preferences')?.json;
   // A profile that is loaded says so, too, until it closes.
   const crashed = preferences.profile?.exit_type === 'Crashed';
   return {
     pinned: !!(guarded?.pinned_tabs ?? preferences.pinned_tabs)?.length,
     atStart: guarded?.session?.restore_on_startup ?? preferences.session?.restore_on_startup,
     crashed,
-    offersTabs: crashed && stillOffersTabs(userDataDir, profile, preferences),
+    offersTabs: crashed && stillOffersTabs(userDataDir, preferences, file.savedAt),
   };
 }
 
 // After a crash, Chrome offers to restore the tabs in the first window that it opens itself. With several profiles, it only
 // asks who is using it at first. So a profile may be loaded, and the offer is still to come.
-function stillOffersTabs(userDataDir: string, profile: string, preferences: any): boolean {
-  const changedAt = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
-  // It takes Chrome some seconds to save this file. Until then, it is from the last run.
-  if (!isRunning(userDataDir) || changedAt(path.join(userDataDir, profile, 'Preferences')) < changedAt(lockOf(userDataDir)))
+function stillOffersTabs(userDataDir: string, preferences: any, savedAt: number): boolean {
+  // It takes Chrome some seconds to save its settings. Until then, they are from the last run.
+  if (!isRunning(userDataDir) || savedAt < (fs.lstatSync(lockOf(userDataDir), { throwIfNoEntry: false })?.mtimeMs ?? 0))
     return true;
-  // Chrome notes when it loads the profile (0), and whether that is after a crash. When its last window closes (2), the
-  // offer has been made.
+  // Chrome notes when it loads the profile (0), and whether that is after a crash. Once it has restored the tabs (1), or
+  // the last window has closed (2), there is nothing left to offer.
   const events: any[] = preferences.sessions?.event_log ?? [];
   const loaded = events.findLastIndex(event => event.type === 0);
-  return events[loaded]?.crashed !== false && !events.slice(loaded).some(event => event.type === 2 && event.window_count > 0);
+  return loaded < 0 || events[loaded].crashed !== false && !events.slice(loaded).some(event => event.type === 1 || event.type === 2 && event.window_count > 0);
 }
 
 const losesNothing = ({ pinned, atStart }: Settings) => !pinned || GO_ON.includes(atStart!);
@@ -77,7 +83,7 @@ function isRunning(userDataDir: string): boolean {
 
 function programOf(pid: number): string {
   const name = `/proc/${pid}/comm`;
-  return fs.existsSync(name) ? fs.readFileSync(name, 'utf8') : execFileSync('/bin/ps', ['-o', 'comm=', '-p', String(pid)], { encoding: 'utf8' });
+  return fs.existsSync(name) ? fs.readFileSync(name, 'utf8') : execFileSync('/bin/ps', ['-o', 'comm=', '-p', String(pid)], { encoding: 'utf8', timeout: 5_000 });
 }
 
 // For a profile that is loaded, but has no window. `profile` is its folder in there. A session that names none may
@@ -98,13 +104,13 @@ export function mayLoadWithoutWindow(userDataDir: string, profile: string | unde
   if (!profile)
     return false;
   const running = isRunning(userDataDir);
-  const open: string[] = readJson(userDataDir, 'Local State')?.profile?.last_active_profiles ?? [];
+  const open: string[] = readJson(userDataDir, 'Local State')?.json?.profile?.last_active_profiles ?? [];
   if (running && open.includes(profile))
     return true;
   const settings = settingsOf(userDataDir, profile);
   if (!settings || settings.crashed || !losesNothing(settings))
     return false;
-  // Without a window, Chrome would quit again at once, except on macOS. What other profiles had open doesn't matter: a
-  // start for one profile never brings back their windows, not even with the connect page.
+  // Without a window, Chrome would quit again at once, except on macOS. What other profiles had open doesn't matter: this
+  // brings back none of their windows.
   return running || process.platform === 'darwin';
 }

@@ -17,7 +17,7 @@ afterAll(() => runningChrome.stop());
 const cleanups: (() => unknown)[] = [];
 afterEach(() => cleanups.splice(0).reverse().forEach(cleanup => cleanup()));
 
-type Answer = { opened?: boolean, closed?: boolean, windowless?: boolean };
+type Answer = { opened?: boolean, closed?: boolean, windowless?: boolean, start?: boolean };
 // `answers` is what the daemon says, one after the other. When a session is opened, the extension connects.
 async function openSession(answers: (Answer | Promise<Answer>)[], { chromeRuns = true, openProfiles = [] as string[], preferences = {} } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'relay-link-'));
@@ -33,7 +33,7 @@ async function openSession(answers: (Answer | Promise<Answer>)[], { chromeRuns =
   if (chromeRuns)
     symlinkSync(`host-${runningChrome.pid}`, path.join(dir, 'user-data', 'SingletonLock'));
 
-  const asked: { url: string, folder?: string, started?: boolean, firstWindow?: boolean, authorization: string | null }[] = [];
+  const asked: { url: string, folder?: string, started?: boolean, firstWindow?: boolean, usersWindow?: boolean, authorization: string | null }[] = [];
   const toldExtension: any[] = [];
   const connectExtension = (relayUrl: string) => {
     const ws = new WebSocket(relayUrl);
@@ -149,14 +149,17 @@ test('after a crash, Chrome opens the user\'s own window first: it offers to res
   const preferences = { profile: { exit_type: 'Crashed' } };
   for (const [answers, openProfiles, chromeRuns, starts] of [
     // With several profiles, Chrome only asks who is using it. They are loaded, but have no window.
-    [[{ windowless: true }, { opened: true }], ['Profile 1'], true, ['']],
+    [[{ windowless: true }, { windowless: true, start: true }, { opened: true }], ['Profile 1'], true, ['']],
     // It takes a moment to open.
-    [[{ windowless: true }, { windowless: true }, { windowless: true }, { opened: true }], ['Profile 1'], true, ['']],
+    [[{ windowless: true }, { windowless: true, start: true }, { windowless: true }, { opened: true }], ['Profile 1'], true, ['']],
     // The extension wasn't back yet.
-    [[{ closed: true }, { windowless: true }, { opened: true }], ['Profile 1'], true, ['--no-startup-window', '']],
+    [[{ closed: true }, { windowless: true }, { windowless: true, start: true }, { opened: true }], ['Profile 1'], true, ['--no-startup-window', '']],
     // This one isn't loaded yet, or Chrome doesn't run.
-    [[{ closed: true }, { opened: true }], [], true, ['']],
-    [[{ closed: true }, { opened: true }], ['Profile 1'], false, ['']],
+    [[{ closed: true }, { closed: true, start: true }, { opened: true }], [], true, ['']],
+    [[{ closed: true }, { closed: true, start: true }, { opened: true }], ['Profile 1'], false, ['']],
+    // Another session has started Chrome for that window already, and it is there by now or takes a moment.
+    [[{ windowless: true }, { opened: true, start: false }], ['Profile 1'], true, []],
+    [[{ closed: true }, { closed: true, start: false }, { windowless: true }, { opened: true }], [], true, []],
   ] as [Answer[], string[], boolean, string[]][]) {
     const asks = answers.length;
     const session = await openSession(answers, { openProfiles, preferences, chromeRuns });
@@ -165,21 +168,27 @@ test('after a crash, Chrome opens the user\'s own window first: it offers to res
     expect(session.starts().map(args => args.replace(/^--user-data-dir=\S+ --profile-directory=Profile 1 ?/, '')).sort()).toEqual([...starts].sort());
     expect(session.asked).toHaveLength(asks);
     expect(session.asked.some(({ firstWindow }) => firstWindow)).toBe(false);
+    expect(session.asked.filter(({ usersWindow }) => usersWindow)).toHaveLength(1);
     cleanups.splice(0).reverse().forEach(cleanup => cleanup());
   }
 }, 60_000);
 
 test('after a crash, the connect page opens when Chrome opens no window or the extension does not come back', async () => {
-  for (const [answers, openProfiles] of [
-    [Array(50).fill({ windowless: true }), []],
-    [[{ windowless: true }, {}], []],
-    [[{ closed: true }, { closed: true }], []],
-    [[{ closed: true }, { closed: true }], ['Profile 1']],
-  ] as [Answer[], string[]][]) {
+  for (const [answers, openProfiles, starts] of [
+    [[{ windowless: true }, { windowless: true, start: true }, ...Array(50).fill({ windowless: true })], [], ['']],
+    [[{ windowless: true }, { windowless: true, start: true }, {}], [], ['']],
+    [[{ closed: true }, { closed: true, start: true }, {}], [], ['']],
+    // The user's window comes first, even if the extension doesn't. Else the offer would be in the window of this page, and
+    // go with the session.
+    [[{ closed: true }, {}, { start: true }, {}], ['Profile 1'], ['--no-startup-window', '']],
+    [[{ closed: true }, {}, { start: false }, {}], ['Profile 1'], ['--no-startup-window']],
+  ] as [Answer[], string[], string[]][]) {
     const session = await openSession(answers, { openProfiles, preferences: { profile: { exit_type: 'Crashed' } } });
     const page = await until(() => connectPage(session.starts()));
-    await until(() => session.starts().length >= 2);
-    expect(session.starts()).toHaveLength(2);
+    await until(() => session.starts().length > starts.length);
+    // Each is a process of its own, and may say so later than the next one.
+    expect(session.starts().map(args => args.replace(/^--user-data-dir=\S+ --profile-directory=Profile 1 ?/, '').replace(/^chrome-extension:.*/, 'connect page')).sort())
+        .toEqual([...starts, 'connect page'].sort());
     session.connectExtension(new URL(page).searchParams.get('mcpRelayUrl')!);
     await session.connected;
     cleanups.splice(0).reverse().forEach(cleanup => cleanup());
