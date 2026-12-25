@@ -52,7 +52,7 @@ import { addressToString } from '../utils/mcp/http';
 import { logUnhandledError } from './log';
 import { ExtensionProtocolV1 } from './cdpRelayV1';
 import { ExtensionProtocolV2 } from './cdpRelayV2';
-import { mayLoadWithoutWindow, mayOpenFirstWindow } from './chromeProfile';
+import { mayLoadWithoutWindow, mayOpenFirstWindow, offersTabs } from './chromeProfile';
 import * as protocol from './protocol';
 
 import type websocket from 'ws';
@@ -233,18 +233,40 @@ export class CDPRelayServer implements ExtensionSession {
       const response = await fetch(opener, { method: 'POST', headers: { authorization: `Bearer ${ticket}` }, body: JSON.stringify({ url: url.href, folder, ...more }), signal });
       return await response.json();
     };
+    // The profile had a link, but may not be open. Chrome loads it without showing anything, and the extension starts with
+    // it. In a profile that is open, this does nothing.
+    const load = async () => {
+      this._attempt.record('silent-launch');
+      this._startChrome('--no-startup-window');
+      return await ask({ started: true });
+    };
+    // After a crash, Chrome offers to restore the tabs in the first window that it opens itself. That one is the user's, as
+    // from Chrome's icon: it stays when the session ends, and with it the offer. The session's tab comes behind it.
+    const openUsersWindow = async () => {
+      this._attempt.record('plain-launch');
+      this._startChrome();
+      let answer;
+      do {
+        await new Promise(resolve => setTimeout(resolve, 300));
+        answer = await ask({ started: true });
+      } while (answer.windowless);
+      return answer;
+    };
     const open = async () => {
       try {
         let answer = await ask();
-        if (answer.closed && mayLoadWithoutWindow(userDataDir, directory)) {
-          // The profile had a link, but may not be open. Chrome loads it without showing anything, and the extension
-          // starts with it. In a profile that is open, this does nothing.
-          this._attempt.record('silent-launch');
-          this._startChrome('--no-startup-window');
-          answer = await ask({ started: true });
+        if (answer.closed) {
+          if (mayLoadWithoutWindow(userDataDir, directory))
+            answer = await load();
+          else if (offersTabs(userDataDir, directory))
+            answer = await openUsersWindow();
         }
-        if (answer.windowless && mayOpenFirstWindow(userDataDir, directory))
-          answer = await ask({ firstWindow: true });
+        if (answer.windowless) {
+          if (mayOpenFirstWindow(userDataDir, directory))
+            answer = await ask({ firstWindow: true });
+          else if (offersTabs(userDataDir, directory))
+            answer = await openUsersWindow();
+        }
         return answer.opened === true;
       } catch (error) {
         debugLogger('No link to the extension:', error);
@@ -305,7 +327,7 @@ export class CDPRelayServer implements ExtensionSession {
   }
 
   // Starts Chrome in the session's profile, or tells the one that runs already.
-  private _startChrome(arg: string) {
+  private _startChrome(arg?: string) {
     // Managed profiles rely on a command-line-loaded bridge on every launch.
     // Branded Chrome rejects --load-extension, so use our Chromium distribution.
     const loadExtension = process.env.PLAYWRIGHT_MCP_LOAD_EXTENSION;
@@ -333,7 +355,8 @@ export class CDPRelayServer implements ExtensionSession {
     }
     if (os.platform() === 'linux' && channel === 'chromium')
       args.push('--no-sandbox');
-    args.push(arg);
+    if (arg)
+      args.push(arg);
     const launcher = spawn(executablePath, args, {
       windowsHide: true,
       detached: true,

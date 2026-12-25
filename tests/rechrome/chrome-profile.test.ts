@@ -8,7 +8,7 @@ import { afterAll, afterEach, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { mayLoadWithoutWindow, mayOpenFirstWindow } from '../../packages/playwright-core/src/tools/mcp/chromeProfile';
+import { mayLoadWithoutWindow, mayOpenFirstWindow, offersTabs } from '../../packages/playwright-core/src/tools/mcp/chromeProfile';
 import { startIdleProgram } from './idleProgram';
 
 const cleanups: (() => unknown)[] = [];
@@ -82,28 +82,42 @@ test('no first window for a profile in which Chrome may still offer to restore t
     profile: { exit_type: 'Crashed' }, // as long as it is loaded
     sessions: { event_log: ends.flatMap(end => [{ type: 0, crashed: end === 'crash' }, { type: 2, window_count: 1 }]).slice(0, -1) },
   });
-  const unloaded = (preferences: { sessions: { event_log: object[] } }, exit_type: string) => ({ profile: { exit_type }, sessions: { event_log: [...preferences.sessions.event_log, { type: 2, window_count: 0 }] } });
+  const closed = (preferences: { sessions: { event_log: object[] } }, exit_type: string, window_count = 0) => ({ profile: { exit_type }, sessions: { event_log: [...preferences.sessions.event_log, { type: 2, window_count }] } });
   const cases: [string, 'since' | 'before', object, boolean][] = [
-    ['loaded as usual', 'since', loadedAfter('good', 'good'), true],
-    ['loaded after a crash', 'since', loadedAfter('good', 'crash'), false],
-    ['an earlier crash', 'since', loadedAfter('crash', 'good'), true],
-    ['loaded after a crash, and goes on where the user left off', 'since', { ...loadedAfter('crash'), ...atStart(1) }, true],
-    ['nothing is noted', 'since', CRASHED, false],
+    ['loaded as usual', 'since', loadedAfter('good', 'good'), false],
+    ['loaded after a crash', 'since', loadedAfter('good', 'crash'), true],
+    ['an earlier crash', 'since', loadedAfter('crash', 'good'), false],
+    ['nothing is noted', 'since', CRASHED, true],
+    ['only a restore is noted', 'since', { ...CRASHED, sessions: { event_log: [{ type: 1, window_count: 1 }] } }, true],
+    // On macOS, Chrome goes on without a window, and keeps the profile loaded.
+    ['loaded after a crash, had a window', 'since', closed(loadedAfter('crash'), 'Crashed', 1), false],
+    ['had a window before the crash', 'since', loadedAfter('good', 'good', 'crash'), true],
     // Chrome hasn't saved the file since it started.
-    ['the last run ended well', 'before', unloaded(loadedAfter('crash'), 'Normal'), true],
-    ['the last run crashed', 'before', loadedAfter('good', 'good'), false],
+    ['the last run ended well', 'before', closed(loadedAfter('crash'), 'Normal'), false],
+    ['the last run crashed', 'before', loadedAfter('good', 'good'), true],
+    ['they quit without an answer to the offer', 'before', closed(loadedAfter('crash'), 'Crashed', 1), true],
     // It was unloaded, and is loaded again since a moment ago.
-    ['its windows were closed', 'since', unloaded(loadedAfter('crash'), 'Normal'), true],
-    ['it had no window, so the offer still stands', 'since', unloaded(loadedAfter('crash'), 'Crashed'), false],
+    ['its windows were closed', 'since', closed(loadedAfter('crash'), 'Normal'), false],
+    ['it had no window, so the offer still stands', 'since', closed(loadedAfter('crash'), 'Crashed'), true],
   ];
   for (const system of SYSTEMS) {
     on(system);
-    for (const [what, savedAt, preferences, may] of cases) {
-      const dir = userData({ runs: true, open: ['Profile 1'], profiles: { 'Profile 1': { Preferences: preferences } } });
+    const files = (savedAt: 'since' | 'before', preferences: object, runs = true) => {
+      const dir = userData({ runs, open: ['Profile 1'], profiles: { 'Profile 1': { Preferences: preferences } } });
       const time = Date.now() / 1000 + (savedAt === 'since' ? 60 : -60);
       utimesSync(path.join(dir, 'Profile 1', 'Preferences'), time, time);
-      expect([system, what, mayOpenFirstWindow(dir, 'Profile 1')]).toEqual([system, what, may]);
+      return dir;
+    };
+    for (const [what, savedAt, preferences, offers] of cases) {
+      const dir = files(savedAt, preferences);
+      expect([system, what, offersTabs(dir, 'Profile 1'), mayOpenFirstWindow(dir, 'Profile 1')]).toEqual([system, what, offers, !offers]);
     }
+    // The user has Chrome go on where they left off. With any first window, it restores the tabs without an offer.
+    expect(mayOpenFirstWindow(files('since', { ...loadedAfter('crash'), ...atStart(1) }), 'Profile 1')).toBe(true);
+    // Chrome isn't back yet: the note is from before the crash.
+    expect(offersTabs(files('since', loadedAfter('good'), false), 'Profile 1')).toBe(true);
+    expect(offersTabs(files('since', closed(loadedAfter('good'), 'Crashed', 1), false), 'Profile 1')).toBe(true);
+    expect(offersTabs(files('since', closed(loadedAfter('good'), 'Normal'), false), 'Profile 1')).toBe(false);
   }
 });
 
@@ -112,6 +126,7 @@ test('a session that names no profile leaves the first window to Chrome', () => 
   const dir = userData({ runs: true, open: ['Default'], profiles: { Default: { Preferences: CLEAN } } });
   expect(mayOpenFirstWindow(dir, undefined)).toBe(false);
   expect(mayLoadWithoutWindow(dir, undefined)).toBe(false);
+  expect(offersTabs(dir, undefined)).toBe(false);
 });
 
 test('a profile that is not open is loaded without a window where Chrome stays and nothing is lost', () => {
@@ -121,6 +136,9 @@ test('a profile that is not open is loaded without a window where Chrome stays a
     const clean = { 'Profile 1': { Preferences: CLEAN } };
     expect([system, may({ runs: true, profiles: clean })]).toEqual([system, true]);
     expect([system, may({ runs: false, profiles: clean })]).toEqual([system, system === 'darwin']);
+    // A start for one profile never brings back the windows of others.
+    const other = { Default: { Preferences: { ...CRASHED, ...atStart(1) } } };
+    expect([system, may({ runs: false, open: ['Default', 'Profile 1'], profiles: { ...clean, ...other } })]).toEqual([system, system === 'darwin']);
     for (const runs of [true, false]) {
       expect(may({ runs, profiles: { 'Profile 1': { Preferences: { ...CLEAN, ...PINNED } } } })).toBe(false);
       expect(may({ runs, profiles: { 'Profile 1': { Preferences: CRASHED } } })).toBe(false); // Chrome offers to restore the tabs
@@ -129,19 +147,6 @@ test('a profile that is not open is loaded without a window where Chrome stays a
     // It is open: only the extension's worker had stopped. Until it closes, Chrome's file says that it crashed.
     expect(may({ runs: true, open: ['Default', 'Profile 1'], profiles: { 'Profile 1': { Preferences: { ...CRASHED, ...PINNED } } } })).toBe(true);
   }
-});
-
-test('Chrome isn\'t running: its own start brings back the windows of other profiles', () => {
-  on('darwin');
-  const may = (others: NonNullable<Files['profiles']>, open: string[]) => mayLoadWithoutWindow(userData({ open, profiles: { 'Profile 1': { Preferences: CLEAN }, ...others } }), 'Profile 1');
-  const goesOn = { Default: { 'Preferences': CLEAN, 'Secure Preferences': atStart(1) } };
-  expect(may(goesOn, ['Default', 'Profile 1'])).toBe(false);
-  expect(may(goesOn, ['Profile 1'])).toBe(true); // it had no window when Chrome quit
-  expect(may({ Default: { Preferences: atStart(4) } }, ['Default'])).toBe(false);
-  expect(may({ Default: { Preferences: CRASHED } }, ['Default'])).toBe(false);
-  // Chrome opens no window for a mere new tab, and none for a profile that is gone.
-  expect(may({ Default: { Preferences: { ...CLEAN, ...atStart(5) } } }, ['Default'])).toBe(true);
-  expect(may({ Default: { Preferences: CLEAN } }, ['Default', 'Profile 9'])).toBe(true);
 });
 
 test('a lock that a crash left behind does not count as a running Chrome', () => {

@@ -126,23 +126,60 @@ test('a loaded profile without a window: the extension opens the first one', asy
 }, 60_000);
 
 test('when a first window of the extension would cost the user their tabs, the connect page starts Chrome', async () => {
-  const pinned = { pinned_tabs: [{ url: 'https://pinned.test/' }] };
-  const crashed = { profile: { exit_type: 'Crashed' } };
-  for (const [answers, openProfiles, preferences] of [
-    [[{ closed: true }], [], pinned],
-    [[{ windowless: true }], [], pinned],
+  const preferences = { pinned_tabs: [{ url: 'https://pinned.test/' }] };
+  for (const [answers, openProfiles] of [
+    [[{ closed: true }], []],
+    [[{ windowless: true }], []],
     // It was open a moment ago, and Chrome's files still say so.
-    [[{ closed: true }, { windowless: true }], ['Profile 1'], pinned],
-    // Chrome is back after a crash, and only asks who is using it.
-    [[{ windowless: true }], ['Profile 1'], crashed],
-    [[{ closed: true }, { windowless: true }], ['Profile 1'], crashed],
-  ] as [Answer[], string[], object][]) {
+    [[{ closed: true }, { windowless: true }], ['Profile 1']],
+  ] as [Answer[], string[]][]) {
     const asks = answers.length;
     const session = await openSession(answers, { openProfiles, preferences });
     const page = await until(() => connectPage(session.starts()));
     await until(() => session.starts().length >= asks);
     expect(session.starts()).toHaveLength(asks);
     expect(session.asked).toHaveLength(asks);
+    session.connectExtension(new URL(page).searchParams.get('mcpRelayUrl')!);
+    await session.connected;
+    cleanups.splice(0).reverse().forEach(cleanup => cleanup());
+  }
+}, 60_000);
+
+test('after a crash, Chrome opens the user\'s own window first: it offers to restore the tabs there', async () => {
+  const preferences = { profile: { exit_type: 'Crashed' } };
+  for (const [answers, openProfiles, chromeRuns, starts] of [
+    // With several profiles, Chrome only asks who is using it. They are loaded, but have no window.
+    [[{ windowless: true }, { opened: true }], ['Profile 1'], true, ['']],
+    // It takes a moment to open.
+    [[{ windowless: true }, { windowless: true }, { windowless: true }, { opened: true }], ['Profile 1'], true, ['']],
+    // The extension wasn't back yet.
+    [[{ closed: true }, { windowless: true }, { opened: true }], ['Profile 1'], true, ['--no-startup-window', '']],
+    // This one isn't loaded yet, or Chrome doesn't run.
+    [[{ closed: true }, { opened: true }], [], true, ['']],
+    [[{ closed: true }, { opened: true }], ['Profile 1'], false, ['']],
+  ] as [Answer[], string[], boolean, string[]][]) {
+    const asks = answers.length;
+    const session = await openSession(answers, { openProfiles, preferences, chromeRuns });
+    await session.connected;
+    await until(() => session.starts().length >= starts.length);
+    expect(session.starts().map(args => args.replace(/^--user-data-dir=\S+ --profile-directory=Profile 1 ?/, '')).sort()).toEqual([...starts].sort());
+    expect(session.asked).toHaveLength(asks);
+    expect(session.asked.some(({ firstWindow }) => firstWindow)).toBe(false);
+    cleanups.splice(0).reverse().forEach(cleanup => cleanup());
+  }
+}, 60_000);
+
+test('after a crash, the connect page opens when Chrome opens no window or the extension does not come back', async () => {
+  for (const [answers, openProfiles] of [
+    [Array(50).fill({ windowless: true }), []],
+    [[{ windowless: true }, {}], []],
+    [[{ closed: true }, { closed: true }], []],
+    [[{ closed: true }, { closed: true }], ['Profile 1']],
+  ] as [Answer[], string[]][]) {
+    const session = await openSession(answers, { openProfiles, preferences: { profile: { exit_type: 'Crashed' } } });
+    const page = await until(() => connectPage(session.starts()));
+    await until(() => session.starts().length >= 2);
+    expect(session.starts()).toHaveLength(2);
     session.connectExtension(new URL(page).searchParams.get('mcpRelayUrl')!);
     await session.connected;
     cleanups.splice(0).reverse().forEach(cleanup => cleanup());
