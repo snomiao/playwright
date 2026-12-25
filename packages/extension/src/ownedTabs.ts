@@ -49,6 +49,7 @@ export type Leftover = { id: number; url: string; title: string; openedAt?: numb
   // Its session was just lost and may still come back for it. If not, the tab closes by itself then.
   closesAt?: number;
 };
+type Leftovers = { tabs: (Leftover & { closed?: boolean })[]; report?: CloseReport };
 
 // Why a tab stays open: somebody may be using it, or it isn't ours to close any more.
 type Reason = 'visible' | 'theirs';
@@ -63,6 +64,9 @@ type CloseOptions = {
   ask?: (tabId: number) => Promise<Reason | undefined>;
   check?: (tab: chrome.tabs.Tab) => Reason | undefined;
 };
+// Called when only the profile's last tab is left to close, with the result as it will be. Chrome unloads the profile
+// with that tab, and this worker with it, so nobody hears of it afterwards.
+type BeforeTheLast<T> = (result: T) => Promise<void>;
 
 const STORE_KEY = 'rechTabs';
 const ALARM = 'rech-lost-tabs';
@@ -437,17 +441,19 @@ export class OwnedTabs {
     return back.sort((a, b) => lastUsed(b) - lastUsed(a));
   }
 
-  async close(tabIds: number[], options: CloseOptions): Promise<CloseReport> {
-    return reportOf(await this._closeTabs(tabIds, options));
+  async close(tabIds: number[], options: CloseOptions, beforeTheLast?: BeforeTheLast<CloseReport>): Promise<CloseReport> {
+    return reportOf(await this._closeTabs(tabIds, options, beforeTheLast && (outcomes => beforeTheLast(reportOf(outcomes)))));
   }
 
-  private async _closeTabs(tabIds: number[], options: CloseOptions): Promise<Map<number, Outcome>> {
+  private async _closeTabs(tabIds: number[], options: CloseOptions, beforeTheLast?: BeforeTheLast<Map<number, Outcome>>): Promise<Map<number, Outcome>> {
     const outcomes = new Map<number, Outcome>();
     // Background tabs first, so that no window shows one tab after the other.
     const tabs = await Promise.all(tabIds.map(async id => ({ id, active: !!(await getTab(id))?.active })));
     tabs.sort((a, b) => Number(a.active) - Number(b.active));
-    for (const { id } of tabs)
-      outcomes.set(id, await this._closeOne(id, tabIds, options));
+    for (const [i, { id }] of tabs.entries()) {
+      const left = tabs.slice(i).map(tab => [tab.id, 'closed'] as const);
+      outcomes.set(id, await this._closeOne(id, tabIds, options, beforeTheLast && (() => beforeTheLast(new Map([...outcomes, ...left])))));
+    }
     // One that took longer may be gone by now.
     for (const [id, outcome] of outcomes) {
       if (outcome === 'failed' && !await getTab(id))
@@ -456,7 +462,7 @@ export class OwnedTabs {
     return outcomes;
   }
 
-  private async _closeOne(id: number, all: number[], options: CloseOptions): Promise<Outcome> {
+  private async _closeOne(id: number, all: number[], options: CloseOptions, beforeTheLast?: () => Promise<void>): Promise<Outcome> {
     if (options.skipVisible && await this._isVisible(currentId(id)))
       return 'visible';
     const reason = await options.ask?.(id);
@@ -485,6 +491,8 @@ export class OwnedTabs {
         this._save();
         return 'blanked';
       }
+      if (beforeTheLast && !(await chrome.tabs.query({})).some(other => other.id !== tabId && !this._going.has(other.id!)))
+        await beforeTheLast();
       if (!await closeTab(tabId, options.attached(tabId)))
         return 'failed';
       this._forget(tabId);
@@ -673,7 +681,7 @@ export class OwnedTabs {
   // opened as a second one (`tab-new`) starts at about:blank, like any other, so it can't be told apart.
   // Reading a tab's history takes the debugger, so this runs only when rech asks for it.
   // `askingTabId` is rech's page that asks, and `behind` the tab it covers. With `close`, closes them.
-  async leftovers(askingTabId: number | undefined, behind: number | undefined, close?: 'all' | number[]): Promise<{ tabs: (Leftover & { closed?: boolean })[], report?: CloseReport }> {
+  async leftovers(askingTabId: number | undefined, behind: number | undefined, close?: 'all' | number[], beforeTheLast?: BeforeTheLast<Leftovers>): Promise<Leftovers> {
     await this.ready;
     // Chrome brings tabs and their groups back after a restart, but the list is empty then.
     const closingGroups = new Set((await chrome.tabGroups.query(CLOSING_GROUP)).map(group => group.id));
@@ -695,7 +703,13 @@ export class OwnedTabs {
     const asked = new Map(tabs.filter(tab => close === 'all' ? tab.closesAt === undefined : close.includes(tab.id)).map(tab => [tab.id, tab]));
     const picked = [...asked.values()].filter(tab => close !== 'all' || !tab.inUse);
     const usedSince = (tab: chrome.tabs.Tab, before: Leftover) => lastUsed(tab) !== usedAtStart.get(before.id);
-    const outcomes = await this._closeTabs(picked.map(tab => tab.id), {
+    const resultOf = (outcomes: Map<number, Outcome>): Leftovers => {
+      const all = new Map([...asked.keys()].map(id => [id, outcomes.get(id) ?? 'visible']));
+      // By now it may be somebody's, so it wasn't left behind.
+      const found = [...asked.values()].filter(tab => all.get(tab.id) !== 'theirs');
+      return { tabs: found.map(tab => ({ ...tab, closed: all.get(tab.id) === 'closed' })), report: reportOf(all) };
+    };
+    return resultOf(await this._closeTabs(picked.map(tab => tab.id), {
       attached: () => false,
       ask: async tabId => {
         const now = await look(tabId);
@@ -704,15 +718,7 @@ export class OwnedTabs {
         return !now || now.inUse && !asked.get(tabId)!.inUse ? 'visible' : undefined;
       },
       check: tab => !isNobodys(tab) || waits(tab.id!) ? 'theirs' : usedSince(tab, picked.find(({ id }) => currentId(id) === tab.id)!) ? 'visible' : undefined,
-    });
-    for (const id of asked.keys()) {
-      if (!outcomes.has(id))
-        outcomes.set(id, 'visible');
-      // By now it is somebody's, so it wasn't left behind.
-      else if (outcomes.get(id) === 'theirs')
-        asked.delete(id);
-    }
-    return { tabs: [...asked.values()].map(tab => ({ ...tab, closed: outcomes.get(tab.id) === 'closed' })), report: reportOf(outcomes) };
+    }, beforeTheLast && (outcomes => beforeTheLast(resultOf(outcomes)))));
   }
 
   // What leftovers() says about a tab. Null if rech didn't open it, or if it is somebody's.

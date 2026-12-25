@@ -52,6 +52,20 @@ const ACTION_WINDOW_MS = 6_000;
 // allowed to open, it opens right after it starts.
 const FINISHES = /^(Input|Page)\./;
 
+// rechrome: for a command that closes tabs. Chrome unloads a profile with its last tab, and this worker with it, before it
+// can answer. So `close` gives its answer before that tab goes, and waits until the client has it and ends the connection.
+export async function answerInTime<T>(connection: { readonly closed: boolean }, close: (answer: (result: T) => Promise<void>) => Promise<T>, ms = 5_000): Promise<T> {
+  return await new Promise<T>((resolve, reject) => {
+    const answer = async (result: T) => {
+      resolve(result);
+      const end = Date.now() + ms;
+      while (!connection.closed && Date.now() < end)
+        await new Promise(next => setTimeout(next, 20));
+    };
+    close(answer).then(resolve, reject);
+  });
+}
+
 export class RelayConnection {
   private _ws: WebSocket;
   private _handler: ProtocolHandler;

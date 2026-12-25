@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-import { RelayConnection, debugLog } from './relayConnection';
+import { RelayConnection, answerInTime, debugLog } from './relayConnection';
 import { workerVersion } from './version';
 
 import type { CloseReport, OwnedTabs, RechSession, TabPolicy } from './ownedTabs';
@@ -172,13 +172,13 @@ export class ConnectedTabGroup {
     }
     this._connection.keepOpen = true;
     try {
-      const report = await tabs.close(tabIds, {
+      const report = await answerInTime<CloseReport>(this._connection, beforeTheLast => tabs.close(tabIds, {
         attached: tabId => this._connection.attachedTabs.has(tabId),
         policy: params.policy,
         skipVisible: params.skipVisible,
         // The connection may end before this is done, and the session may open again and take back what is left.
         check: tab => this._closed && !tabs.isWaiting(tab.id!) ? 'theirs' : undefined,
-      });
+      }, beforeTheLast));
       return { ...report, yours, kept: 0 };
     } finally {
       this._connection.keepOpen = false;

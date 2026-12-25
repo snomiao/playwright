@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-import { RelayConnection, debugLog } from './relayConnection';
+import { RelayConnection, answerInTime, debugLog } from './relayConnection';
 import { PendingConnections, openRelayConnection } from './pendingConnection';
 import { ConnectedTabGroup, cleanupStalePlaywrightGroups, isNonDebuggableUrl } from './connectedTabGroup';
 import { OwnedTabs, rechParams, startPage } from './ownedTabs';
@@ -439,7 +439,7 @@ export class PlaywrightExtension {
     connection.oncommand = async (method, { close }: { close?: number[] | 'all' }) => {
       if (method !== 'rechrome.leftovers')
         throw new Error(`Unknown method: ${method}`);
-      return await this._ownedTabs.leftovers(selectorTabId, behind, close);
+      return await answerInTime(connection, beforeTheLast => this._ownedTabs.leftovers(selectorTabId, behind, close, beforeTheLast));
     };
     connection.didInitialize([{ version: workerVersion(), leftovers: true }]);
   }

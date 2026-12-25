@@ -16,6 +16,8 @@ const TOKEN = 'synthetic-extension-token';
 const NO_GROUP = -1;
 const CLOSING = 7;
 const CLIENT = 8;
+// The page through which start() asks for leftovers.
+const ASKING = 999;
 // The tab that the extension opens itself.
 const NEW = 500;
 
@@ -147,10 +149,9 @@ async function start(browser: FakeChrome, { timers = false } = {}) {
   if (!timers)
     profile._ownedTabs._wake = () => {};
   await profile._ownedTabs.ready;
-  const asking = 999;
-  browser.add(asking, connectPage({ expires: Date.now() + 30_000 }), { active: true, windowId: 2 });
+  browser.add(ASKING, connectPage({ expires: Date.now() + 30_000 }), { active: true, windowId: 2 });
   const connection: any = { didInitialize() {} };
-  await profile._listLeftovers(connection, asking);
+  await profile._listLeftovers(connection, ASKING);
   profile._listing.clear(); // this one never ends
   return {
     profile,
@@ -731,6 +732,81 @@ test('no reload while leftovers are being closed', async () => {
   } });
   expect(inTheWay).toEqual(['Another client is connected', 'Another client is connected']);
   expect(profile._inTheWay([])).toBeUndefined();
+});
+
+// The answers so far, and which tabs were gone by then.
+function answers(browser: FakeChrome, heard: any[], ids: number[]): Promise<any[]> {
+  return Promise.all(ids.map(async id => {
+    await until(() => heard.some(message => message.id === id));
+    return { ...heard.find(message => message.id === id).result, gone: [...browser.removed] };
+  }));
+}
+
+test('who closes the last tab of a profile has the answer before it goes: Chrome unloads the extension with it', async () => {
+  const browser = new FakeChrome().add(1, 'https://a.test/');
+  const { profile } = await start(browser);
+  const close = async ({ ws, heard }: Relay) => {
+    ws.send(JSON.stringify({ id: 1, method: 'rechrome.endTabs', params: [{ policy: 'all' }] }));
+    return (await answers(browser, heard, [1]))[0];
+  };
+  // The profile has other tabs.
+  await openOverLink(profile, { during: async relay => {
+    expect(await close(relay)).toMatchObject({ total: 1, closed: 1, failed: 0, yours: 0, gone: [NEW] });
+  } });
+  // It has no others. The tab goes once the session has ended.
+  browser.tabs.clear();
+  browser.removed = [];
+  await openOverLink(profile, { during: async relay => {
+    expect(await close(relay)).toMatchObject({ total: 1, closed: 1, failed: 0, yours: 0, gone: [] });
+    await Bun.sleep(100);
+    expect(browser.removed).toEqual([]);
+    relay.ws.close();
+    await until(() => browser.removed.length > 0);
+  } });
+  expect(browser.removed).toEqual([NEW]);
+  expect(profile._ownedTabs.has(NEW)).toBe(false);
+});
+
+test('when two sessions end at once and have the last tabs of a profile, both have the answer in time', async () => {
+  const browser = new FakeChrome().add(1, 'https://a.test/').add(2, 'https://b.test/');
+  const { connect } = await start(browser);
+  const clients = [await connect([1], session), await connect([2], { ...session, session: 'session-b' })];
+  await Bun.sleep(10);
+  browser.tabs.delete(ASKING);
+  const reports = await Promise.all(clients.map(async client => ({ ...await client.oncommand('rechrome.endTabs', {}), gone: [...browser.removed] })));
+  expect(reports.map(({ closed, total, gone }) => [closed, total, gone])).toEqual([[1, 1, []], [1, 1, []]]);
+  clients.forEach(client => { client.closed = true; });
+  await until(() => browser.removed.length === 2);
+});
+
+test('who closes the last leftovers of a profile has the answer in time, too', async () => {
+  const browser = new FakeChrome().addOld(1, 'https://a.test/').addOld(2, 'https://b.test/').addOld(3, 'https://c.test/');
+  const { profile } = await start(browser);
+  browser.tabs.delete(ASKING);
+  // The user closes one themselves meanwhile.
+  browser.step = once((name, tabId) => name === 'remove' && tabId === 1, () => { browser.tabs.delete(3); });
+  await openOverLink(profile, { task: 'leftovers', during: async ({ ws, heard }) => {
+    ws.send(JSON.stringify({ id: 1, method: 'rechrome.leftovers', params: [{ close: 'all' }] }));
+    const [{ tabs, report, gone }] = await answers(browser, heard, [1]);
+    expect(tabs.map((tab: any) => [tab.id, tab.closed])).toEqual([[1, true], [2, true], [3, true]]);
+    expect(report).toMatchObject({ total: 3, closed: 3 });
+    expect(gone).toEqual([1]);
+    ws.close();
+    await until(() => browser.removed.length === 2);
+  } });
+});
+
+test('a client that does not end the connection after its answer holds up the last tab only for a while', async () => {
+  const { answerInTime } = await import('../../packages/extension/src/relayConnection');
+  const startedAt = Date.now();
+  let closedAfter = 0;
+  expect(await answerInTime({ closed: false }, async answer => {
+    await answer('early');
+    closedAfter = Date.now() - startedAt;
+    return 'late';
+  }, 100)).toBe('early');
+  await until(() => closedAfter > 0);
+  expect(closedAfter).toBeGreaterThanOrEqual(100);
 });
 
 test('when the extension can open no tab, the relay is still free for the connect page', async () => {
