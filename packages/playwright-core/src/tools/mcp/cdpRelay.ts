@@ -44,6 +44,7 @@ function defaultChromeUserDataDir(): string {
 import debug from 'debug';
 import ws, { WebSocketServer as wsServer } from 'ws';
 import { ManualPromise } from '@isomorphic/manualPromise';
+import { makeWaitForNextTask } from '@utils/task';
 import { registry } from '../../server/registry/index';
 
 import { playwrightExtensionId } from '../utils/extension';
@@ -413,8 +414,13 @@ class ExtensionConnection {
 
   constructor(ws: WebSocket) {
     this._ws = ws;
-    this._ws.on('message', this._onMessage.bind(this));
-    this._ws.on('close', this._onClose.bind(this));
+    // rechrome: one task per message, as Playwright's own transports do it. The 'ws' module handles messages
+    // that arrive together in one go, and events are passed on at once but answers only after a few promise
+    // steps. So the script contexts of a page that was already loaded overtook its frame tree, Playwright
+    // dropped them, and every script in that page hung.
+    const waitForNextTask = makeWaitForNextTask();
+    this._ws.on('message', event => waitForNextTask(() => this._onMessage(event)));
+    this._ws.on('close', (code, reason) => waitForNextTask(() => this._onClose(code, reason)));
     this._ws.on('error', this._onError.bind(this));
   }
 

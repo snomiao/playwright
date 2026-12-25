@@ -79,6 +79,26 @@ test('a lost session that opens again has its tab back', async ({ browserWithExt
   await rech(['close']);
 });
 
+test('a session runs scripts in the tab it has back, also when messages arrive all at once', async ({ browserWithExtension, cli, server }) => {
+  server.setContent('/a', '<title>Page A</title>', 'text/html');
+  const { browserContext, rech } = await startRech(browserWithExtension, cli, 20_000);
+  await openAndKill(rech, server.PREFIX + '/a');
+  // As a worker that gets little time does: it sends everything it has in one go.
+  await browserContext.serviceWorkers()[0].evaluate(() => {
+    const send = WebSocket.prototype.send;
+    const waiting: (() => void)[] = [];
+    WebSocket.prototype.send = function(this: WebSocket, data: any) {
+      if (waiting.push(() => send.call(this, data)) === 1)
+        setTimeout(() => waiting.splice(0).forEach(sendNow => sendNow()), 100);
+    };
+  });
+
+  await rech(['open']);
+  const { output } = await rech(['eval', '() => document.title']);
+  expect(output).toContain('Page A');
+  await rech(['close']);
+});
+
 test('the user keeps a waiting tab by typing in it', async ({ browserWithExtension, cli, server }) => {
   server.setContent('/a', '<title>A</title><input>', 'text/html');
   const { browserContext, rech } = await startRech(browserWithExtension, cli, 5_000);
