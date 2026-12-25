@@ -108,6 +108,8 @@ export class Context {
 
   private _runningToolName: string | undefined;
   private _pendingUnhandledRejections: unknown[] = [];
+  // rechrome: failures of what earlier scripts left behind, for the next answer that has room for them.
+  readonly earlierFailures: string[] = [];
   private _unhandledRejectionListeners = new Set<(reason: unknown) => void>();
   private _onUnhandledRejection = (reason: unknown) => {
     this._pendingUnhandledRejections.push(reason);

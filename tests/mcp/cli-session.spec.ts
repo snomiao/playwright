@@ -400,6 +400,18 @@ test('a session gives each snapshot a file of its own, and knows which files are
   late.resolve();
   expect(result.isError).toBeFalsy();
   expect(result.text).toContain('42');
+
+  // One of them follows every snapshot. It changes nothing, so the refs are still good, and the page isn't read again.
+  const readsOfClick = async (params: object) => {
+    await cli('-s=a', 'snapshot');
+    await ask('run', { args: { _: ['run-code', 'async page => await page.title()'] }, cwd: testInfo.outputPath(), json: true, wait: 'none', ...params });
+    await cli('-s=a', 'tracing-start');
+    expect((await cli('-s=a', 'click', 'e1')).exitCode).toBe(0);
+    const [, trace] = (await cli('-s=a', 'tracing-stop')).output.match(/\[Trace\]\((.*?)\)/)!;
+    return (await fs.promises.readFile(testInfo.outputPath(trace), 'utf8')).split('\n').filter(line => line.includes('ariaSnapshot') && line.includes('"type":"before"')).length;
+  };
+  expect(await readsOfClick({ onlyReads: true })).toBe(1);
+  expect(await readsOfClick({})).toBe(2);
 });
 
 const version = 'v' + require('../../packages/playwright-core/package.json').version;

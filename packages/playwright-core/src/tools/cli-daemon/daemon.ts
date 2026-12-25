@@ -112,6 +112,8 @@ export async function startCliDaemonServer(
           // rechrome: rech's own scripts only read. Not an option in `args`, which a session from before it would refuse.
           if (params.wait)
             toolParams.wait = params.wait;
+          if (params.onlyReads)
+            toolParams._meta.onlyReads = true;
           const response = await backend.callTool(toolName, toolParams, abortController.signal);
           await connection.send({ id, result: formatResult(response) });
         } else if (method === 'wrote') {

@@ -77,10 +77,22 @@ export class BrowserBackend implements ServerBackend {
     const raw = !!rawArguments._meta?.raw;
     const context = this._context!;
     const response = new Response(context, name, parsedArguments, { relativeTo: cwd, raw, json });
+    // rechrome: a promise that an earlier script didn't wait for, or a route handler that it set. Not a failure of this command.
+    const keepFailures = () => {
+      context.earlierFailures.push(...context.drainPendingUnhandledRejections().map(formatRejectionReason));
+      context.earlierFailures.splice(0, context.earlierFailures.length - 5);
+    };
+    keepFailures();
+    const onlyReads = tool.schema.type === 'readOnly' || !!rawArguments._meta?.onlyReads;
     context.setRunningTool(name);
     let responseObject: mcpServer.CallToolResult & { isClose?: boolean };
     try {
-      await tool.handle(context, parsedArguments, response, signal);
+      await tool.handle(context, parsedArguments, response, signal).finally(() => {
+        for (const tab of onlyReads ? [] : context.tabs())
+          tab.refsOutdated = true;
+      });
+      if (name !== 'browser_run_code_unsafe')
+        keepFailures();
       for (const reason of context.drainPendingUnhandledRejections())
         response.addError(formatRejectionReason(reason));
       responseObject = await response.serialize();

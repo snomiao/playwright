@@ -101,6 +101,9 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   private _requests: playwright.Request[] = [];
   private _onPageClose: (tab: Tab) => void;
   crashed = false;
+  // rechrome: a command may have changed the page since it was last read as a whole. Only reading it takes the ref from an
+  // element that has changed, so it is read once more before a ref is used.
+  refsOutdated = false;
   private _modalStates: ModalState[] = [];
   private _initializedPromise: Promise<void>;
   private _recentEventEntries: EventEntry[] = [];
@@ -430,6 +433,11 @@ export class Tab extends EventEmitter<TabEventsInterface> {
         events: [],
       };
     });
+    // rechrome: below a root, only the refs there are known now. A limited depth leaves out what is in deeper frames.
+    if (root)
+      this.refsOutdated = true;
+    else if (tabSnapshot && !withoutAria && depth === undefined)
+      this.refsOutdated = false;
     if (tabSnapshot) {
       tabSnapshot.consoleLink = await this._consoleLog.take(relativeTo);
       tabSnapshot.events = this._recentEventEntries;
@@ -475,10 +483,25 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     return (await this.targetLocators([params]))[0];
   }
 
+  // rechrome: see refsOutdated.
+  async updateRefs() {
+    if (!this.refsOutdated)
+      return;
+    const modalStates = await this._raceAgainstModalStates(async () => {
+      await this.page.ariaSnapshot({ mode: 'ai' });
+    });
+    if (this._javaScriptBlocked())
+      throw new Error('The page has opened a dialog. Answer it first.');
+    this.refsOutdated = !!modalStates.length;
+  }
+
   async targetLocators(params: { element?: string, target: string }[]): Promise<{ locator: playwright.Locator, resolved: string }[]> {
     await this._initializedPromise;
+    const isRef = (target: string) => /^(f\d+)?e\d+$/.test(target);
+    if (params.some(param => isRef(param.target)))
+      await this.updateRefs();
     return Promise.all(params.map(async param => {
-      if (!param.target.match(/^(f\d+)?e\d+$/)) {
+      if (!isRef(param.target)) {
         const selector = locatorOrSelectorAsSelector('javascript', param.target, this.context.config.testIdAttribute || 'data-testid');
         const handle = await this.page.$(selector);
         if (!handle)

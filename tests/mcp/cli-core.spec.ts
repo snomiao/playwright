@@ -351,3 +351,65 @@ test('--raw on command without output', async ({ cli, server }) => {
   expect(output).not.toContain('### ');
   expect(output).not.toContain('Page URL');
 });
+
+// rechrome: only an answer that shows the page reads it.
+const list = `<h1>Friends</h1><ul></ul><script>
+  // Like a framework's list without keys: every row keeps its button, and only the text moves up.
+  let names = ['Anna', 'Bert', 'Berta', 'Carl'];
+  const show = () => {
+    const ul = document.querySelector('ul');
+    while (ul.children.length > names.length)
+      ul.lastChild.remove();
+    names.forEach((name, i) => {
+      const button = ul.children[i]?.firstChild ?? ul.appendChild(document.createElement('li')).appendChild(document.createElement('button'));
+      button.textContent = 'Delete ' + name;
+      button.onclick = () => {
+        if (confirm('Delete ' + name + '?'))
+          remove(name);
+      };
+    });
+  };
+  const remove = name => {
+    names = names.filter(n => n !== name);
+    show();
+  };
+  show();
+</script><footer><button onclick="document.title = 'asked'">Help</button></footer>`;
+const refOf = (snapshot: string | undefined, text: string) => snapshot!.split('\n').find(line => line.includes(text))!.match(/\[ref=(\w+)\]/)![1];
+
+test('a ref is not used for an element that has become another', async ({ cli, server }) => {
+  server.setContent('/', list, 'text/html');
+  const names = async () => (await cli('--raw', 'eval', '() => names.join()')).output;
+  const { snapshot } = await cli('open', server.PREFIX);
+  const [anna, bert, title] = ['Delete Anna', 'Delete Bert', 'heading'].map(text => refOf(snapshot, text));
+
+  // Neither answer shows the page, but Bert's button is Berta's now.
+  await cli('click', anna);
+  await cli('dialog-accept');
+  const refused = await cli('click', bert);
+  expect(refused.output + refused.error).toContain(`Ref ${bert} not found`);
+  expect(refused.exitCode).toBe(1);
+  expect(await names()).toBe('"Bert,Berta,Carl"');
+
+  // A script that uses one: Berta's button is Carl's now.
+  const berta = refOf((await cli('snapshot')).inlineSnapshot, 'Delete Berta');
+  await cli('eval', '() => remove("Bert")');
+  const script = await cli('run-code', `async page => await page.locator('aria-ref=${berta}').click({ timeout: 1000 })`);
+  expect(script.exitCode).toBe(1);
+  expect(await names()).toBe('"Berta,Carl"');
+
+  // What is still the same keeps its ref.
+  expect((await cli('--raw', 'eval', 'element => element.textContent', title)).output).toBe('"Friends"');
+});
+
+test('refs outside of a partial snapshot stay in use', async ({ cli, server }) => {
+  server.setContent('/', list, 'text/html');
+  const { snapshot } = await cli('open', server.PREFIX);
+  const [ul, help] = ['- list', 'Help'].map(text => refOf(snapshot, text));
+  const part = await cli('snapshot', ul);
+  expect(part.inlineSnapshot).toContain('Delete Anna');
+  expect(part.inlineSnapshot).not.toContain('Help');
+  const { output, exitCode } = await cli('click', help);
+  expect(output).toContain('Page Title: asked');
+  expect(exitCode).toBe(0);
+});

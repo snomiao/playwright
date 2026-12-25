@@ -100,4 +100,44 @@ test('the page is read only for an answer that shows it', async ({ cli, server }
   expect(await reads('eval', '() => document.title')).toBe(0);
   expect(await reads('run-code', 'async page => await page.title()')).toBe(0);
   expect(await reads('tab-list')).toBe(0);
+
+  // A ref needs the page as it is now, once a command may have changed it.
+  await cli('snapshot');
+  expect(await reads('click', 'e1')).toBe(1);
+  await cli('eval', '() => document.title');
+  expect(await reads('click', 'e1')).toBe(2);
+});
+
+test('what a script left behind fails no later command', async ({ cli, server }) => {
+  const late = Promise.withResolvers<void>();
+  server.setRoute('/late', (req, res) => void late.promise.then(() => res.end('late')));
+  await cli('open', server.HELLO_WORLD);
+  const left = await cli('run-code', `async page => { void page.evaluate(() => fetch('/late').then(r => r.text())).then(() => { throw new Error('nobody waits for this'); }); }`, '--wait=none');
+  expect(left.exitCode).toBe(0);
+  late.resolve();
+  await new Promise(f => setTimeout(f, 1000));
+
+  // A caller of --raw reads the value alone, so the news waits for an answer that has room for it.
+  const { output, exitCode } = await cli('--raw', 'run-code', 'async page => 1 + 1');
+  expect(output).toBe('2');
+  expect(exitCode).toBe(0);
+  const next = await cli('tab-list');
+  expect(next.output).toContain('- Something that an earlier script left behind has failed: Error: nobody waits for this');
+  expect(next.output).not.toContain('### Error');
+  expect(next.exitCode).toBe(0);
+  expect((await cli('tab-list')).output).not.toContain('nobody waits');
+
+  // A route handler of its fails while another command is running.
+  server.setContent('/page', `<button onclick="fetch('/api')">Load</button>`, 'text/html');
+  server.setContent('/api', 'this is not JSON', 'text/plain');
+  await cli('goto', server.PREFIX + '/page');
+  await cli('run-code', `async page => { await page.route('**/api', async route => { await (await route.fetch()).json(); }); }`);
+  const click = await cli('click', 'e2');
+  expect(click.output).toContain('- Something that an earlier script left behind has failed: SyntaxError');
+  expect(click.output).not.toContain('### Error');
+  expect(click.exitCode).toBe(0);
+  // One that fails in its own command is that one's failure.
+  const own = await cli('run-code', `async page => { void Promise.reject(new Error('my own')); await page.waitForTimeout(100); }`);
+  expect(own.output).toContain('my own');
+  expect(own.exitCode).toBe(1);
 });

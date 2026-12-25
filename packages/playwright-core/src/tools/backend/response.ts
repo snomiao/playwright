@@ -309,6 +309,8 @@ export class Response {
           text.push(`- Downloaded file ${event.download.download.suggestedFilename()} to "${this._computeRelativeTo(event.download.outputFile)}"`);
       }
     }
+    if (!this._raw)
+      text.push(...this._context.earlierFailures.splice(0).map(failure => `- Something that an earlier script left behind has failed: ${failure}`));
     if (text.length)
       addSection('Events', text);
 
