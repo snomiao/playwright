@@ -231,6 +231,10 @@ export class RelayConnection {
         // page that opened it. In another client's group, it is that client's.
         if (tab.groupId > -1 && this.isOurGroup && !this.isOurGroup(tab.groupId))
           return undefined;
+        // A page of this extension is another client's connect page. It has no group yet, and the client that
+        // comes through it could not attach to it any more.
+        if ((tab.pendingUrl || tab.url || '').startsWith(chrome.runtime.getURL('')))
+          return undefined;
         return tab.openerTabId;
       }
       case 'chrome.tabs.onRemoved':
