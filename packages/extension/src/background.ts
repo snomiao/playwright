@@ -106,6 +106,8 @@ export class PlaywrightExtension {
   private _tokenChanges = 0;
   // rechrome: the connections of `rech session leftovers`.
   private _listing = new Set<RelayConnection>();
+  // rechrome: connect pages that have not said yet what they are here for, and when they opened.
+  private _loading = new Map<number, number>();
 
   private _isConnected(tabId: number): boolean {
     return [...this._connecting].flat().includes(tabId) || [...this._activeGroups].some(group => group.holds(tabId));
@@ -116,7 +118,10 @@ export class PlaywrightExtension {
     // rechrome: Chrome opens the connect page in front of the user's tab. They get that back before the page has
     // loaded: on a busy computer it takes seconds to connect, and it may never do.
     chrome.tabs.onCreated.addListener(tab => {
-      if (asksNothing(tab.pendingUrl || tab.url))
+      const url = tab.pendingUrl || tab.url;
+      if (url?.startsWith(chrome.runtime.getURL('connect.html')))
+        this._loading.set(tab.id!, Date.now());
+      if (asksNothing(url))
         void this._frontTabs.giveBack(tab.id!);
     });
     let emptied: number | undefined;
@@ -132,7 +137,7 @@ export class PlaywrightExtension {
         (async () => {
           if (message.recoveryAttempt) await this._retireSupersededPages(sender);
           await this._pendingConnections.create(sender.tab!.id!, message.mcpRelayUrl, message.protocolVersion);
-        })().then(
+        })().finally(() => this._loading.delete(sender.tab!.id!)).then(
             () => sendResponse({ success: true }),
             (error: any) => sendResponse({ success: false, error: error.message }));
         return true;
@@ -323,7 +328,9 @@ export class PlaywrightExtension {
   // rechrome: why the extension can't reload now. A client that the daemon doesn't name, such as one of plain Playwright
   // or of another daemon, would lose its connection for good.
   private _inTheWay(sessions: string[]): string | undefined {
-    if (this._connecting.size || this._comingBack.size || this._pendingConnections.isWaiting)
+    // The page of a client that has given up may never say anything.
+    const isLoading = [...this._loading.values()].some(openedAt => Date.now() - openedAt < 30_000);
+    if (isLoading || this._connecting.size || this._comingBack.size || this._pendingConnections.isWaiting)
       return 'A session is just starting';
     const isKnown = (group: ConnectedTabGroup) => !!group.owner && sessions.includes(group.owner.session.session);
     return [...this._activeGroups].every(isKnown) && !this._listing.size ? undefined : 'Another client is connected';

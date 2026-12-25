@@ -716,6 +716,29 @@ test('a client that connects at the last moment is not cut off by a reload', asy
   expect(notes).toEqual([{ rechReloadedFor: '9.9.9' }, 'rechReloadedFor']);
 });
 
+test('a connect page that is still loading is in the way of a reload, until it says what it is here for', async () => {
+  const browser = new FakeChrome();
+  const { profile } = await start(browser);
+  const inTheWay = () => profile._inTheWay([]);
+  browser.fire('created', { id: 1, url: 'https://user.test/' });
+  expect(inTheWay()).toBeUndefined();
+  browser.fire('created', { id: 61, url: '', pendingUrl: `${EXTENSION}/connect.html?client=another` });
+  expect(inTheWay()).toBe('A session is just starting');
+  // Its client is gone by then.
+  const answer = await new Promise(resolve => profile._onMessage({ type: 'connectionRequested', mcpRelayUrl: 'ws://127.0.0.1:1/gone', protocolVersion: 1 }, { tab: { id: 61 } }, resolve));
+  expect(answer).toMatchObject({ success: false });
+  expect(inTheWay()).toBeUndefined();
+  // This one never says anything.
+  browser.fire('created', { id: 62, url: connectPage() });
+  expect(inTheWay()).toBe('A session is just starting');
+  try {
+    setSystemTime(Date.now() + 31_000);
+    expect(inTheWay()).toBeUndefined();
+  } finally {
+    setSystemTime();
+  }
+});
+
 test('no reload while leftovers are being closed', async () => {
   const browser = new FakeChrome().addOld(1, 'https://a.test/').addOld(2, 'https://b.test/');
   const { profile } = await start(browser);
@@ -777,6 +800,16 @@ test('when two sessions end at once and have the last tabs of a profile, both ha
   expect(reports.map(({ closed, total, gone }) => [closed, total, gone])).toEqual([[1, 1, []], [1, 1, []]]);
   clients.forEach(client => { client.closed = true; });
   await until(() => browser.removed.length === 2);
+  expect(browser.removed.toSorted()).toEqual([1, 2]);
+});
+
+test('a tab that is just closing is not listed as left behind', async () => {
+  const browser = new FakeChrome([due(1)]).add(1, 'https://a.test/', { groupId: CLOSING });
+  const { profile, leftovers } = await start(browser);
+  let listed: number[] | undefined;
+  browser.step = once((name, tabId) => name === 'remove' && tabId === 1, async () => { listed = (await leftovers()).tabs.map(tab => tab.id); });
+  await profile._ownedTabs._sweep();
+  expect([listed, browser.removed]).toEqual([[], [1]]);
 });
 
 test('who closes the last leftovers of a profile has the answer in time, too', async () => {
@@ -794,6 +827,46 @@ test('who closes the last leftovers of a profile has the answer in time, too', a
     ws.close();
     await until(() => browser.removed.length === 2);
   } });
+  expect(browser.removed).toEqual([1, 2]);
+});
+
+test('the last tab of a profile stays if the user takes it or turns to it while the answer is on its way', async () => {
+  for (const [what, params, change, waits] of [
+    ['takes it', {}, { groupId: NO_GROUP }, false],
+    ['turns to the tab of an idle session', { skipVisible: true }, { active: true }, true],
+  ] as const) {
+    const browser = new FakeChrome().add(1, 'https://a.test/');
+    const { profile, connect } = await start(browser);
+    const client = await connect([1], session);
+    await Bun.sleep(10);
+    browser.tabs.delete(ASKING);
+    expect(await client.oncommand('rechrome.endTabs', params)).toMatchObject({ total: 1, closed: 1 });
+    browser.change(1, change);
+    client.closed = true;
+    client.onclose();
+    await Bun.sleep(100);
+    expect({ what, removed: browser.removed, waits: profile._ownedTabs.isWaiting(1) }).toEqual({ what, removed: [], waits });
+  }
+});
+
+test('a tab that took longer to close is not reported as open once the last one is about to go', async () => {
+  const browser = new FakeChrome().add(1, 'https://a.test/').add(2, 'https://b.test/');
+  const { connect } = await start(browser);
+  const client = await connect([1, 2], session);
+  await Bun.sleep(10);
+  browser.tabs.delete(ASKING);
+  const { remove } = browser.api.tabs;
+  let tries = 0;
+  browser.api.tabs.remove = async (id: number) => id === 1 ? void ++tries : await remove(id);
+  browser.step = (name, tabId) => { // rech has given up on the first one
+    if (name === 'get' && tabId === 2 && tries)
+      browser.tabs.delete(1);
+  };
+  expect(await client.oncommand('rechrome.endTabs', {})).toMatchObject({ total: 2, closed: 2, failed: 0 });
+  expect([tries, browser.removed]).toEqual([1, []]);
+  client.closed = true;
+  await until(() => browser.removed.length === 1);
+  expect(browser.removed).toEqual([2]);
 });
 
 test('a client that does not end the connection after its answer holds up the last tab only for a while', async () => {

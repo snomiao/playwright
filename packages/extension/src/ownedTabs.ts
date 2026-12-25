@@ -451,8 +451,12 @@ export class OwnedTabs {
     const tabs = await Promise.all(tabIds.map(async id => ({ id, active: !!(await getTab(id))?.active })));
     tabs.sort((a, b) => Number(a.active) - Number(b.active));
     for (const [i, { id }] of tabs.entries()) {
-      const left = tabs.slice(i).map(tab => [tab.id, 'closed'] as const);
-      outcomes.set(id, await this._closeOne(id, tabIds, options, beforeTheLast && (() => beforeTheLast(new Map([...outcomes, ...left])))));
+      outcomes.set(id, await this._closeOne(id, tabIds, options, beforeTheLast && (async () => {
+        const left = tabs.slice(i).map(tab => [tab.id, 'closed'] as const);
+        // Chrome has no other tab any more, so one that took longer is gone, too.
+        const before = [...outcomes].map(([tabId, outcome]) => [tabId, outcome === 'failed' ? 'closed' : outcome] as const);
+        await beforeTheLast(new Map([...before, ...left]));
+      })));
     }
     // One that took longer may be gone by now.
     for (const [id, outcome] of outcomes) {
@@ -476,7 +480,8 @@ export class OwnedTabs {
     // From here until it is marked as closing in one go: whatever happened before counts, and a session that comes
     // back after that doesn't get it.
     const tabId = tab.id!;
-    const stays = this._kept.has(tabId) || this._going.has(tabId) ? 'theirs' : options.check?.(tab);
+    const reasonToStay = (current: chrome.tabs.Tab) => this._kept.has(current.id!) ? 'theirs' : options.check?.(current);
+    const stays = this._going.has(tabId) ? 'theirs' : reasonToStay(tab);
     if (stays)
       return stays;
     this._going.add(tabId);
@@ -491,8 +496,16 @@ export class OwnedTabs {
         this._save();
         return 'blanked';
       }
-      if (beforeTheLast && !(await chrome.tabs.query({})).some(other => other.id !== tabId && !this._going.has(other.id!)))
+      if (beforeTheLast && !(await chrome.tabs.query({})).some(other => other.id !== tabId && !this._going.has(other.id!))) {
         await beforeTheLast();
+        // Meanwhile the user may have turned to it, or taken it.
+        if (options.skipVisible && await this._isVisible(currentId(tabId)))
+          return 'visible';
+        const current = await getTab(tabId);
+        const staysNow = current && reasonToStay(current);
+        if (staysNow)
+          return staysNow;
+      }
       if (!await closeTab(tabId, options.attached(tabId)))
         return 'failed';
       this._forget(tabId);
@@ -514,7 +527,7 @@ export class OwnedTabs {
 
   private _isNobodys(tab: chrome.tabs.Tab, closingGroups?: Set<number>): boolean {
     const tabId = tab.id!;
-    if (tab.pinned || this._kept.has(tabId) || this._going.has(tabId) || this._isConnected(tabId))
+    if (tab.pinned || this._kept.has(tabId) || this._isConnected(tabId))
       return false;
     const record = this._tabs.get(tabId);
     if (record)
@@ -686,8 +699,9 @@ export class OwnedTabs {
     // Chrome brings tabs and their groups back after a restart, but the list is empty then.
     const closingGroups = new Set((await chrome.tabGroups.query(CLOSING_GROUP)).map(group => group.id));
     const isNobodys = (tab: chrome.tabs.Tab) => this._isNobodys(tab, closingGroups);
-    const look = (tabId: number) => within(this._leftover(tabId, isNobodys, behind), 5_000);
-    const candidates = (await chrome.tabs.query({})).filter(tab => tab.id !== undefined && tab.id !== askingTabId && isNobodys(tab));
+    const isLeft = (tab: chrome.tabs.Tab) => !this._going.has(tab.id!) && isNobodys(tab);
+    const look = (tabId: number) => within(this._leftover(tabId, isLeft, behind), 5_000);
+    const candidates = (await chrome.tabs.query({})).filter(tab => tab.id !== undefined && tab.id !== askingTabId && isLeft(tab));
     const usedAtStart = new Map(candidates.map(tab => [tab.id!, lastUsed(tab)]));
     const tabs: Leftover[] = [];
     for (let i = 0; i < candidates.length; i += 8)
@@ -722,9 +736,9 @@ export class OwnedTabs {
   }
 
   // What leftovers() says about a tab. Null if rech didn't open it, or if it is somebody's.
-  private async _leftover(id: number, isNobodys: (tab: chrome.tabs.Tab) => boolean, behind: number | undefined): Promise<Leftover | null> {
+  private async _leftover(id: number, isLeft: (tab: chrome.tabs.Tab) => boolean, behind: number | undefined): Promise<Leftover | null> {
     const tab = await getTab(id);
-    if (!tab || !isNobodys(tab))
+    if (!tab || !isLeft(tab))
       return null;
     const tabId = tab.id!;
     const record = this._tabs.get(tabId);
