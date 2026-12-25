@@ -4,13 +4,16 @@
 // How the relay gets a session opened: over the rech daemon's link to the extension, or by a start of Chrome. The
 // daemon, the extension and Chrome are stand-ins.
 
-import { afterEach, expect, test } from 'bun:test';
+import { afterAll, afterEach, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { startIdleProgram } from './idleProgram';
 
 const LINK = { id: 'id', url: 'ws://127.0.0.1:1/link', key: 'key' };
+const runningChrome = startIdleProgram('chrome');
+afterAll(() => runningChrome.stop());
 const cleanups: (() => unknown)[] = [];
 afterEach(() => cleanups.splice(0).reverse().forEach(cleanup => cleanup()));
 
@@ -28,7 +31,7 @@ async function openSession(answers: (Answer | Promise<Answer>)[], { chromeRuns =
   writeFileSync(path.join(dir, 'user-data', 'Local State'), JSON.stringify({ profile: { last_active_profiles: openProfiles } }));
   // How Chrome shows that it runs.
   if (chromeRuns)
-    symlinkSync(`host-${process.pid}`, path.join(dir, 'user-data', 'SingletonLock'));
+    symlinkSync(`host-${runningChrome.pid}`, path.join(dir, 'user-data', 'SingletonLock'));
 
   const asked: { url: string, folder?: string, started?: boolean, firstWindow?: boolean, authorization: string | null }[] = [];
   const toldExtension: any[] = [];
@@ -122,15 +125,20 @@ test('a loaded profile without a window: the extension opens the first one', asy
   expect(connectPage(session.starts())).toBeUndefined();
 }, 60_000);
 
-test('when a first window of the extension would cost the user their pinned tabs, the connect page starts Chrome', async () => {
-  for (const [answers, openProfiles] of [
-    [[{ closed: true }], []],
-    [[{ windowless: true }], []],
+test('when a first window of the extension would cost the user their tabs, the connect page starts Chrome', async () => {
+  const pinned = { pinned_tabs: [{ url: 'https://pinned.test/' }] };
+  const crashed = { profile: { exit_type: 'Crashed' } };
+  for (const [answers, openProfiles, preferences] of [
+    [[{ closed: true }], [], pinned],
+    [[{ windowless: true }], [], pinned],
     // It was open a moment ago, and Chrome's files still say so.
-    [[{ closed: true }, { windowless: true }], ['Profile 1']],
-  ] as [Answer[], string[]][]) {
+    [[{ closed: true }, { windowless: true }], ['Profile 1'], pinned],
+    // Chrome is back after a crash, and only asks who is using it.
+    [[{ windowless: true }], ['Profile 1'], crashed],
+    [[{ closed: true }, { windowless: true }], ['Profile 1'], crashed],
+  ] as [Answer[], string[], object][]) {
     const asks = answers.length;
-    const session = await openSession(answers, { openProfiles, preferences: { pinned_tabs: [{ url: 'https://pinned.test/' }] } });
+    const session = await openSession(answers, { openProfiles, preferences });
     const page = await until(() => connectPage(session.starts()));
     await until(() => session.starts().length >= asks);
     expect(session.starts()).toHaveLength(asks);

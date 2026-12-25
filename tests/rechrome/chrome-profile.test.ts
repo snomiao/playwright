@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // When the first window of a Chrome profile may be one that the extension opens. What a wrong answer costs is the
-// user's: pinned tabs, or the windows of other profiles.
+// user's: pinned tabs, or those that Chrome offers to restore after a crash.
 
-import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { afterAll, afterEach, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { mayLoadWithoutWindow, mayOpenFirstWindow } from '../../packages/playwright-core/src/tools/mcp/chromeProfile';
+import { startIdleProgram } from './idleProgram';
 
 const cleanups: (() => unknown)[] = [];
 afterEach(() => cleanups.splice(0).reverse().forEach(cleanup => cleanup()));
@@ -19,6 +20,13 @@ function on(platform: string) {
   Object.defineProperty(process, 'platform', { value: platform });
   cleanups.push(() => Object.defineProperty(process, 'platform', { value: real }));
 }
+
+const chrome = startIdleProgram('Google Chrome');
+const otherProgram = startIdleProgram('other');
+afterAll(() => {
+  chrome.stop();
+  otherProgram.stop();
+});
 
 type Files = { runs?: boolean; open?: string[]; profiles?: { [directory: string]: { Preferences?: unknown; 'Secure Preferences'?: unknown } } };
 // The files of a Chrome that runs, or ran, with these profiles.
@@ -34,7 +42,7 @@ function userData({ runs = false, open = [], profiles = {} }: Files): string {
   if (runs && process.platform === 'win32')
     writeFileSync(path.join(dir, 'lockfile'), '');
   else if (runs)
-    symlinkSync(`host-with-dashes-${process.pid}`, path.join(dir, 'SingletonLock'));
+    symlinkSync(`host-with-dashes-${chrome.pid}`, path.join(dir, 'SingletonLock'));
   return dir;
 }
 
@@ -66,6 +74,37 @@ test('no first window for a profile whose pinned tabs only a start of Chrome bri
     expect([what, mayOpenFirstWindow(dir, 'Profile 1')]).toEqual([what, may]);
   }
   expect(mayOpenFirstWindow(path.join(tmpdir(), 'there-is-no-such-folder'), 'Profile 1')).toBe(false);
+});
+
+test('no first window for a profile in which Chrome may still offer to restore the tabs after a crash', () => {
+  // Chrome notes each time that it loads the profile (type 0), and when its last window closes or it is unloaded (2).
+  const loadedAfter = (...ends: ('good' | 'crash')[]) => ({
+    profile: { exit_type: 'Crashed' }, // as long as it is loaded
+    sessions: { event_log: ends.flatMap(end => [{ type: 0, crashed: end === 'crash' }, { type: 2, window_count: 1 }]).slice(0, -1) },
+  });
+  const unloaded = (preferences: { sessions: { event_log: object[] } }, exit_type: string) => ({ profile: { exit_type }, sessions: { event_log: [...preferences.sessions.event_log, { type: 2, window_count: 0 }] } });
+  const cases: [string, 'since' | 'before', object, boolean][] = [
+    ['loaded as usual', 'since', loadedAfter('good', 'good'), true],
+    ['loaded after a crash', 'since', loadedAfter('good', 'crash'), false],
+    ['an earlier crash', 'since', loadedAfter('crash', 'good'), true],
+    ['loaded after a crash, and goes on where the user left off', 'since', { ...loadedAfter('crash'), ...atStart(1) }, true],
+    ['nothing is noted', 'since', CRASHED, false],
+    // Chrome hasn't saved the file since it started.
+    ['the last run ended well', 'before', unloaded(loadedAfter('crash'), 'Normal'), true],
+    ['the last run crashed', 'before', loadedAfter('good', 'good'), false],
+    // It was unloaded, and is loaded again since a moment ago.
+    ['its windows were closed', 'since', unloaded(loadedAfter('crash'), 'Normal'), true],
+    ['it had no window, so the offer still stands', 'since', unloaded(loadedAfter('crash'), 'Crashed'), false],
+  ];
+  for (const system of SYSTEMS) {
+    on(system);
+    for (const [what, savedAt, preferences, may] of cases) {
+      const dir = userData({ runs: true, open: ['Profile 1'], profiles: { 'Profile 1': { Preferences: preferences } } });
+      const time = Date.now() / 1000 + (savedAt === 'since' ? 60 : -60);
+      utimesSync(path.join(dir, 'Profile 1', 'Preferences'), time, time);
+      expect([system, what, mayOpenFirstWindow(dir, 'Profile 1')]).toEqual([system, what, may]);
+    }
+  }
 });
 
 test('a session that names no profile leaves the first window to Chrome', () => {
@@ -106,8 +145,13 @@ test('Chrome isn\'t running: its own start brings back the windows of other prof
 });
 
 test('a lock that a crash left behind does not count as a running Chrome', () => {
-  on('linux');
-  const dir = userData({ profiles: { 'Profile 1': { Preferences: CLEAN } } });
-  symlinkSync('host-999999999', path.join(dir, 'SingletonLock'));
-  expect(mayLoadWithoutWindow(dir, 'Profile 1')).toBe(false);
+  for (const [preferences, system] of [[CLEAN, 'linux'], [CRASHED, 'linux'], [CRASHED, 'darwin']] as const) {
+    on(system);
+    // Nobody has the number, or by now another program does.
+    for (const pid of [999999999, otherProgram.pid]) {
+      const dir = userData({ open: ['Profile 1'], profiles: { 'Profile 1': { Preferences: preferences } } });
+      symlinkSync(`host-${pid}`, path.join(dir, 'SingletonLock'));
+      expect(mayLoadWithoutWindow(dir, 'Profile 1')).toBe(false);
+    }
+  }
 });
