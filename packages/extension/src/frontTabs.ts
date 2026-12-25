@@ -23,12 +23,17 @@ export class FrontTabs {
   private _fronts = new Map<number, number[]>();
   // By tab: it comes up by itself once. After that, it is in front because the user went to it.
   private _givenBack = new Map<number, Promise<void>>();
+  // Those that are just doing so. Chrome says they are in front, but the user didn't go there.
+  private _comingUp = new Set<number>();
   // One event after the other, in the order Chrome sent them.
   private _queue: Promise<void>;
 
   // Listeners must be added while the worker's script runs, or the event that woke it is lost.
   constructor() {
-    chrome.tabs.onActivated.addListener(({ tabId, windowId }) => this._then(() => this._cameToFront(tabId, windowId)));
+    chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+      if (!this._comingUp.has(tabId))
+        this._then(() => this._cameToFront(tabId, windowId));
+    });
     chrome.tabs.onReplaced.addListener((added, removed) => this._then(() => {
       for (const [windowId, tabs] of this._fronts)
         this._fronts.set(windowId, tabs.map(tabId => tabId === removed ? added : tabId));
@@ -78,20 +83,22 @@ export class FrontTabs {
 
   // `tabId` came up by itself: puts the tab in front again that was there before, except when that is `unless`.
   giveBack(tabId: number, unless?: number): Promise<void> {
-    const done = this._givenBack.get(tabId) ?? this._giveBack(tabId, unless);
-    this._givenBack.set(tabId, done);
+    let done = this._givenBack.get(tabId);
+    if (!done) {
+      this._comingUp.add(tabId);
+      done = this._giveBack(tabId, unless).finally(() => this._comingUp.delete(tabId));
+      this._givenBack.set(tabId, done);
+    }
     return done;
   }
 
   private async _giveBack(tabId: number, unless?: number): Promise<void> {
     const before = await this.before(tabId);
-    if (before === undefined || before === unless)
-      return;
-    if ((await getTab(tabId))?.active)
+    if (before !== undefined && before !== unless && (await getTab(tabId))?.active)
       await chrome.tabs.update(before, { active: true }).catch(() => {});
-    // The user never went to it, so it isn't one to go back to either.
-    if (!(await getTab(tabId))?.active)
-      this._then(() => this._forget(tabId));
+    // The user stays at it, or never went there, and then it isn't a tab to go back to either.
+    const tab = await getTab(tabId);
+    this._then(() => tab?.active ? this._cameToFront(tabId, tab.windowId) : this._forget(tabId));
   }
 
   private _forget(tabId: number): boolean {

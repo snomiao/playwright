@@ -95,6 +95,28 @@ test('each window keeps its own tab', async () => {
   expect([browser.front(1), browser.front(2)]).toEqual([1, 2]);
 });
 
+test('when many sessions start at once, the user stays where they were', async () => {
+  const browser = new FakeWindows().open(1);
+  const front = await start();
+  // Each comes up before the ones ahead of it are given back, and some have gone on to their session's page by then.
+  const givenBack = Array.from({ length: 12 }, async (_, i) => {
+    const id = i + 2;
+    browser.open(id, CONNECT_PAGE, { active: false });
+    const done = front.giveBack(id);
+    browser.show(id);
+    if (i % 2)
+      browser.tabs.get(id)!.url = `https://session-${id}.test/`;
+    await done;
+  });
+  await Promise.all(givenBack);
+  expect(browser.front()).toBe(1);
+  // The user goes to one of them, and comes back to it when the next session starts.
+  browser.show(5);
+  browser.open(20, CONNECT_PAGE);
+  await front.giveBack(20);
+  expect(browser.front()).toBe(5);
+});
+
 test('several connect pages at once are not taken for tabs of the user', async () => {
   const browser = new FakeWindows().open(1);
   const front = await start();
