@@ -102,8 +102,10 @@ export class PlaywrightExtension {
   // notes that there are none.
   private _lastClosed = { at: 0, pinned: false };
   // rechrome: the daemon opens sessions over these, without the connect page.
-  private _daemonLinks = new DaemonLinks((connectUrl, firstWindow) => this._openForDaemon(connectUrl, firstWindow), sessions => this._inTheWay(sessions));
+  private _daemonLinks = new DaemonLinks((connectUrl, firstWindow) => this._openForDaemon(connectUrl, firstWindow), sessions => this._inTheWay(sessions), () => this._pendingConnections.findGone());
   private _tokenChanges = 0;
+  // rechrome: the connections of `rech session leftovers`.
+  private _listing = new Set<RelayConnection>();
 
   private _isConnected(tabId: number): boolean {
     return [...this._connecting].flat().includes(tabId) || [...this._activeGroups].some(group => group.holds(tabId));
@@ -252,12 +254,6 @@ export class PlaywrightExtension {
     const relayUrl = params.get('mcpRelayUrl') ?? '';
     if (!['127.0.0.1', '[::1]'].includes(new URL(relayUrl).hostname))
       throw new Error('Only programs on this computer can connect');
-    if (task === 'leftovers') {
-      await this._cleanedUp();
-      await this._listLeftovers(await openRelayConnection(relayUrl, 2));
-      return {};
-    }
-
     const clientName = JSON.parse(params.get('client') ?? '{}').name;
     let opened: TabWithId | undefined;
     const connecting: number[] = [];
@@ -266,6 +262,11 @@ export class PlaywrightExtension {
       this._comingBack.add(session);
     try {
       await this._cleanedUp();
+      if (task === 'leftovers') {
+        await this._listLeftovers(await openRelayConnection(relayUrl, 2));
+        return {};
+      }
+
       // A relay takes one connection only, and without one it goes on to open the connect page. So the tabs come
       // first: a new one may fail to open.
       const back = session ? await this._takeBack(session, relayUrl) : [];
@@ -325,7 +326,7 @@ export class PlaywrightExtension {
     if (this._connecting.size || this._comingBack.size || this._pendingConnections.isWaiting)
       return 'A session is just starting';
     const isKnown = (group: ConnectedTabGroup) => !!group.owner && sessions.includes(group.owner.session.session);
-    return [...this._activeGroups].every(isKnown) ? undefined : 'Another client is connected';
+    return [...this._activeGroups].every(isKnown) && !this._listing.size ? undefined : 'Another client is connected';
   }
 
   // rechrome: takes the link that a client leaves, as long as the token is the one that let it in.
@@ -426,10 +427,15 @@ export class PlaywrightExtension {
     if (selectorTabId !== undefined) {
       behind = await this._frontTabs.before(selectorTabId);
       await this._frontTabs.giveBack(selectorTabId);
-      connection.onclose = () => void chrome.tabs.remove(selectorTabId).catch(() => {});
-      if (connection.closed)
-        return connection.onclose();
     }
+    this._listing.add(connection);
+    connection.onclose = () => {
+      this._listing.delete(connection);
+      if (selectorTabId !== undefined)
+        void chrome.tabs.remove(selectorTabId).catch(() => {});
+    };
+    if (connection.closed)
+      return connection.onclose();
     connection.oncommand = async (method, { close }: { close?: number[] | 'all' }) => {
       if (method !== 'rechrome.leftovers')
         throw new Error(`Unknown method: ${method}`);

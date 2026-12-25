@@ -17,12 +17,10 @@
 
 import { RelayConnection, debugLog } from './relayConnection';
 
-// The client gives up after this long. Its page may stay open.
-const WAIT_MS = 30_000;
-
 interface PendingEntry {
   connect(): Promise<RelayConnection>;
   close(reason: string): void;
+  isGone(): Promise<boolean>;
 }
 
 class EagerPending implements PendingEntry {
@@ -46,6 +44,11 @@ class EagerPending implements PendingEntry {
   close(reason: string): void {
     this._connection.close(reason);
   }
+
+  // rechrome: it is off the list as soon as its client is gone.
+  async isGone(): Promise<boolean> {
+    return false;
+  }
 }
 
 class DeferredPending implements PendingEntry {
@@ -57,15 +60,36 @@ class DeferredPending implements PendingEntry {
 
   close(_reason: string): void {
   }
+
+  // rechrome: whether nobody listens at the client's port any more. A relay that is there lets everybody in, and sends
+  // them away again when they come for another path.
+  async isGone(): Promise<boolean> {
+    const socket = new WebSocket(new URL('/', this._mcpRelayUrl));
+    const isGone = await new Promise<boolean>(resolve => {
+      socket.onopen = () => resolve(false);
+      socket.onerror = () => resolve(true);
+      setTimeout(resolve, 1000, false);
+    });
+    socket.close();
+    return isGone;
+  }
 }
 
 export class PendingConnections {
   private _map = new Map<number, PendingEntry>();
-  private _lastAt = 0;
+  private _gone = new WeakSet<PendingEntry>();
 
-  // Whether a client may still connect through one of the pages.
+  // rechrome: whether a client may still connect through one of the pages. How long that takes is up to the user.
   get isWaiting(): boolean {
-    return !!this._map.size && Date.now() < this._lastAt + WAIT_MS;
+    return [...this._map.values()].some(entry => !this._gone.has(entry));
+  }
+
+  // rechrome: a page doesn't hear that its client is gone, and stays open.
+  async findGone(): Promise<void> {
+    await Promise.all([...this._map.values()].map(async entry => {
+      if (await entry.isGone())
+        this._gone.add(entry);
+    }));
   }
 
   constructor() {
@@ -76,7 +100,6 @@ export class PendingConnections {
   // v2 records only the descriptor; the WS opens lazily in `take` once the
   // user clicks Allow.
   async create(selectorTabId: number, mcpRelayUrl: string, protocolVersion: number): Promise<void> {
-    this._lastAt = Date.now();
     if (protocolVersion !== 1) {
       this._map.set(selectorTabId, new DeferredPending(mcpRelayUrl, protocolVersion));
       return;

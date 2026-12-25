@@ -67,9 +67,10 @@ export class DaemonLinks {
 
   // `_open` starts the session that a connect page with this address would start. If it needs a window for that and
   // there is none, it says so, unless it may open the first one. `_inTheWay`: why the extension can't reload now. That
-  // ends every connection, and only these sessions open again after it.
+  // ends every connection, and only these sessions open again after it. `_findGone`: looks which of the clients
+  // that wait for the user are gone.
   // Listeners must be added while the worker's script runs, or the event that woke it is lost.
-  constructor(private _open: (connectUrl: string, firstWindow: boolean) => Promise<{ windowless?: boolean }>, private _inTheWay: (sessions: string[]) => string | undefined) {
+  constructor(private _open: (connectUrl: string, firstWindow: boolean) => Promise<{ windowless?: boolean }>, private _inTheWay: (sessions: string[]) => string | undefined, private _findGone: () => Promise<void> = async () => {}) {
     chrome.alarms.onAlarm.addListener(alarm => {
       if (alarm.name === ALARM)
         void this._ready.then(() => this._links.forEach(link => this._connect(link)));
@@ -231,12 +232,14 @@ export class DaemonLinks {
     // Chrome turns an extension off that reloads itself again and again.
     if (await this._reloadedFor() === version)
       throw new Error(`After a reload for ${version}, ${workerVersion()} was still running`);
-    const problem = this._inTheWay(sessions);
-    if (problem)
-      throw new Error(problem);
+    await this._findGone();
     await chrome.storage.local.set({ [RELOAD_KEY]: version });
-    // The answer goes first. This ends all sessions; their tabs wait for them.
-    setTimeout(() => chrome.runtime.reload(), 100);
+    // Nobody can connect between the two. The daemon may hear of it only by the end of this connection.
+    const problem = this._inTheWay(sessions);
+    if (!problem)
+      return chrome.runtime.reload();
+    await chrome.storage.local.remove(RELOAD_KEY);
+    throw new Error(problem);
   }
 
   private _onLost(link: StoredLink, code: number): void {

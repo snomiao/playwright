@@ -5,7 +5,7 @@
 
 // Closing the tabs rech left behind (rechrome #184), against a stand-in for Chrome where a test can do something at
 // any step of the search or of the closing: a session comes back, the user pins a tab, and so on.
-import { afterEach, beforeAll, expect, test } from 'bun:test';
+import { afterEach, beforeAll, expect, setSystemTime, test } from 'bun:test';
 
 // `chrome` is the one of the test that runs, so no client may still be attaching when the next test starts.
 const attaching: Promise<void>[] = [];
@@ -58,7 +58,7 @@ class FakeChrome {
       action: { onClicked: event('clicked'), setBadgeText: async () => {}, setTitle: async () => {}, setBadgeBackgroundColor: async () => {} },
       alarms: { onAlarm: event('alarm'), create: async () => {}, clear: async () => {} },
       idle: { queryState: async () => 'idle' },
-      storage: { local: { get: async () => ({ rechTabs: { tabs: records, kept: [] } }), set: async () => {} }, session: { get: async () => ({}), set: async () => {} } },
+      storage: { local: { get: async () => ({ rechTabs: { tabs: records, kept: [] } }), set: async () => {}, remove: async () => {} }, session: { get: async () => ({}), set: async () => {} } },
       windows: { get: async () => ({ state: 'normal' }), getAll: async () => [{ tabs: [...this.tabs.values()] }], onRemoved: event('windowRemoved') },
       tabGroups: { query: async () => [{ id: CLOSING }], get: async (id: number) => id === CLOSING ? { id, color: 'grey', title: 'closing' } : { id, color: 'blue', title: 'mine' }, update: async () => {} },
       tabs: {
@@ -151,6 +151,7 @@ async function start(browser: FakeChrome, { timers = false } = {}) {
   browser.add(asking, connectPage({ expires: Date.now() + 30_000 }), { active: true, windowId: 2 });
   const connection: any = { didInitialize() {} };
   await profile._listLeftovers(connection, asking);
+  profile._listing.clear(); // this one never ends
   return {
     profile,
     // A client that got these tabs. Attaching to them takes Chrome a moment.
@@ -653,6 +654,77 @@ test('no reload under a client that would not come back after it', async () => {
     other.onclose();
     expect(inTheWay('session-a')).toBeUndefined();
   } });
+});
+
+// A newer version is in the extension's folder. Returns who was connected at each reload.
+function withNewVersion(browser: FakeChrome, profile: any): (string | undefined)[] {
+  const { runtime } = browser.api;
+  const { getURL } = runtime;
+  const cutOff: (string | undefined)[] = [];
+  runtime.getURL = (page: string) => page === 'manifest.json' ? 'data:application/json,{"version":"9.9.9"}' : getURL(page);
+  runtime.reload = () => cutOff.push(profile._inTheWay([]));
+  return cutOff;
+}
+
+for (const protocol of [1, 2]) {
+  test(`a client that waits for the user's answer is in the way of a reload as long as it is there (protocol ${protocol})`, async () => {
+    const browser = new FakeChrome().add(60, connectPage({ attempt: null }));
+    browser.api.tabs.sendMessage = async () => {};
+    const { profile } = await start(browser);
+    const cutOff = withNewVersion(browser, profile);
+    // As Playwright's relay does with connections to a path that isn't its own.
+    const relay = Bun.serve({
+      hostname: '127.0.0.1', port: 0,
+      fetch: (request, server) => server.upgrade(request, { data: new URL(request.url).pathname }) ? undefined : new Response(null, { status: 404 }),
+      websocket: { data: '', open: ws => { if (ws.data !== '/extension/one') ws.close(4004, 'Invalid path'); }, message: () => {} },
+    });
+    const asked = new Promise(resolve => profile._onMessage({ type: 'connectionRequested', mcpRelayUrl: `ws://127.0.0.1:${relay.port}/extension/one`, protocolVersion: protocol }, { tab: { id: 60 } }, resolve));
+    expect(await asked).toEqual({ success: true });
+    try {
+      setSystemTime(Date.now() + 60_000);
+      await expect(profile._daemonLinks._reload('9.9.9', [])).rejects.toThrow('A session is just starting');
+      await relay.stop(true); // its page is still open
+      await until(() => protocol === 2 || !profile._pendingConnections._map.size);
+      await profile._daemonLinks._reload('9.9.9', []);
+      expect(cutOff).toEqual([undefined]);
+    } finally {
+      setSystemTime();
+    }
+  });
+}
+
+test('a client that connects at the last moment is not cut off by a reload', async () => {
+  const browser = new FakeChrome().add(1, 'https://a.test/');
+  const { profile, connect } = await start(browser);
+  const cutOff = withNewVersion(browser, profile);
+  const notes: any[] = [];
+  Object.assign(browser.api.storage.local, {
+    set: async (values: any) => {
+      notes.push(values);
+      await connect([1], undefined);
+    },
+    remove: async (key: string) => void notes.push(key),
+  });
+  await expect(profile._daemonLinks._reload('9.9.9', [])).rejects.toThrow('Another client is connected');
+  await Bun.sleep(150);
+  expect(cutOff).toEqual([]);
+  // Otherwise the extension would refuse this version from now on.
+  expect(notes).toEqual([{ rechReloadedFor: '9.9.9' }, 'rechReloadedFor']);
+});
+
+test('no reload while leftovers are being closed', async () => {
+  const browser = new FakeChrome().addOld(1, 'https://a.test/').addOld(2, 'https://b.test/');
+  const { profile } = await start(browser);
+  const inTheWay: (string | undefined)[] = [];
+  browser.step = name => { if (name === 'remove') inTheWay.push(profile._inTheWay([])); };
+  await openOverLink(profile, { task: 'leftovers', during: async ({ ws, heard }) => {
+    ws.send(JSON.stringify({ id: 1, method: 'rechrome.leftovers', params: [{ close: 'all' }] }));
+    await until(() => heard.some(message => message.id === 1));
+    ws.close();
+    await until(() => !profile._listing.size);
+  } });
+  expect(inTheWay).toEqual(['Another client is connected', 'Another client is connected']);
+  expect(profile._inTheWay([])).toBeUndefined();
 });
 
 test('when the extension can open no tab, the relay is still free for the connect page', async () => {
