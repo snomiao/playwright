@@ -20,12 +20,12 @@ function on(platform: string) {
   cleanups.push(() => Object.defineProperty(process, 'platform', { value: real }));
 }
 
-type Files = { runs?: boolean; open?: string[]; lastUsed?: string; profiles?: { [directory: string]: { Preferences?: unknown; 'Secure Preferences'?: unknown } } };
+type Files = { runs?: boolean; open?: string[]; profiles?: { [directory: string]: { Preferences?: unknown; 'Secure Preferences'?: unknown } } };
 // The files of a Chrome that runs, or ran, with these profiles.
-function userData({ runs = false, open = [], lastUsed, profiles = {} }: Files): string {
+function userData({ runs = false, open = [], profiles = {} }: Files): string {
   const dir = mkdtempSync(path.join(tmpdir(), 'chrome-profile-'));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(path.join(dir, 'Local State'), JSON.stringify({ profile: { last_active_profiles: open, last_used: lastUsed } }));
+  writeFileSync(path.join(dir, 'Local State'), JSON.stringify({ profile: { last_active_profiles: open } }));
   for (const [directory, files] of Object.entries(profiles)) {
     mkdirSync(path.join(dir, directory));
     for (const [name, content] of Object.entries(files))
@@ -68,10 +68,11 @@ test('no first window for a profile whose pinned tabs only a start of Chrome bri
   expect(mayOpenFirstWindow(path.join(tmpdir(), 'there-is-no-such-folder'), 'Profile 1')).toBe(false);
 });
 
-test('without a profile it is the one that was used last', () => {
-  const profiles = { 'Default': { Preferences: CLEAN }, 'Profile 2': { Preferences: PINNED } };
-  expect(mayOpenFirstWindow(userData({ profiles }), undefined)).toBe(true);
-  expect(mayOpenFirstWindow(userData({ profiles, lastUsed: 'Profile 2' }), undefined)).toBe(false);
+test('a session that names no profile leaves the first window to Chrome', () => {
+  on('darwin');
+  const dir = userData({ runs: true, open: ['Default'], profiles: { Default: { Preferences: CLEAN } } });
+  expect(mayOpenFirstWindow(dir, undefined)).toBe(false);
+  expect(mayLoadWithoutWindow(dir, undefined)).toBe(false);
 });
 
 test('a profile that is not open is loaded without a window where Chrome stays and nothing is lost', () => {

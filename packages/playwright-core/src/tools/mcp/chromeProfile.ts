@@ -56,23 +56,20 @@ function isRunning(userDataDir: string): boolean {
   }
 }
 
-// `directory` is the profile's folder in there. Without one, Chrome takes the profile that was used last.
-function profilesOf(userDataDir: string, directory: string | undefined): { profile: string, open: string[] } {
-  const profiles = readJson(userDataDir, 'Local State')?.profile;
-  // `open`: those with a window. While Chrome doesn't run: those that had one when it quit.
-  return { profile: directory ?? profiles?.last_used ?? 'Default', open: profiles?.last_active_profiles ?? [] };
-}
-
-// For a profile that is loaded, but has no window.
-export function mayOpenFirstWindow(userDataDir: string, directory: string | undefined): boolean {
-  const settings = settingsOf(userDataDir, profilesOf(userDataDir, directory).profile);
+// For a profile that is loaded, but has no window. `profile` is its folder in there. A session that names none may
+// still have a link, but nothing says to which profile.
+export function mayOpenFirstWindow(userDataDir: string, profile: string | undefined): boolean {
+  const settings = profile ? settingsOf(userDataDir, profile) : undefined;
   return !!settings && losesNothing(settings);
 }
 
 // Whether Chrome may load a profile without a window, for the extension to open one. If the profile is open, that does
 // nothing.
-export function mayLoadWithoutWindow(userDataDir: string, directory: string | undefined): boolean {
-  const { profile, open } = profilesOf(userDataDir, directory);
+export function mayLoadWithoutWindow(userDataDir: string, profile: string | undefined): boolean {
+  if (!profile)
+    return false;
+  // Those with a window. While Chrome doesn't run: those that had one when it quit.
+  const open: string[] = readJson(userDataDir, 'Local State')?.profile?.last_active_profiles ?? [];
   const running = isRunning(userDataDir);
   if (running && open.includes(profile))
     return true;
