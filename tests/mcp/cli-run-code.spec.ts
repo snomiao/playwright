@@ -101,11 +101,11 @@ test('the page is read only for an answer that shows it', async ({ cli, server }
   expect(await reads('run-code', 'async page => await page.title()')).toBe(0);
   expect(await reads('tab-list')).toBe(0);
 
-  // A ref needs the page as it is now, once a command may have changed it.
+  // Nor for a ref from before a command that may have changed the page: a look at its element is enough.
   await cli('snapshot');
   expect(await reads('click', 'e1')).toBe(1);
   await cli('eval', '() => document.title');
-  expect(await reads('click', 'e1')).toBe(2);
+  expect(await reads('click', 'e1')).toBe(1);
 });
 
 test('what a script left behind fails no later command', async ({ cli, server }) => {

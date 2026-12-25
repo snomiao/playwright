@@ -247,6 +247,18 @@ export class Response {
     };
   }
 
+  // rechrome: a command fails with a download that it has started itself, not with an earlier one's.
+  private _addFailedDownload(sections: Section[], events: string[], name: string, reason: string, isOwn: boolean) {
+    const failure = `The download of ${name} has failed: ${reason}`;
+    if (!isOwn) {
+      events.push(`- ${failure}`);
+      return;
+    }
+    if (!this._errors.length)
+      sections.unshift({ title: 'Error', content: this._errors, isError: true });
+    this._errors.push(failure);
+  }
+
   private async _build(): Promise<Section[]> {
     const sections: Section[] = [];
     const addSection = (title: string, content: string[], codeframe?: 'yaml' | 'js') => {
@@ -307,6 +319,8 @@ export class Response {
           text.push(`- Downloading file ${event.download.download.suggestedFilename()} ...`);
         else if (event.type === 'download-finish')
           text.push(`- Downloaded file ${event.download.download.suggestedFilename()} to "${this._computeRelativeTo(event.download.outputFile)}"`);
+        else if (event.type === 'download-failed')
+          this._addFailedDownload(sections, text, event.download.download.suggestedFilename(), event.reason, tabSnapshot.events.some(e => e.type === 'download-start' && e.download === event.download));
       }
     }
     if (!this._raw)

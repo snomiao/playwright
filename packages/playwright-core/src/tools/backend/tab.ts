@@ -69,13 +69,21 @@ type DownloadFinishLogEntry = {
   download: Download;
 };
 
+// rechrome
+type DownloadFailedLogEntry = {
+  type: 'download-failed';
+  wallTime: number;
+  download: Download;
+  reason: string;
+};
+
 type RequestLogEntry = {
   type: 'request';
   wallTime: number;
   request: playwright.Request;
 };
 
-type EventEntry = ConsoleLogEntry | DownloadStartLogEntry | DownloadFinishLogEntry | RequestLogEntry;
+type EventEntry = ConsoleLogEntry | DownloadStartLogEntry | DownloadFinishLogEntry | DownloadFailedLogEntry | RequestLogEntry;
 
 
 export type TabHeader = {
@@ -101,8 +109,8 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   private _requests: playwright.Request[] = [];
   private _onPageClose: (tab: Tab) => void;
   crashed = false;
-  // rechrome: a command may have changed the page since it was last read as a whole. Only reading it takes the ref from an
-  // element that has changed, so it is read once more before a ref is used.
+  // rechrome: a command may have changed the page since it was last read as a whole, so an element is looked at once more
+  // before its ref is used.
   refsOutdated = false;
   private _modalStates: ModalState[] = [];
   private _initializedPromise: Promise<void>;
@@ -220,7 +228,13 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     };
     this._downloads.push(entry);
     this._addLogEntry({ type: 'download-start', wallTime: Date.now(), download: entry });
-    await download.saveAs(entry.outputFile);
+    try {
+      await download.saveAs(entry.outputFile);
+    } catch (e) {
+      // rechrome: nobody waits for this, and a later command is not to blame.
+      this._addLogEntry({ type: 'download-failed', wallTime: Date.now(), download: entry, reason: String(e instanceof Error ? e.message : e).replace(/^download\.saveAs: /, '') });
+      return;
+    }
     entry.finished = true;
     this._addLogEntry({ type: 'download-finish', wallTime: Date.now(), download: entry });
   }
@@ -433,7 +447,7 @@ export class Tab extends EventEmitter<TabEventsInterface> {
         events: [],
       };
     });
-    // rechrome: below a root, only the refs there are known now. A limited depth leaves out what is in deeper frames.
+    // rechrome: below a root, only what is there has been read. A limited depth leaves out what is in deeper frames.
     if (root)
       this.refsOutdated = true;
     else if (tabSnapshot && !withoutAria && depth === undefined)
@@ -483,23 +497,22 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     return (await this.targetLocators([params]))[0];
   }
 
-  // rechrome: see refsOutdated.
-  async updateRefs() {
+  // rechrome: see refsOutdated. Never by reading the page again: that takes long, and if another page has come, it gives the
+  // same refs to other elements.
+  async dropChangedRefs(refs: string[]) {
     if (!this.refsOutdated)
       return;
-    const modalStates = await this._raceAgainstModalStates(async () => {
-      await this.page.ariaSnapshot({ mode: 'ai' });
-    });
+    const looks = Promise.all([...new Set(refs)].map(ref => this.page.locator(`aria-ref=${ref} unchanged`).count().catch(() => {})));
+    await this._raceAgainstModalStates(async () => void await looks);
     if (this._javaScriptBlocked())
       throw new Error('The page has opened a dialog. Answer it first.');
-    this.refsOutdated = !!modalStates.length;
+    await looks;
   }
 
   async targetLocators(params: { element?: string, target: string }[]): Promise<{ locator: playwright.Locator, resolved: string }[]> {
     await this._initializedPromise;
     const isRef = (target: string) => /^(f\d+)?e\d+$/.test(target);
-    if (params.some(param => isRef(param.target)))
-      await this.updateRefs();
+    await this.dropChangedRefs(params.map(param => param.target).filter(isRef));
     return Promise.all(params.map(async param => {
       if (!isRef(param.target)) {
         const selector = locatorOrSelectorAsSelector('javascript', param.target, this.context.config.testIdAttribute || 'data-testid');

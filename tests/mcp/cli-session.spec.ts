@@ -392,6 +392,12 @@ test('a session gives each snapshot a file of its own, and knows which files are
   });
   expect((await ask('wrote', { files: [...files.b, ...files.a, chosen, '/etc/hosts'] })).result).toEqual(files.a);
 
+  // What rech's daemon leaves here for the next one.
+  expect((await ask('keepSealed', {})).result).toEqual({});
+  await ask('keepSealed', { sealed: 'abc' });
+  expect((await ask('keepSealed', {})).result).toEqual({ sealed: 'abc' });
+  expect((await ask('watch', {})).result).toMatchObject({ keepsSealed: true });
+
   // rech's own scripts come without an option in the arguments.
   const late = Promise.withResolvers<void>();
   server.setRoute('/late', (req, res) => void late.promise.then(() => res.end()));
@@ -401,17 +407,16 @@ test('a session gives each snapshot a file of its own, and knows which files are
   expect(result.isError).toBeFalsy();
   expect(result.text).toContain('42');
 
-  // One of them follows every snapshot. It changes nothing, so the refs are still good, and the page isn't read again.
-  const readsOfClick = async (params: object) => {
-    await cli('-s=a', 'snapshot');
-    await ask('run', { args: { _: ['run-code', 'async page => await page.title()'] }, cwd: testInfo.outputPath(), json: true, wait: 'none', ...params });
-    await cli('-s=a', 'tracing-start');
-    expect((await cli('-s=a', 'click', 'e1')).exitCode).toBe(0);
-    const [, trace] = (await cli('-s=a', 'tracing-stop')).output.match(/\[Trace\]\((.*?)\)/)!;
-    return (await fs.promises.readFile(testInfo.outputPath(trace), 'utf8')).split('\n').filter(line => line.includes('ariaSnapshot') && line.includes('"type":"before"')).length;
+  // One of them follows every snapshot, and only reads. The refs are as good as before then, even that of a heading which
+  // has changed meanwhile, as a clock does.
+  const clickAfterScript = async (params: object) => {
+    const [, heading] = (await cli('-s=a', 'snapshot')).inlineSnapshot!.match(/heading .*\[ref=(\w+)\]/)!;
+    const tick = 'async page => await page.evaluate(() => { document.querySelector("h1").textContent += "!"; })';
+    await ask('run', { args: { _: ['run-code', tick] }, cwd: testInfo.outputPath(), json: true, wait: 'none', ...params });
+    return (await cli('-s=a', 'click', heading)).exitCode;
   };
-  expect(await readsOfClick({ onlyReads: true })).toBe(1);
-  expect(await readsOfClick({})).toBe(2);
+  expect(await clickAfterScript({ onlyReads: true })).toBe(0);
+  expect(await clickAfterScript({})).toBe(1);
 });
 
 const version = 'v' + require('../../packages/playwright-core/package.json').version;

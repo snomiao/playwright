@@ -378,6 +378,7 @@ const list = `<h1>Friends</h1><ul></ul><script>
 const refOf = (snapshot: string | undefined, text: string) => snapshot!.split('\n').find(line => line.includes(text))!.match(/\[ref=(\w+)\]/)![1];
 
 test('a ref is not used for an element that has become another', async ({ cli, server }) => {
+  test.slow();
   server.setContent('/', list, 'text/html');
   const names = async () => (await cli('--raw', 'eval', '() => names.join()')).output;
   const { snapshot } = await cli('open', server.PREFIX);
@@ -398,8 +399,93 @@ test('a ref is not used for an element that has become another', async ({ cli, s
   expect(script.exitCode).toBe(1);
   expect(await names()).toBe('"Berta,Carl"');
 
+  // The page changes by itself, and the only command since then just looks at it: Carl's button is gone, and he has Berta's.
+  const go = Promise.withResolvers<void>();
+  server.setRoute('/go', (req, res) => void go.promise.then(() => res.end()));
+  await cli('eval', '() => void fetch("/go").then(() => { remove("Berta"); void fetch("/gone"); })', '--wait=none');
+  const last = refOf((await cli('snapshot')).inlineSnapshot, 'Delete Berta');
+  const gone = server.waitForRequest('/gone');
+  go.resolve();
+  await gone;
+  await cli('screenshot');
+  expect((await cli('click', last)).exitCode).toBe(1);
+  expect(await names()).toBe('"Carl"');
+
   // What is still the same keeps its ref.
   expect((await cli('--raw', 'eval', 'element => element.textContent', title)).output).toBe('"Friends"');
+});
+
+test('a ref is not used on the page that has come since', async ({ cli, server }) => {
+  test.slow();
+  // Every page counts its refs from the start, also one in a frame.
+  for (const name of ['first', 'second']) {
+    server.setContent(`/${name}`, `<title>${name}</title><button onclick="document.title = 'pressed'">On the ${name} page</button><iframe src="/frame-${name}"></iframe>`, 'text/html');
+    server.setContent(`/frame-${name}`, `<button onclick="parent.document.title = 'pressed'">In the ${name} frame</button>`, 'text/html');
+  }
+  const refs = async () => {
+    const { inlineSnapshot } = await cli('snapshot');
+    return ['page', 'frame'].map(text => refOf(inlineSnapshot, `${text}" [ref`));
+  };
+  const title = async () => (await cli('--raw', 'eval', '() => document.title')).output;
+  // The page goes on only after the last command has been answered.
+  const goOn = async (code: string, to: string) => {
+    const go = Promise.withResolvers<void>();
+    server.setRoute('/go', (req, res) => void go.promise.then(() => res.end()));
+    await cli('eval', `() => void fetch('/go').then(() => { ${code} })`, '--wait=none');
+    const loaded = server.waitForRequest(to);
+    go.resolve();
+    await loaded;
+    await expect(async () => expect((await cli('run-code', `async page => page.frames().map(frame => frame.url()).join()`)).output).toContain(to)).toPass();
+  };
+
+  await cli('open', server.PREFIX + '/first');
+  await cli('eval', '() => { frames[0].document.querySelector("button").textContent += "?"; }');
+  expect((await cli('click', (await refs())[1])).exitCode).toBe(0);
+  const [button, framed] = await refs();
+  await goOn(`frames[0].location.href = '/frame-second'`, '/frame-second');
+  expect((await cli('click', framed)).exitCode).toBe(1);
+  expect(await title()).toBe('"first"');
+  expect((await cli('--raw', 'eval', 'element => element.textContent', button)).output).toBe('"On the first page"');
+
+  await goOn(`location.href = '/second'`, '/second');
+  const refused = await cli('click', button);
+  expect(refused.output + refused.error).toContain(`Ref ${button} not found`);
+  expect(refused.exitCode).toBe(1);
+  expect((await cli('run-code', `async page => await page.locator('aria-ref=${button}').click({ timeout: 1000 })`)).exitCode).toBe(1);
+  expect(await title()).toBe('"second"');
+
+  // Once the page was shown, it is that page's ref.
+  expect((await refs())[0]).toBe(button);
+  expect((await cli('click', button)).exitCode).toBe(0);
+  expect(await title()).toBe('"pressed"');
+});
+
+test('a failed download fails the command that has started it, and no later one', async ({ cli, server }) => {
+  const fail = Promise.withResolvers<void>();
+  server.setContent('/', '<a href="/report.csv" download>Export</a>', 'text/html');
+  server.setRoute('/report.csv', (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/csv', 'Content-Disposition': 'attachment; filename=report.csv', 'Content-Length': '1000' });
+    res.write('a,b\n');
+    void fail.promise.then(() => res.destroy());
+  });
+  const { snapshot } = await cli('open', server.PREFIX);
+  const link = refOf(snapshot, 'Export');
+
+  // The rest doesn't come, and the command has returned by then.
+  const started = await cli('click', link);
+  expect(started.output).toContain('- Downloading file report.csv ...');
+  expect(started.exitCode).toBe(0);
+  fail.resolve();
+  let later = await cli('tab-list');
+  await expect(async () => expect(later = later.output.includes('has failed') ? later : await cli('tab-list')).toMatchObject({ output: expect.stringContaining('- The download of report.csv has failed: ') })).toPass();
+  expect(later.output).not.toContain('### Error');
+  expect(later.exitCode).toBe(0);
+
+  // It ends while the command is still waiting.
+  const own = await cli('--raw', 'click', link);
+  expect(own.output).toContain('The download of report.csv has failed: ');
+  expect(own.output).not.toContain('earlier');
+  expect(own.exitCode).toBe(1);
 });
 
 test('refs outside of a partial snapshot stay in use', async ({ cli, server }) => {
@@ -409,6 +495,8 @@ test('refs outside of a partial snapshot stay in use', async ({ cli, server }) =
   const part = await cli('snapshot', ul);
   expect(part.inlineSnapshot).toContain('Delete Anna');
   expect(part.inlineSnapshot).not.toContain('Help');
+  // A snapshot of another kind, which has no refs.
+  expect((await cli('run-code', 'async page => await page.locator("ul").ariaSnapshot()')).output).toContain('Delete Anna');
   const { output, exitCode } = await cli('click', help);
   expect(output).toContain('Page Title: asked');
   expect(exitCode).toBe(0);

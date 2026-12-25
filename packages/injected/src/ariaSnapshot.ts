@@ -220,6 +220,26 @@ function computeAriaRef(ariaNode: aria.AriaNode, options: InternalOptions) {
   ariaNode.ref = ariaRef.ref;
 }
 
+// rechrome: an element that has got another ref since is not the one that `ref` was given for. With `unchanged`, neither is
+// one whose role or name has changed: it loses its ref, as it does when the page is read again.
+export function hasAriaRef(element: Element, ref: string, options: { unchanged: boolean }): boolean {
+  const ariaRef = (element as any)._ariaRef as AriaRef | undefined;
+  if (ariaRef?.ref !== ref)
+    return false;
+  if (!options.unchanged)
+    return true;
+  roleUtils.beginAriaCaches();
+  try {
+    const ariaNode = toAriaNode(element, { ...toInternalOptions({ mode: 'ai' }), refs: 'none' });
+    if (ariaNode?.role === ariaRef.role && ariaNode.name === ariaRef.name)
+      return true;
+    delete (element as any)._ariaRef;
+    return false;
+  } finally {
+    roleUtils.endAriaCaches();
+  }
+}
+
 function toAriaNode(element: Element, options: InternalOptions): aria.AriaNode | null {
   const active = element.ownerDocument.activeElement === element;
   if (element.nodeName === 'IFRAME') {

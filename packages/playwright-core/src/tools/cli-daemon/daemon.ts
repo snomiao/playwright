@@ -88,6 +88,9 @@ export async function startCliDaemonServer(
     await Promise.all(told);
   };
 
+  // rechrome: what rech's daemon wants the next one to have. We don't get the key.
+  let sealed: string | undefined;
+
   const server = net.createServer(socket => {
     const connection = new SocketConnection(socket);
     const abortController = new AbortController();
@@ -118,9 +121,12 @@ export async function startCliDaemonServer(
         } else if (method === 'wrote') {
           // rechrome: which of these files are from this session alone?
           await connection.send({ id, result: params.files.filter((file: string) => ownFiles.has(file)) });
+        } else if (method === 'keepSealed') {
+          sealed = params.sealed ?? sealed;
+          await connection.send({ id, result: { sealed } });
         } else if (method === 'watch') {
           watchers.add(connection);
-          await connection.send({ id, result: { pid: process.pid, extension: options.extensionSession?.info } });
+          await connection.send({ id, result: { pid: process.pid, extension: options.extensionSession?.info, keepsSealed: true } });
         } else if (method === 'focus') {
           const bringToFront = () => backend.bringToFront(params?.index);
           await connection.send({ id, result: await (options.extensionSession?.inFront(bringToFront) ?? bringToFront()) });

@@ -83,7 +83,7 @@ export class BrowserBackend implements ServerBackend {
       context.earlierFailures.splice(0, context.earlierFailures.length - 5);
     };
     keepFailures();
-    const onlyReads = tool.schema.type === 'readOnly' || !!rawArguments._meta?.onlyReads;
+    const onlyReads = !!rawArguments._meta?.onlyReads;
     context.setRunningTool(name);
     let responseObject: mcpServer.CallToolResult & { isClose?: boolean };
     try {

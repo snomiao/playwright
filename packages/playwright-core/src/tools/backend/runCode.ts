@@ -45,9 +45,9 @@ const runCode = defineTabTool({
       code = await fs.promises.readFile(resolvedPath, 'utf-8');
     }
     response.addCode(`await (${code})(page);`);
-    // rechrome: a script can use refs too.
-    if (code?.includes('aria-ref='))
-      await tab.updateRefs();
+    // rechrome: a script can use refs too, and may put a selector together from them.
+    if (code?.includes('aria-ref'))
+      await tab.dropChangedRefs(code.match(/\b(f\d+)?e\d+\b/g) ?? []);
     const __end__ = new ManualPromise<void>();
     const context: any = {
       page: tab.page,
