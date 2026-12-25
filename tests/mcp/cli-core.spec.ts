@@ -351,3 +351,240 @@ test('--raw on command without output', async ({ cli, server }) => {
   expect(output).not.toContain('### ');
   expect(output).not.toContain('Page URL');
 });
+
+// rechrome: only an answer that shows the page reads it.
+const list = `<h1>Friends</h1><ul></ul><script>
+  // Like a framework's list without keys: every row keeps its button, and only the text moves up.
+  let names = ['Anna', 'Bert', 'Berta', 'Carl'];
+  const show = () => {
+    const ul = document.querySelector('ul');
+    while (ul.children.length > names.length)
+      ul.lastChild.remove();
+    names.forEach((name, i) => {
+      const button = ul.children[i]?.firstChild ?? ul.appendChild(document.createElement('li')).appendChild(document.createElement('button'));
+      button.textContent = 'Delete ' + name;
+      button.onclick = () => {
+        if (confirm('Delete ' + name + '?'))
+          remove(name);
+      };
+    });
+  };
+  const remove = name => {
+    names = names.filter(n => n !== name);
+    show();
+  };
+  show();
+</script><footer><button onclick="document.title = 'asked'">Help</button></footer>`;
+const refOf = (snapshot: string | undefined, text: string) => snapshot!.split('\n').find(line => line.includes(text))!.match(/\[ref=(\w+)\]/)![1];
+
+test('a ref is not used for an element that has become another', async ({ cli, server }) => {
+  test.slow();
+  server.setContent('/', list, 'text/html');
+  const names = async () => (await cli('--raw', 'eval', '() => names.join()')).output;
+  const { snapshot } = await cli('open', server.PREFIX);
+  const [anna, bert, title] = ['Delete Anna', 'Delete Bert', 'heading'].map(text => refOf(snapshot, text));
+
+  // Neither answer shows the page, but Bert's button is Berta's now.
+  await cli('click', anna);
+  await cli('dialog-accept');
+  const refused = await cli('click', bert);
+  expect(refused.output + refused.error).toContain(`Ref ${bert} not found`);
+  expect(refused.exitCode).toBe(1);
+  expect(await names()).toBe('"Bert,Berta,Carl"');
+
+  // As a selector, or in a script, which may put it together. Berta's button is Carl's now.
+  const berta = refOf((await cli('snapshot')).inlineSnapshot, 'Delete Berta');
+  await cli('eval', '() => remove("Bert")');
+  for (const target of [`aria-ref=${berta}`, `locator('aria-ref=${berta}')`])
+    expect((await cli('click', target)).exitCode).toBe(1);
+  for (const selector of [`'aria-ref=${berta}'`, `'aria-ref=e' + ${berta.slice(1)}`, `\`aria-ref=e\${${berta.slice(1)}} >> text=Delete\``]) {
+    const script = await cli('run-code', `async page => await page.locator(${selector}).click({ timeout: 500 })`);
+    expect(script.output).toContain(`waiting for locator('aria-ref=${berta}')`);
+    expect(script.exitCode).toBe(1);
+  }
+  expect(await names()).toBe('"Berta,Carl"');
+
+  // The page has changed by itself since it was shown: Carl's button is gone, and he has Berta's.
+  const go = Promise.withResolvers<void>();
+  server.setRoute('/go', (req, res) => void go.promise.then(() => res.end()));
+  await cli('eval', '() => void fetch("/go").then(() => { remove("Berta"); void fetch("/gone"); })', '--wait=none');
+  const last = refOf((await cli('snapshot')).inlineSnapshot, 'Delete Berta');
+  const gone = server.waitForRequest('/gone');
+  go.resolve();
+  await gone;
+  // The error says so, and again when the same is simply tried again. Who does mean Carl gets a ref for that.
+  let carl = '';
+  for (const time of ['first', 'second']) {
+    const changed = await cli('click', last);
+    expect({ time, exitCode: changed.exitCode }).toEqual({ time, exitCode: 1 });
+    carl = (changed.output + changed.error).match(/its element is button "Delete Carl" (?:\[active\] )?\[ref=(\w+)\] now\. Use \1 if you mean that\./)![1];
+    expect(carl).not.toBe(last);
+  }
+  expect(await names()).toBe('"Carl"');
+  await cli('click', carl);
+  await cli('dialog-accept');
+  expect(await names()).toBe('""');
+
+  // What is still the same keeps its ref.
+  expect((await cli('--raw', 'eval', 'element => element.textContent', title)).output).toBe('"Friends"');
+});
+
+test('a command may change the element that it uses', async ({ cli, server }) => {
+  server.setContent('/', `
+    <button onclick="this.textContent = this.textContent === 'Play' ? 'Pause' : 'Play'">Play</button>
+    <h2 contenteditable onkeydown="if (event.key === 'Enter') { event.preventDefault(); document.title = this.textContent; }">Untitled</h2>
+    <div role="button" draggable="true" onmousedown="document.querySelector('#bin').textContent = 'Drop it here'">Card</div>
+    <div role="button" id="bin" ondragover="event.preventDefault()" ondrop="document.title = 'dropped'">Bin</div>
+  `, 'text/html');
+  const { snapshot } = await cli('open', server.PREFIX);
+  const [play, heading, card, bin] = ['Play', 'Untitled', 'Card', 'Bin'].map(text => refOf(snapshot, text));
+
+  const script = await cli('--raw', 'run-code', `async page => {
+    const button = page.locator('aria-ref=${play}');
+    await button.click();
+    const pressed = await button.textContent();
+    await page.click('aria-ref=${play}');
+    return [pressed, await button.textContent(), 'aria-ref=${play}'];
+  }`);
+  expect(script.output).toBe(`["Pause","Play","aria-ref=${play}"]`);
+
+  expect((await cli('fill', heading, 'Plans', '--submit')).output).toContain('Page Title: Plans');
+  expect((await cli('drag', card, bin)).output).toContain('Page Title: dropped');
+  // Changed by an earlier command, though.
+  expect((await cli('click', bin)).exitCode).toBe(1);
+});
+
+test('a ref outlives a moment in which its element is busy', async ({ cli, server }) => {
+  server.setContent('/', `<button onclick="document.title = 'saved'">Save</button>`, 'text/html');
+  server.setRoute('/saving', (req, res) => void setTimeout(() => res.end(), 1500));
+  const { snapshot } = await cli('open', server.PREFIX);
+  const save = refOf(snapshot, 'Save');
+  const show = (text: string) => `document.querySelector('button').textContent = '${text}'`;
+  await cli('eval', `() => { ${show('Saving…')}; void fetch('/saving').then(() => ${show('Save')}); }`, '--wait=none');
+  expect((await cli('click', save)).output).toContain('Page Title: saved');
+
+  await cli('eval', `() => { document.title = 'Editor'; ${show('Saving…')}; }`);
+  expect((await cli('click', save)).output).toContain('its element is button "Saving…" [active] [ref=');
+  await cli('eval', `() => { ${show('Save')}; }`);
+  expect((await cli('click', save)).output).toContain('Page Title: saved');
+
+  await cli('eval', `() => { document.querySelector('button').hidden = true; }`);
+  expect((await cli('click', save)).output).toContain('its element is hidden or has another role now');
+});
+
+test('what a field holds is not in the error about it', async ({ cli, server }) => {
+  server.setContent('/', `<input type="password" aria-label="Password" value="hunter2">`, 'text/html');
+  const { snapshot } = await cli('open', server.PREFIX);
+  await cli('eval', `() => document.querySelector('input').setAttribute('aria-label', 'New password')`);
+  const { output, exitCode } = await cli('fill', refOf(snapshot, 'Password'), 'x');
+  expect(exitCode).toBe(1);
+  expect(output).toContain('its element is textbox "New password" [ref=');
+  expect(output).not.toContain('hunter2');
+});
+
+test('a ref is not used on the page that has come since', async ({ cli, server }) => {
+  test.slow();
+  // Every page counts its refs from the start, also one in a frame.
+  for (const name of ['first', 'second']) {
+    server.setContent(`/${name}`, `<title>${name}</title><button onclick="document.title = 'pressed'">On the ${name} page</button><iframe src="/frame-${name}"></iframe>`, 'text/html');
+    server.setContent(`/frame-${name}`, `<button onclick="parent.document.title = 'pressed'">In the ${name} frame</button>`, 'text/html');
+  }
+  const refs = async () => {
+    const { inlineSnapshot } = await cli('snapshot');
+    return ['On the', 'In the'].map(text => refOf(inlineSnapshot, text));
+  };
+  const title = async () => (await cli('--raw', 'eval', '() => document.title')).output;
+  // The page goes on only after the last command has been answered.
+  const goOn = async (code: string, to: string) => {
+    const go = Promise.withResolvers<void>();
+    server.setRoute('/go', (req, res) => void go.promise.then(() => res.end()));
+    await cli('eval', `() => void fetch('/go').then(() => { ${code} })`, '--wait=none');
+    const loaded = server.waitForRequest(to);
+    go.resolve();
+    await loaded;
+    await expect(async () => expect((await cli('run-code', `async page => page.frames().map(frame => frame.url()).join()`)).output).toContain(to)).toPass();
+  };
+
+  await cli('open', server.PREFIX + '/first');
+  const [, changed] = await refs();
+  await cli('eval', '() => { frames[0].document.querySelector("button").textContent += "?"; }');
+  expect((await cli('click', changed)).exitCode).toBe(1);
+  const [button, framed] = await refs();
+  await goOn(`frames[0].location.href = '/frame-second'`, '/frame-second');
+  expect((await cli('click', framed)).exitCode).toBe(1);
+  expect(await title()).toBe('"first"');
+  expect((await cli('--raw', 'eval', 'element => element.textContent', button)).output).toBe('"On the first page"');
+
+  await goOn(`location.href = '/second'`, '/second');
+  const refused = await cli('click', button);
+  expect(refused.output + refused.error).toContain(`Ref ${button} not found`);
+  expect(refused.exitCode).toBe(1);
+  expect((await cli('run-code', `async page => await page.locator('aria-ref=${button}').click({ timeout: 1000 })`)).exitCode).toBe(1);
+  expect(await title()).toBe('"second"');
+
+  // Once the page was shown, it is that page's ref.
+  expect((await refs())[0]).toBe(button);
+  expect((await cli('click', button)).exitCode).toBe(0);
+  expect(await title()).toBe('"pressed"');
+});
+
+test('a failed download fails the command that has started it, and no later one', async ({ cli, server }) => {
+  test.slow();
+  const fail = Promise.withResolvers<void>();
+  server.setContent('/', '<a href="/report.csv" download>Export</a>', 'text/html');
+  server.setRoute('/report.csv', (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/csv', 'Content-Disposition': 'attachment; filename=report.csv', 'Content-Length': '1000' });
+    res.write('a,b\n');
+    void fail.promise.then(() => res.destroy());
+  });
+  // The command that hears of it may be any.
+  const hearsOfIt = async (...command: string[]) => {
+    let answer = await cli(...command);
+    await expect(async () => expect(answer = answer.output.includes('has failed') ? answer : await cli(...command)).toMatchObject({ output: expect.stringContaining('- The download of report.csv has failed: ') })).toPass();
+    expect(answer.output).not.toContain('### Error');
+    expect(answer.exitCode).toBe(0);
+  };
+  const { snapshot } = await cli('open', server.PREFIX);
+  const link = refOf(snapshot, 'Export');
+
+  // The rest doesn't come, and the command has returned by then.
+  const started = await cli('click', link);
+  expect(started.output).toContain('- Downloading file report.csv ...');
+  expect(started.exitCode).toBe(0);
+  fail.resolve();
+  await hearsOfIt('tab-list');
+
+  // It ends while the command is still waiting.
+  const own = await cli('--raw', 'click', link);
+  expect(own.output).toContain('The download of report.csv has failed: ');
+  expect(own.exitCode).toBe(1);
+
+  // The page starts one by itself, between two commands.
+  const go = Promise.withResolvers<void>();
+  server.setRoute('/go', (req, res) => void go.promise.then(() => res.end()));
+  await cli('eval', '() => void fetch("/go").then(() => document.querySelector("a").click())', '--wait=none');
+  go.resolve();
+  await hearsOfIt('tab-list');
+
+  // The page is gone when somebody asks, and the first to ask only wants a value.
+  await cli('eval', '() => void setTimeout(() => document.querySelector("a").click(), 500)', '--wait=none');
+  await new Promise(f => setTimeout(f, 2000));
+  const { output, exitCode } = await cli('--raw', 'eval', '() => 1 + 1');
+  expect(output).toBe('2');
+  expect(exitCode).toBe(0);
+  await hearsOfIt('goto', server.EMPTY_PAGE);
+});
+
+test('refs outside of a partial snapshot stay in use', async ({ cli, server }) => {
+  server.setContent('/', list, 'text/html');
+  const { snapshot } = await cli('open', server.PREFIX);
+  const [ul, help] = ['- list', 'Help'].map(text => refOf(snapshot, text));
+  const part = await cli('snapshot', ul);
+  expect(part.inlineSnapshot).toContain('Delete Anna');
+  expect(part.inlineSnapshot).not.toContain('Help');
+  // A snapshot of another kind, which has no refs.
+  expect((await cli('run-code', 'async page => await page.locator("ul").ariaSnapshot()')).output).toContain('Delete Anna');
+  const { output, exitCode } = await cli('click', help);
+  expect(output).toContain('Page Title: asked');
+  expect(exitCode).toBe(0);
+});

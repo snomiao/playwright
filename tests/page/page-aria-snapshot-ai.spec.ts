@@ -54,6 +54,39 @@ it('should generate refs', async ({ page }) => {
   `);
 });
 
+// rechrome: see ariaRefs.ts.
+it('should give a command only the element that the snapshot has shown', async ({ page }) => {
+  await page.setContent(`<button>One</button><iframe srcdoc="<button>Framed</button>"></iframe>`);
+  await expect(page.frameLocator('iframe').locator('button')).toBeVisible();
+  const snapshot = await snapshotForAI(page);
+  for (const [name, button] of [['One', page.locator('button')], ['Framed', page.frameLocator('iframe').locator('button')]] as const) {
+    const ref = snapshot.match(new RegExp(`button "${name}" \\[ref=(\\w+)\\]`))![1];
+    const found = async () => await Promise.all(['1:', '2:', ':', ''].map(command => page.locator(`aria-ref=${command}${ref}`).count()));
+    expect(await page.locator(`aria-ref=1:${ref}`).textContent()).toBe(name);
+    await button.evaluate(e => { e.textContent = 'Another'; });
+    expect(await found()).toEqual([1, 0, 0, 1]);
+    await button.evaluate((e, name) => { e.textContent = name; }, name);
+    expect(await found()).toEqual([1, 1, 1, 1]);
+    await button.evaluate(e => e.setAttribute('role', 'link'));
+    expect(await found()).toEqual([1, 1, 0, 1]);
+  }
+});
+
+it('should give an element its ref back when it is what it was', async ({ page }) => {
+  await page.setContent(`<button>Save</button>`);
+  const refAs = async (name: string) => {
+    await page.locator('button').evaluate((e, name) => { e.textContent = name; }, name);
+    return (await snapshotForAI(page)).match(/button "(.*)" \[ref=(\w+)\]/)!.slice(1).join();
+  };
+  for (const expected of ['Save,e2', 'Saving…,e3', 'Saved,e4', 'Save,e2', 'Saving…,e3'])
+    expect(await refAs(expected.split(',')[0])).toBe(expected);
+
+  // It may be a clock: it doesn't keep the refs of everything that it has ever been.
+  for (let i = 0; i < 10; i++)
+    await refAs(`12:00:0${i}`);
+  expect(await refAs('Save')).toBe('Save,e15');
+});
+
 it('should list iframes', async ({ page }) => {
   await page.setContent(`
     <h1>Hello</h1>

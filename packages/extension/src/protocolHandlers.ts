@@ -132,6 +132,9 @@ const ALLOWED_CHROME_COMMANDS = new Set([
   'chrome.tabs.remove',
 ]);
 
+// Chrome's own default leaves out browsers and tabs.
+const NO_SERVICE_WORKERS = [{ type: 'service_worker', exclude: true }, { type: 'browser', exclude: true }, { type: 'tab', exclude: true }, {}];
+
 export class ProtocolV2Handler implements ProtocolHandler {
   private _context: RelayContext;
 
@@ -142,6 +145,11 @@ export class ProtocolV2Handler implements ProtocolHandler {
   async handleCommand(message: ProtocolCommand): Promise<any> {
     if (ALLOWED_CHROME_COMMANDS.has(message.method)) {
       const args = (message.params ?? []) as any[];
+      // rechrome: Playwright has Chrome pause the workers of a page until it says go on. The connect page's worker is
+      // this extension: started again after a stop, it would wait forever, and no client could connect any more.
+      // Playwright has no use for a page's service workers, it detaches from them at once.
+      if (message.method === 'chrome.debugger.sendCommand' && args[1] === 'Target.setAutoAttach' && args[2] && !args[2].filter)
+        args[2] = { ...args[2], filter: NO_SERVICE_WORKERS };
       if (message.method === 'chrome.tabs.remove')
         this._context.notifyTabsRemoving(args[0]);
       const result = await invokeChromeMethod(message.method, args);

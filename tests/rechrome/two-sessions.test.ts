@@ -6,7 +6,7 @@
 // Which session gets a tab that a page opens, when two sessions have tabs in one window (rechrome #184).
 import { expect, test } from 'bun:test';
 
-type Tab = { id: number; url: string; groupId: number; openerTabId?: number };
+type Tab = { id: number; url: string; pendingUrl?: string; groupId: number; openerTabId?: number };
 
 // A stand-in for Chrome with tab groups. As in Chrome, a page's popup is created in the page's group, with the tab in
 // front as its opener.
@@ -24,7 +24,7 @@ class FakeChrome {
       removeListener: (l: any) => this._listeners.get(name)?.delete(l),
     });
     (globalThis as any).chrome = {
-      runtime: { getManifest: () => ({ version: '0' }) },
+      runtime: { getManifest: () => ({ version: '0' }), getURL: (path: string) => `chrome-extension://test/${path}` },
       action: { setBadgeText: async () => {}, setTitle: async () => {}, setBadgeBackgroundColor: async () => {} },
       tabGroups: { update: async () => {} },
       tabs: {
@@ -60,6 +60,9 @@ class FakeChrome {
   }
 }
 
+// A tab that Chrome opens for another program: no group, the tab in front as its opener, and not loaded yet.
+const opened = (browser: FakeChrome, id: number, address: string): Tab => ({ id, url: '', pendingUrl: address, groupId: -1, openerTabId: browser.front });
+
 const settle = () => Bun.sleep(20);
 
 async function setUp() {
@@ -88,7 +91,7 @@ async function setUp() {
     } };
     const connection = new RelayConnection(ws, 2);
     const group = new ConnectedTabGroup(connection, [{ ...browser.tabs.get(tabId)! }] as any, session, { tabs, session: { session } as any, relayUrl: '' });
-    return { group, act: () => send('chrome.debugger.sendCommand', { tabId }, 'Runtime.evaluate', {}), tabs: () => [...connection.attachedTabs] };
+    return { group, send, act: () => send('chrome.debugger.sendCommand', { tabId }, 'Runtime.evaluate', {}), tabs: () => [...connection.attachedTabs] };
   };
   return { browser, connect, list, users };
 }
@@ -117,6 +120,53 @@ test('a tab opened by the session in the back is its own, not the one of the ses
   expect(list.get(4)).toBe('front');
   back.group.close('done');
   front.group.close('done');
+});
+
+test("another session's connect page is not the session's in front", async () => {
+  for (const loaded of [false, true]) {
+    const { browser, connect } = await setUp();
+    const front = connect('front', 1);
+    await settle();
+    front.act();
+    const page = opened(browser, 2, 'chrome-extension://test/connect.html?attempt=x');
+    if (loaded)
+      Object.assign(page, { url: page.pendingUrl, pendingUrl: undefined });
+    browser.tabs.set(2, page);
+    browser.fire('created', { ...page });
+    await settle();
+    expect({ loaded, tabs: front.tabs() }).toEqual({ loaded, tabs: [1] });
+    expect(browser.tabs.get(2)!.groupId).toBe(-1);
+
+    // Pages of other extensions and of the web are not meant.
+    const other = opened(browser, 3, 'chrome-extension://test2/connect.html');
+    browser.tabs.set(3, other);
+    browser.fire('created', { ...other });
+    await settle();
+    expect(front.tabs()).toEqual([1, 3]);
+    front.group.close('done');
+  }
+});
+
+test("no client has Chrome pause the service workers of its pages: the connect page's is the extension itself", async () => {
+  const { connect } = await setUp();
+  const sent: any[] = [];
+  (globalThis as any).chrome.debugger.sendCommand = async (_: any, method: string, params: any) => {
+    sent.push([method, params]);
+    return {};
+  };
+  const { group, send } = connect('a', 1);
+  await settle();
+  const params = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
+  send('chrome.debugger.sendCommand', { tabId: 1 }, 'Target.setAutoAttach', params);
+  send('chrome.debugger.sendCommand', { tabId: 1 }, 'Target.setAutoAttach', { ...params, filter: [{}] });
+  send('chrome.debugger.sendCommand', { tabId: 1 }, 'Page.enable');
+  await settle();
+  expect(sent).toEqual([
+    ['Target.setAutoAttach', { ...params, filter: [{ type: 'service_worker', exclude: true }, { type: 'browser', exclude: true }, { type: 'tab', exclude: true }, {}] }],
+    ['Target.setAutoAttach', { ...params, filter: [{}] }],
+    ['Page.enable', undefined],
+  ]);
+  group.close('done');
 });
 
 test('a tab the user opens from the session in the back stays theirs', async () => {

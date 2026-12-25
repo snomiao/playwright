@@ -32,6 +32,7 @@ type AriaRef = {
   role: string;
   name: string;
   ref: string;
+  usedBy?: Set<string>;
 };
 
 let lastRef = 0;
@@ -211,13 +212,37 @@ function computeAriaRef(ariaNode: aria.AriaNode, options: InternalOptions) {
   if (options.refs === 'interactable' && (!ariaNode.box.visible || !ariaNode.receivesPointerEvents))
     return;
 
+  // rechrome: an element that is only busy for a moment, as a button that says "Saving…", gets its ref back afterwards.
   const element = ariaNodeElement(ariaNode);
-  let ariaRef = (element as any)._ariaRef as AriaRef | undefined;
-  if (!ariaRef || ariaRef.role !== ariaNode.role || ariaRef.name !== ariaNode.name) {
+  const ariaRefs: AriaRef[] = (element as any)._ariaRefs ??= [];
+  let ariaRef = ariaRefs.find(({ role, name }) => role === ariaNode.role && name === ariaNode.name);
+  if (!ariaRef) {
     ariaRef = { role: ariaNode.role, name: ariaNode.name, ref: (options.refPrefix ?? '') + 'e' + (++lastRef) };
-    (element as any)._ariaRef = ariaRef;
+    ariaRefs.unshift(ariaRef);
+    ariaRefs.splice(10);
   }
   ariaNode.ref = ariaRef.ref;
+}
+
+// rechrome: for a command that hasn't used it yet (see ariaRefs.ts), an element whose role or name has changed is not the one that
+// `ref` was given for.
+export function hasAriaRef(element: Element, ref: string, command: string | undefined): boolean {
+  const ariaRef = ((element as any)._ariaRefs as AriaRef[] | undefined)?.find(ariaRef => ariaRef.ref === ref);
+  if (!ariaRef)
+    return false;
+  if (command === undefined || ariaRef.usedBy?.has(command))
+    return true;
+  roleUtils.beginAriaCaches();
+  try {
+    const ariaNode = toAriaNode(element, { ...toInternalOptions({ mode: 'ai' }), refs: 'none' });
+    if (ariaNode?.role !== ariaRef.role || ariaNode.name !== ariaRef.name)
+      return false;
+  } finally {
+    roleUtils.endAriaCaches();
+  }
+  if (command)
+    (ariaRef.usedBy ??= new Set()).add(command);
+  return true;
 }
 
 function toAriaNode(element: Element, options: InternalOptions): aria.AriaNode | null {

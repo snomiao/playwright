@@ -25,6 +25,7 @@ import type { Tab } from './tab';
 const evaluateSchema = optionalElementSchema.extend({
   function: z.string().describe('() => { /* code */ } or (element) => { /* code */ } when element is provided'),
   filename: z.string().optional().describe('Filename to save the result to. If not provided, result is returned as text.'),
+  wait: z.enum(['none']).optional().describe('Use none to return at once, without waiting for requests or a navigation that the function started.'),
 });
 
 const evaluate = defineTabTool({
@@ -69,7 +70,7 @@ const evaluate = defineTabTool({
 
       const text = JSON.stringify(evalResult.result, null, 2) ?? 'undefined';
       await response.addResult('Evaluation result', text, { prefix: 'result', ext: 'json', suggestedFilename: params.filename });
-    }).catch(e => {
+    }, params.wait).catch(e => {
       response.addError(e instanceof Error ? e.message : String(e));
     });
   },

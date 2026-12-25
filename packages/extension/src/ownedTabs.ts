@@ -226,6 +226,10 @@ async function blankTab(tabId: number, attached: boolean): Promise<void> {
   });
 }
 
+// Chrome leaves the debugger on a tab when it stops the worker. The next worker can't attach then: "Another debugger
+// is already attached". A session that got such a tab back would go on in a new one.
+const detachFormerWorker = (tabId: number) => within(chrome.debugger.detach({ tabId }).catch(() => {}), 1_000);
+
 // ─── The list ──────────────────────────────────────────────────────────────
 
 export class OwnedTabs {
@@ -297,6 +301,7 @@ export class OwnedTabs {
       const tab = await getTab(record.tabId);
       if (!tab)
         continue;
+      await detachFormerWorker(record.tabId);
       // In another group, or in none: the user took it while the worker was away.
       if (tab.groupId !== record.groupId) {
         this._kept.add(record.tabId);

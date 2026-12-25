@@ -39,6 +39,8 @@ class FakeChrome {
   history = new Map<number, { url: string, transitionType: string }[]>();
   typedAt = new Map<number, number>();
   removed: number[] = [];
+  // Tabs that still have the debugger of a worker that Chrome stopped.
+  debugged = new Set<number>();
   // Called before each step, with its name and tab. What it returns is waited for.
   step: (name: string, tabId?: number) => unknown = () => {};
   private _listeners = new Map<string, Set<(...args: any[]) => void>>();
@@ -89,7 +91,10 @@ class FakeChrome {
       debugger: {
         onEvent: event('debugger'), onDetach: event('debuggerDetached'),
         getTargets: async () => [],
-        attach: async () => {}, detach: async () => {},
+        attach: async () => {}, detach: async ({ tabId }: any) => {
+          if (!this.debugged.delete(tabId))
+            throw new Error(`Debugger is not attached to the tab with id: ${tabId}.`);
+        },
         sendCommand: async ({ tabId }: any, method: string) => {
           await this.step(method, tabId);
           return method === 'Page.getNavigationHistory' ? { entries: this.history.get(tabId) ?? [] } : {};
@@ -273,6 +278,14 @@ test('each tab is looked at again when its turn comes, not only after the search
   expect(browser.removed.sort()).toEqual([1, 5]);
   expect(tabs.map(tab => [tab.id, tab.closed]).sort()).toEqual([[1, true], [5, true]]);
   expect(report).toMatchObject({ total: 2, closed: 2 });
+});
+
+test('a worker takes the debugger of the one before it off the tabs of the list, and off no other', async () => {
+  const browser = new FakeChrome([{ ...justLost(1), lostAt: undefined }, justLost(2)]).add(1, 'https://a.test/', { groupId: CLOSING }).add(2, 'https://b.test/', { groupId: CLOSING }).add(3, 'https://user.test/');
+  browser.debugged = new Set([1, 3]);
+  const { takeBack } = await start(browser);
+  expect([...browser.debugged]).toEqual([3]);
+  expect((await takeBack()).sort()).toEqual([1, 2]);
 });
 
 test('a tab that is closing is not given back, and one that was given back is not closed', async () => {

@@ -19,7 +19,7 @@ import { asLocator } from '@isomorphic/locatorGenerators';
 import { parseAttributeSelector, parseSelector, stringifySelector, visitAllSelectorParts } from '@isomorphic/selectorParser';
 import { cacheNormalizedWhitespaces, normalizeWhiteSpace, trimStringWithEllipsis } from '@isomorphic/stringUtils';
 
-import { generateAriaTree, getAllElementsMatchingExpectAriaTemplate, matchesExpectAriaTemplate, renderAriaTree, findNewElement } from './ariaSnapshot';
+import { generateAriaTree, getAllElementsMatchingExpectAriaTemplate, matchesExpectAriaTemplate, renderAriaTree, findNewElement, hasAriaRef } from './ariaSnapshot';
 import { beginDOMCaches, enclosingShadowRootOrDocument, endDOMCaches, isElementVisible, isInsideScope, parentElementOrShadowHost, setGlobalOptions } from './domUtils';
 import { Highlight } from './highlight';
 import { kLayoutSelectorNames, layoutSelectorScore } from './layoutSelectorUtils';
@@ -321,6 +321,13 @@ export class InjectedScript {
       if (previousSnapshot)
         incremental = renderAriaTree(ariaSnapshot, options, previousSnapshot).text;
       this._lastAriaSnapshotForTrack.set(options.track, ariaSnapshot);
+    }
+    // rechrome: refs outside of a part that is read alone stay in use, and a snapshot without refs takes none away.
+    if (options.mode !== 'ai' || node !== this.document.body) {
+      for (const [ref, element] of this._lastAriaSnapshotForQuery?.elements ?? []) {
+        if (element.isConnected && !ariaSnapshot.elements.has(ref))
+          ariaSnapshot.elements.set(ref, element);
+      }
     }
     this._lastAriaSnapshotForQuery = ariaSnapshot;
     return { full: rendered.text, incremental, iframeRefs: ariaSnapshot.iframeRefs, iframeDepths: rendered.iframeDepths };
@@ -712,8 +719,10 @@ export class InjectedScript {
 
   _createAriaRefEngine() {
     const queryAll = (root: SelectorRoot, selector: string): Element[] => {
-      const result = this._lastAriaSnapshotForQuery?.elements?.get(selector);
-      return result && result.isConnected ? [result] : [];
+      // rechrome: `17:e5` is e5 as command 17 uses it, see hasAriaRef.
+      const [, command, ref] = selector.match(/^(?:(\d*):)?(.*)$/s)!;
+      const result = this._lastAriaSnapshotForQuery?.elements?.get(ref);
+      return result && result.isConnected && hasAriaRef(result, ref, command) ? [result] : [];
     };
     return { queryAll };
   }

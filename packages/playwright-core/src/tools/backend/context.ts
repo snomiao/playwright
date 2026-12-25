@@ -108,6 +108,8 @@ export class Context {
 
   private _runningToolName: string | undefined;
   private _pendingUnhandledRejections: unknown[] = [];
+  // rechrome: of downloads, and of what earlier scripts left behind. Nobody waits for them.
+  private _failures: { text: string, startTime: number }[] = [];
   private _unhandledRejectionListeners = new Set<(reason: unknown) => void>();
   private _onUnhandledRejection = (reason: unknown) => {
     this._pendingUnhandledRejections.push(reason);
@@ -132,6 +134,18 @@ export class Context {
     this._tabs.length = 0;
     this._currentTab = undefined;
     await this.stopVideoRecording();
+  }
+
+  // rechrome: kept for the next answer that has room for it.
+  addFailure(text: string, startTime = 0) {
+    this._failures.push({ text, startTime });
+    this._failures.splice(0, this._failures.length - 20);
+  }
+
+  takeFailures(startedSince = 0): string[] {
+    const taken = this._failures.filter(failure => failure.startTime >= startedSince);
+    this._failures = this._failures.filter(failure => failure.startTime < startedSince);
+    return taken.map(failure => failure.text);
   }
 
   drainPendingUnhandledRejections(): unknown[] {

@@ -122,7 +122,7 @@ export class FrameSelectors {
     if (info.parsed.parts[0].name !== 'aria-ref')
       return frame;
     const body = info.parsed.parts[0].body as string;
-    const match = body.match(/^f(\d+)e\d+$/);
+    const match = body.match(/^(?:\d*:)?f(\d+)e\d+$/);
     if (!match)
       return frame;
     const frameSeq = +match[1];
