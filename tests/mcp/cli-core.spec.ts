@@ -424,7 +424,7 @@ test('a ref is not used on the page that has come since', async ({ cli, server }
   }
   const refs = async () => {
     const { inlineSnapshot } = await cli('snapshot');
-    return ['page', 'frame'].map(text => refOf(inlineSnapshot, `${text}" [ref`));
+    return ['On the', 'In the'].map(text => refOf(inlineSnapshot, text));
   };
   const title = async () => (await cli('--raw', 'eval', '() => document.title')).output;
   // The page goes on only after the last command has been answered.
@@ -439,8 +439,9 @@ test('a ref is not used on the page that has come since', async ({ cli, server }
   };
 
   await cli('open', server.PREFIX + '/first');
+  const [, changed] = await refs();
   await cli('eval', '() => { frames[0].document.querySelector("button").textContent += "?"; }');
-  expect((await cli('click', (await refs())[1])).exitCode).toBe(0);
+  expect((await cli('click', changed)).exitCode).toBe(1);
   const [button, framed] = await refs();
   await goOn(`frames[0].location.href = '/frame-second'`, '/frame-second');
   expect((await cli('click', framed)).exitCode).toBe(1);
