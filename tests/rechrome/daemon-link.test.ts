@@ -113,9 +113,9 @@ async function until(isTrue: () => boolean, ms = 4_000) {
   throw new Error('Timed out: ' + isTrue);
 }
 
-async function startLinks(open: Opens = async () => ({}), isConnecting = () => false): Promise<DaemonLinks> {
+async function startLinks(open: Opens = async () => ({}), inTheWay: (sessions: string[]) => string | undefined = () => undefined): Promise<DaemonLinks> {
   const { DaemonLinks } = await import('../../packages/extension/src/daemonLink');
-  const links = new DaemonLinks(open, isConnecting);
+  const links = new DaemonLinks(open, inTheWay);
   cleanups.push(() => links.clear());
   return links;
 }
@@ -150,19 +150,24 @@ test('the daemon opens a session, and hears it when that fails', async () => {
   expect(browser.alarms.get('rechLinks')).toEqual({ periodInMinutes: 0.125 });
 });
 
-test('it reloads for the version in its folder, once, and not while a session starts', async () => {
-  const browser = new FakeChrome(); const daemon = startDaemon(); let isConnecting = true;
-  const links = await startLinks(undefined, () => isConnecting);
+test('it reloads for the version in its folder, once, and not while something is in the way', async () => {
+  const browser = new FakeChrome(); const daemon = startDaemon(); let problem: string | undefined = 'A session is just starting';
+  const comeBack: string[][] = [];
+  const links = await startLinks(undefined, sessions => {
+    comeBack.push(sessions);
+    return problem;
+  });
   await links.add(daemon.link);
   await until(() => !!daemon.up.length);
-  const reload = (version: string) => daemon.call('reload', { version });
+  const reload = (version: string, sessions?: string[]) => daemon.call('reload', { version, sessions });
   expect(await reload('0.2.6')).toMatchObject({ error: 'Version 0.2.6 is running' });
   expect(await reload('0.2.7')).toMatchObject({ error: 'Version 0.2.6 is in the folder' });
   browser.inFolder = '0.2.7';
   expect(await reload('0.2.7')).toMatchObject({ error: 'A session is just starting' });
-  isConnecting = false;
+  problem = undefined;
   expect(browser.reloads).toBe(0);
-  expect(await reload('0.2.7')).toMatchObject({ result: {} });
+  expect(await reload('0.2.7', ['session-a'])).toMatchObject({ result: {} });
+  expect(comeBack).toEqual([[], ['session-a']]);
   await until(() => browser.reloads === 1);
 
   // If the old worker is back after that, another reload won't help either.

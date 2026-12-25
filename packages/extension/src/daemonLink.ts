@@ -66,9 +66,10 @@ export class DaemonLinks {
   private _ready: Promise<void>;
 
   // `_open` starts the session that a connect page with this address would start. If it needs a window for that and
-  // there is none, it says so, unless it may open the first one. `_isConnecting`: a session is just starting.
+  // there is none, it says so, unless it may open the first one. `_inTheWay`: why the extension can't reload now. That
+  // ends every connection, and only these sessions open again after it.
   // Listeners must be added while the worker's script runs, or the event that woke it is lost.
-  constructor(private _open: (connectUrl: string, firstWindow: boolean) => Promise<{ windowless?: boolean }>, private _isConnecting: () => boolean) {
+  constructor(private _open: (connectUrl: string, firstWindow: boolean) => Promise<{ windowless?: boolean }>, private _inTheWay: (sessions: string[]) => string | undefined) {
     chrome.alarms.onAlarm.addListener(alarm => {
       if (alarm.name === ALARM)
         void this._ready.then(() => this._links.forEach(link => this._connect(link)));
@@ -210,7 +211,7 @@ export class DaemonLinks {
     if (method === 'prove')
       await chrome.storage.local.set({ [PROOF_KEY]: params.proof });
     else if (method === 'reload')
-      await this._reload(params.version);
+      await this._reload(params.version, params.sessions ?? []);
     else
       throw new Error(`Unknown method: ${method}`);
     return {};
@@ -220,7 +221,7 @@ export class DaemonLinks {
     return (await chrome.storage.local.get(RELOAD_KEY))[RELOAD_KEY];
   }
 
-  private async _reload(version: string): Promise<void> {
+  private async _reload(version: string, sessions: string[]): Promise<void> {
     if (version === workerVersion())
       throw new Error(`Version ${version} is running`);
     // The daemon copies the manifest last. When that one is new, the other files are, too.
@@ -230,8 +231,9 @@ export class DaemonLinks {
     // Chrome turns an extension off that reloads itself again and again.
     if (await this._reloadedFor() === version)
       throw new Error(`After a reload for ${version}, ${workerVersion()} was still running`);
-    if (this._isConnecting())
-      throw new Error('A session is just starting');
+    const problem = this._inTheWay(sessions);
+    if (problem)
+      throw new Error(problem);
     await chrome.storage.local.set({ [RELOAD_KEY]: version });
     // The answer goes first. This ends all sessions; their tabs wait for them.
     setTimeout(() => chrome.runtime.reload(), 100);

@@ -636,6 +636,25 @@ test('a session that opens twice at once over the link goes on in one of them, a
   await Promise.all([openOverLink(profile, { during }), openOverLink(profile, { during })]);
 });
 
+test('no reload under a client that would not come back after it', async () => {
+  expect.assertions(5);
+  const browser = new FakeChrome().add(1, 'https://a.test/');
+  const { profile, connect } = await start(browser);
+  const inTheWay = (...sessions: string[]) => profile._inTheWay(sessions);
+  expect(inTheWay()).toBeUndefined();
+  browser.api.tabs.create = (create => async (options: any) => {
+    expect(inTheWay('session-a')).toBe('A session is just starting');
+    return await create(options);
+  })(browser.api.tabs.create);
+  await openOverLink(profile, { during: async () => {
+    expect([inTheWay('session-b', 'session-a'), inTheWay('session-b'), inTheWay()]).toEqual([undefined, 'Another client is connected', 'Another client is connected']);
+    const other = await connect([1], undefined); // as plain Playwright does
+    expect(inTheWay('session-a')).toBe('Another client is connected');
+    other.onclose();
+    expect(inTheWay('session-a')).toBeUndefined();
+  } });
+});
+
 test('when the extension can open no tab, the relay is still free for the connect page', async () => {
   // The old tab sleeps, so the session needs a new one.
   const browser = new FakeChrome([justLost(71)]).add(71, 'https://a.test/', { groupId: CLOSING, discarded: true });

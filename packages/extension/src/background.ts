@@ -102,7 +102,7 @@ export class PlaywrightExtension {
   // notes that there are none.
   private _lastClosed = { at: 0, pinned: false };
   // rechrome: the daemon opens sessions over these, without the connect page.
-  private _daemonLinks = new DaemonLinks((connectUrl, firstWindow) => this._openForDaemon(connectUrl, firstWindow), () => !!this._connecting.size || !!this._comingBack.size || this._pendingConnections.isWaiting);
+  private _daemonLinks = new DaemonLinks((connectUrl, firstWindow) => this._openForDaemon(connectUrl, firstWindow), sessions => this._inTheWay(sessions));
   private _tokenChanges = 0;
 
   private _isConnected(tabId: number): boolean {
@@ -317,6 +317,15 @@ export class PlaywrightExtension {
     for (const end = Date.now() + 5_000; tab.url !== url && Date.now() < end; tab = await chrome.tabs.get(tab.id!))
       await new Promise(resolve => setTimeout(resolve, 20));
     return tab as TabWithId;
+  }
+
+  // rechrome: why the extension can't reload now. A client that the daemon doesn't name, such as one of plain Playwright
+  // or of another daemon, would lose its connection for good.
+  private _inTheWay(sessions: string[]): string | undefined {
+    if (this._connecting.size || this._comingBack.size || this._pendingConnections.isWaiting)
+      return 'A session is just starting';
+    const isKnown = (group: ConnectedTabGroup) => !!group.owner && sessions.includes(group.owner.session.session);
+    return [...this._activeGroups].every(isKnown) ? undefined : 'Another client is connected';
   }
 
   // rechrome: takes the link that a client leaves, as long as the token is the one that let it in.
