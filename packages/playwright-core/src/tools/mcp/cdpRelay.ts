@@ -85,6 +85,8 @@ export interface ExtensionSession {
   readonly info: ExtensionInfo | undefined;
   readonly end: SessionEnd | undefined;
   endTabs(params: any): Promise<any>;
+  // A session in the background may bring a tab to the front only while `action` runs.
+  inFront<T>(action: () => Promise<T>): Promise<T>;
 }
 
 // The extension closes the connection itself with code 1000 and a reason. Chrome sends 1001 when the
@@ -118,6 +120,10 @@ export class CDPRelayServer implements ExtensionSession {
   private _protocolVersion: number;
   private _handler: ExtensionProtocolHandler;
   private _extensionConnectionPromise = new ManualPromise<void>();
+  // rechrome: the session works behind what the user looks at. Every command it sends to Chrome comes through here,
+  // so whoever asks for a tab in front, a tool or a script, gets an answer but not the user's screen.
+  private _background = process.env.PLAYWRIGHT_MCP_BACKGROUND === '1';
+  private _inFront = 0;
   info: ExtensionInfo | undefined;
   end: SessionEnd | undefined;
 
@@ -134,7 +140,7 @@ export class CDPRelayServer implements ExtensionSession {
     };
 
     if (this._protocolVersion >= 2)
-      this._handler = new ExtensionProtocolV2(sendCommand);
+      this._handler = new ExtensionProtocolV2(sendCommand, this._background);
     else
       this._handler = new ExtensionProtocolV1(sendCommand);
 
@@ -269,6 +275,15 @@ export class CDPRelayServer implements ExtensionSession {
     return await this._extensionConnection!.send('rechrome.endTabs', [params]);
   }
 
+  async inFront<T>(action: () => Promise<T>): Promise<T> {
+    ++this._inFront;
+    try {
+      return await action();
+    } finally {
+      --this._inFront;
+    }
+  }
+
   stop(): void {
     this._closeConnections('Server stopped');
     this._wss.close();
@@ -382,6 +397,11 @@ export class CDPRelayServer implements ExtensionSession {
       }
       case 'Browser.setDownloadBehavior': {
         return { };
+      }
+      case 'Page.bringToFront': {
+        if (this._background && !this._inFront)
+          return { };
+        break;
       }
     }
     const handled = await this._handler.handleCDPCommand(method, params, sessionId);

@@ -18,6 +18,7 @@
 import { RelayConnection, debugLog } from './relayConnection';
 
 import type { CloseReport, OwnedTabs, RechSession, TabPolicy } from './ownedTabs';
+import type { FrontTabs } from './frontTabs';
 
 const PLAYWRIGHT_GROUP_TITLE = 'pw';
 const PLAYWRIGHT_GROUP_COLOR = 'green';
@@ -81,6 +82,12 @@ export async function cleanupStalePlaywrightGroups(ownedTabs: OwnedTabs): Promis
 // recorded in `owner.tabs`, which closes them if the session gets lost. Every other tab in the group
 // is the user's: picked in the connect page, dragged in, or opened by a click of theirs.
 export type GroupOwner = { tabs: OwnedTabs; session: RechSession; relayUrl: string };
+export type GroupOptions = {
+  pickedByUser?: boolean;
+  tookBack?: boolean;
+  // Set when the session works in the background: the user then keeps the tab they have in front.
+  frontTabs?: FrontTabs;
+};
 export type EndTabsParams = { keep?: boolean; skipVisible?: boolean; policy?: TabPolicy };
 export type EndTabsReport = CloseReport & {
   // Tabs the user added to the session. They stay open.
@@ -101,7 +108,7 @@ export class ConnectedTabGroup {
 
   onclose?: () => void;
 
-  constructor(connection: RelayConnection, selectedTabs: chrome.tabs.Tab[], clientName?: string, readonly owner?: GroupOwner, options: { pickedByUser?: boolean, tookBack?: boolean } = {}) {
+  constructor(connection: RelayConnection, selectedTabs: chrome.tabs.Tab[], clientName?: string, readonly owner?: GroupOwner, private _options: GroupOptions = {}) {
     this._connection = connection;
     this._groupTitle = groupTitle(clientName, selectedTabs[0].url);
     this._selectedTabIds = new Set(selectedTabs.map(tab => tab.id!));
@@ -119,20 +126,21 @@ export class ConnectedTabGroup {
     // `didInitialize` arrives, so it sees a fully populated tab model by the
     // time it handles `Target.setAutoAttach`.
     for (const tab of selectedTabs) {
-      if (!options.pickedByUser)
+      if (!_options.pickedByUser)
         this._recordTab(tab.id!);
       this._connection.attachTab(tab);
     }
+    if (this.owner || _options.frontTabs)
+      chrome.webNavigation.onCreatedNavigationTarget.addListener(this._onPageOpenedTabListener);
     if (!this.owner) {
       this._connection.didInitialize();
       return;
     }
-    chrome.webNavigation.onCreatedNavigationTarget.addListener(this._onPageOpenedTabListener);
     this._connection.oncommand = (method, params) => this._onCommand(method, params);
     this._connection.didInitialize([{
       version: chrome.runtime.getManifest().version,
       graceMs: this.owner.session.graceMs,
-      tookBack: options.tookBack ? selectedTabs.length : 0,
+      tookBack: _options.tookBack ? selectedTabs.length : 0,
     }]);
   }
 
@@ -196,8 +204,11 @@ export class ConnectedTabGroup {
   // so it looks like one the user dragged in, and names the tab in front as its opener, so only this
   // event says where it came from.
   private _onPageOpenedTab({ sourceTabId, tabId }: { sourceTabId: number, tabId: number }): void {
-    if (this._connection.attachedTabs.has(sourceTabId) && this._connection.isActing)
-      this._recordTab(tabId);
+    if (!this._connection.attachedTabs.has(sourceTabId) || !this._connection.isActing)
+      return;
+    this._recordTab(tabId);
+    // Chrome opens it in front. Whoever is watching the page that opened it goes along.
+    void this._options.frontTabs?.giveBack(tabId, sourceTabId);
   }
 
   private _onTabUpdated(tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab): void {
