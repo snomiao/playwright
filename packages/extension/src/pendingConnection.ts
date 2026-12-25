@@ -17,6 +17,9 @@
 
 import { RelayConnection, debugLog } from './relayConnection';
 
+// The client gives up after this long. Its page may stay open.
+const WAIT_MS = 30_000;
+
 interface PendingEntry {
   connect(): Promise<RelayConnection>;
   close(reason: string): void;
@@ -58,6 +61,12 @@ class DeferredPending implements PendingEntry {
 
 export class PendingConnections {
   private _map = new Map<number, PendingEntry>();
+  private _lastAt = 0;
+
+  // Whether a client may still connect through one of the pages.
+  get isWaiting(): boolean {
+    return !!this._map.size && Date.now() < this._lastAt + WAIT_MS;
+  }
 
   constructor() {
     chrome.tabs.onRemoved.addListener(this._onTabRemoved.bind(this));
@@ -67,6 +76,7 @@ export class PendingConnections {
   // v2 records only the descriptor; the WS opens lazily in `take` once the
   // user clicks Allow.
   async create(selectorTabId: number, mcpRelayUrl: string, protocolVersion: number): Promise<void> {
+    this._lastAt = Date.now();
     if (protocolVersion !== 1) {
       this._map.set(selectorTabId, new DeferredPending(mcpRelayUrl, protocolVersion));
       return;

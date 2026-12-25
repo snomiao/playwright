@@ -15,12 +15,15 @@
  * limitations under the License.
  */
 
+import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { defineConfig } from 'vite';
 import { extensionLicenses } from './licensePlugin';
 
 export default defineConfig({
   plugins: [extensionLicenses()],
+  // The worker says which code it is. See src/version.ts.
+  define: { WORKER_VERSION: JSON.stringify(JSON.parse(readFileSync(resolve(__dirname, 'manifest.json'), 'utf8')).version) },
   build: {
     lib: {
       entry: resolve(__dirname, 'src/background.ts'),

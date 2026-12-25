@@ -21,6 +21,7 @@ import { ConnectedTabGroup, cleanupStalePlaywrightGroups, isNonDebuggableUrl } f
 import { OwnedTabs, rechParams, startPage } from './ownedTabs';
 import { FrontTabs } from './frontTabs';
 import { DaemonLinks } from './daemonLink';
+import { workerVersion } from './version';
 
 import type { RechSession } from './ownedTabs';
 
@@ -98,7 +99,7 @@ export class PlaywrightExtension {
   // rechrome: what the user looks at, for the sessions that work in the background.
   private _frontTabs = new FrontTabs();
   // rechrome: the daemon opens sessions over these, without the connect page.
-  private _daemonLinks = new DaemonLinks(connectUrl => this._openForDaemon(connectUrl));
+  private _daemonLinks = new DaemonLinks(connectUrl => this._openForDaemon(connectUrl), () => !!this._connecting.size || !!this._comingBack.size || this._pendingConnections.isWaiting);
 
   private _isConnected(tabId: number): boolean {
     return [...this._connecting].flat().includes(tabId) || [...this._activeGroups].some(group => group.holds(tabId));
@@ -358,7 +359,7 @@ export class PlaywrightExtension {
         throw new Error(`Unknown method: ${method}`);
       return await this._ownedTabs.leftovers(selectorTabId, behind, close);
     };
-    connection.didInitialize([{ version: chrome.runtime.getManifest().version, leftovers: true }]);
+    connection.didInitialize([{ version: workerVersion(), leftovers: true }]);
   }
 
   private async _getTabs(): Promise<chrome.tabs.Tab[]> {

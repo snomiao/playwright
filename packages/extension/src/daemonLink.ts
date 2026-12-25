@@ -13,10 +13,15 @@
 //
 // Chrome stops a worker after 30 idle seconds. Messages keep it running (since Chrome 116), and an alarm brings
 // it back if it stopped anyway: sooner than the daemon stops waiting for it (10 s).
+//
+// Over the link, the daemon can also have the extension reload itself, once a newer version is in its folder.
 
 import { debugLog } from './relayConnection';
+import { workerVersion } from './version';
 
 const STORE_KEY = 'rechLinks';
+// The version that this worker reloaded for, until that one runs.
+const RELOAD_KEY = 'rechReloadedFor';
 const ALARM = 'rechLinks';
 const KEEPALIVE_MS = 20_000;
 const ANSWER_MS = 5_000;
@@ -55,9 +60,9 @@ export class DaemonLinks {
   private _retries = new Map<string, number>();
   private _ready: Promise<void>;
 
-  // `_open` starts the session that a connect page with this address would start.
+  // `_open` starts the session that a connect page with this address would start. `_isConnecting`: one is just starting.
   // Listeners must be added while the worker's script runs, or the event that woke it is lost.
-  constructor(private _open: (connectUrl: string) => Promise<void>) {
+  constructor(private _open: (connectUrl: string) => Promise<void>, private _isConnecting: () => boolean) {
     chrome.alarms.onAlarm.addListener(alarm => {
       if (alarm.name === ALARM)
         void this._ready.then(() => this._links.forEach(link => this._connect(link)));
@@ -73,6 +78,9 @@ export class DaemonLinks {
     this._links = (Array.isArray(stored) ? stored : []).filter(isLink);
     this._links.forEach(link => this._connect(link));
     this._setAlarm();
+    const reloadedFor = await this._reloadedFor();
+    if (reloadedFor && reloadedFor === workerVersion())
+      await chrome.storage.local.remove(RELOAD_KEY);
   }
 
   private _save(): void {
@@ -140,7 +148,7 @@ export class DaemonLinks {
     const keepAlive = setInterval(() => isUp && socket.send(JSON.stringify({ method: 'ping' })), KEEPALIVE_MS);
     const send = (message: object) => socket.readyState === WebSocket.OPEN && socket.send(JSON.stringify(message));
 
-    socket.onopen = () => send({ method: 'hello', params: { id: link.id, nonce: mine, version: chrome.runtime.getManifest().version } });
+    socket.onopen = () => send({ method: 'hello', params: { id: link.id, nonce: mine, version: workerVersion(), manifest: chrome.runtime.getManifest().version } });
     socket.onmessage = async event => {
       const message = JSON.parse(event.data);
       if (!isUp) {
@@ -160,10 +168,13 @@ export class DaemonLinks {
         }
         return;
       }
-      if (message.method !== 'open')
-        return;
       try {
-        await this._open(message.params.url);
+        if (message.method === 'open')
+          await this._open(message.params.url);
+        else if (message.method === 'reload')
+          await this._reload(message.params.version);
+        else
+          return;
         send({ id: message.id, result: {} });
       } catch (error: any) {
         send({ id: message.id, error: error.message });
@@ -177,6 +188,27 @@ export class DaemonLinks {
       this._sockets.delete(link.id);
       this._onLost(link, event.code);
     };
+  }
+
+  private async _reloadedFor(): Promise<string | undefined> {
+    return (await chrome.storage.local.get(RELOAD_KEY))[RELOAD_KEY];
+  }
+
+  private async _reload(version: string): Promise<void> {
+    if (version === workerVersion())
+      throw new Error(`Version ${version} is running`);
+    // The daemon copies the manifest last. When that one is new, the other files are, too.
+    const inFolder = (await (await fetch(chrome.runtime.getURL('manifest.json'))).json()).version;
+    if (inFolder !== version)
+      throw new Error(`Version ${inFolder} is in the folder`);
+    // Chrome turns an extension off that reloads itself again and again.
+    if (await this._reloadedFor() === version)
+      throw new Error(`After a reload for ${version}, ${workerVersion()} was still running`);
+    if (this._isConnecting())
+      throw new Error('A session is just starting');
+    await chrome.storage.local.set({ [RELOAD_KEY]: version });
+    // The answer goes first. This ends all sessions; their tabs wait for them.
+    setTimeout(() => chrome.runtime.reload(), 100);
   }
 
   private _onLost(link: StoredLink, code: number): void {

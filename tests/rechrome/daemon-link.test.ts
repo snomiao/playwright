@@ -16,6 +16,10 @@ afterEach(() => cleanups.splice(0).reverse().forEach(cleanup => cleanup()));
 class FakeChrome {
   stored: any = {};
   alarms = new Map<string, { periodInMinutes: number }>();
+  // The version of the running worker, and the one in the extension's folder.
+  version = '0.2.6';
+  inFolder = '0.2.6';
+  reloads = 0;
   private _onAlarm: ((alarm: { name: string }) => void)[] = [];
 
   constructor() {
@@ -27,8 +31,15 @@ class FakeChrome {
     this._onAlarm = [];
     const ignored = { addListener: () => {} };
     (globalThis as any).chrome = {
-      runtime: { onStartup: ignored, onInstalled: ignored, getManifest: () => ({ version: '0.2.6' }) },
-      storage: { local: { get: async (key: string) => structuredClone({ [key]: this.stored[key] }), set: async (values: any) => { Object.assign(this.stored, structuredClone(values)); } } },
+      runtime: {
+        onStartup: ignored, onInstalled: ignored, getManifest: () => ({ version: this.version }), reload: () => { ++this.reloads; },
+        getURL: () => `data:application/json,${JSON.stringify({ version: this.inFolder })}`,
+      },
+      storage: { local: {
+        get: async (key: string) => structuredClone({ [key]: this.stored[key] }),
+        set: async (values: any) => { Object.assign(this.stored, structuredClone(values)); },
+        remove: async (key: string) => { delete this.stored[key]; },
+      } },
       alarms: {
         onAlarm: { addListener: (listener: any) => this._onAlarm.push(listener) },
         create: async (name: string, options: { periodInMinutes: number }) => { this.alarms.set(name, options); },
@@ -73,15 +84,17 @@ function startDaemon({ key = KEY, refuse, port = 0 }: { key?: string; refuse?: n
   const sign = (who: string, id: string, nonces: string[]) => createHmac('sha256', key).update(['rech-link', who, id, url, ...nonces].join('\n')).digest('hex');
   const stop = () => void server.stop(true);
   cleanups.push(stop);
+  const call = async (method: string, params: object) => {
+    const id = seen.length + 1;
+    up[0].send(JSON.stringify({ id, method, params }));
+    await until(() => seen.some(message => message.id === id));
+    return seen.find(message => message.id === id)!;
+  };
   return {
     seen, up, stop, port: server.port!,
     link: { id: 'profile-1', url, key: KEY } as DaemonLink,
-    open: async (address: string) => {
-      const id = seen.length + 1;
-      up[0].send(JSON.stringify({ id, method: 'open', params: { url: address } }));
-      await until(() => seen.some(message => message.id === id));
-      return seen.find(message => message.id === id)!;
-    },
+    call,
+    open: (address: string) => call('open', { url: address }),
   };
 }
 
@@ -93,9 +106,9 @@ async function until(isTrue: () => boolean, ms = 4_000) {
   throw new Error('Timed out: ' + isTrue);
 }
 
-async function startLinks(open: (connectUrl: string) => Promise<void> = async () => {}): Promise<DaemonLinks> {
+async function startLinks(open: (connectUrl: string) => Promise<void> = async () => {}, isConnecting = () => false): Promise<DaemonLinks> {
   const { DaemonLinks } = await import('../../packages/extension/src/daemonLink');
-  const links = new DaemonLinks(open);
+  const links = new DaemonLinks(open, isConnecting);
   cleanups.push(() => links.clear());
   return links;
 }
@@ -121,6 +134,37 @@ test('the daemon opens a session, and hears it when that fails', async () => {
   await Bun.sleep(50);
   expect(daemon.up).toHaveLength(1);
   expect(browser.alarms.get('rechLinks')).toEqual({ periodInMinutes: 0.125 });
+});
+
+test('it reloads for the version in its folder, once, and not while a session starts', async () => {
+  const browser = new FakeChrome(); const daemon = startDaemon(); let isConnecting = true;
+  const links = await startLinks(undefined, () => isConnecting);
+  await links.add(daemon.link);
+  await until(() => !!daemon.up.length);
+  const reload = (version: string) => daemon.call('reload', { version });
+  expect(await reload('0.2.6')).toMatchObject({ error: 'Version 0.2.6 is running' });
+  expect(await reload('0.2.7')).toMatchObject({ error: 'Version 0.2.6 is in the folder' });
+  browser.inFolder = '0.2.7';
+  expect(await reload('0.2.7')).toMatchObject({ error: 'A session is just starting' });
+  isConnecting = false;
+  expect(browser.reloads).toBe(0);
+  expect(await reload('0.2.7')).toMatchObject({ result: {} });
+  await until(() => browser.reloads === 1);
+
+  // If the old worker is back after that, another reload won't help either.
+  daemon.up[0].close();
+  await until(() => !daemon.up.length);
+  browser.startWorker();
+  const old = await startLinks();
+  await until(() => !!daemon.up.length);
+  expect(await reload('0.2.7')).toMatchObject({ error: 'After a reload for 0.2.7, 0.2.6 was still running' });
+  await old.clear();
+
+  // The new one is ready for the next.
+  browser.version = '0.2.7';
+  browser.startWorker();
+  await startLinks();
+  await until(() => !browser.stored.rechReloadedFor);
 });
 
 test('whoever listens at the address without the key can open nothing', async () => {

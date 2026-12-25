@@ -16,6 +16,7 @@
  */
 
 import { RelayConnection, debugLog } from './relayConnection';
+import { workerVersion } from './version';
 
 import type { CloseReport, OwnedTabs, RechSession, TabPolicy } from './ownedTabs';
 import type { FrontTabs } from './frontTabs';
@@ -144,7 +145,7 @@ export class ConnectedTabGroup {
       return;
     }
     this._connection.didInitialize([{
-      version: chrome.runtime.getManifest().version,
+      version: workerVersion(),
       graceMs: this.owner.session.graceMs,
       tookBack: _options.tookBack ? selectedTabs.length : 0,
     }]);

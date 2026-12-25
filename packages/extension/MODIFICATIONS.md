@@ -14,6 +14,7 @@ Modified by rechrome contributors:
 - `src/daemonLink.ts` (added): a standing link to the rech daemon, over which a session opens
   without a start of Chrome.
 - `src/ui/session.html` (added): the empty page where such a session's tab starts.
+- `src/version.ts` (added): which version of the worker runs. `vite.sw.config.mts` builds it in.
 - `src/background.ts`, `src/connectedTabGroup.ts`, `src/pendingConnection.ts`,
   `src/relayConnection.ts`: concurrent clients, client tab groups, shorter titles,
   recovery from stalled relay connections, whose tab is whose, and why a connection ends.
