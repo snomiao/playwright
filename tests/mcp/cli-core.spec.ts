@@ -392,14 +392,19 @@ test('a ref is not used for an element that has become another', async ({ cli, s
   expect(refused.exitCode).toBe(1);
   expect(await names()).toBe('"Bert,Berta,Carl"');
 
-  // A script that uses one: Berta's button is Carl's now.
+  // As a selector, or in a script, which may put it together. Berta's button is Carl's now.
   const berta = refOf((await cli('snapshot')).inlineSnapshot, 'Delete Berta');
   await cli('eval', '() => remove("Bert")');
-  const script = await cli('run-code', `async page => await page.locator('aria-ref=${berta}').click({ timeout: 1000 })`);
-  expect(script.exitCode).toBe(1);
+  for (const target of [`aria-ref=${berta}`, `locator('aria-ref=${berta}')`])
+    expect((await cli('click', target)).exitCode).toBe(1);
+  for (const selector of [`'aria-ref=${berta}'`, `'aria-ref=e' + ${berta.slice(1)}`, `\`aria-ref=e\${${berta.slice(1)}} >> text=Delete\``]) {
+    const script = await cli('run-code', `async page => await page.locator(${selector}).click({ timeout: 500 })`);
+    expect(script.output).toContain(`waiting for locator('aria-ref=${berta}')`);
+    expect(script.exitCode).toBe(1);
+  }
   expect(await names()).toBe('"Berta,Carl"');
 
-  // The page changes by itself, and the only command since then just looks at it: Carl's button is gone, and he has Berta's.
+  // The page has changed by itself since it was shown: Carl's button is gone, and he has Berta's.
   const go = Promise.withResolvers<void>();
   server.setRoute('/go', (req, res) => void go.promise.then(() => res.end()));
   await cli('eval', '() => void fetch("/go").then(() => { remove("Berta"); void fetch("/gone"); })', '--wait=none');
@@ -407,12 +412,53 @@ test('a ref is not used for an element that has become another', async ({ cli, s
   const gone = server.waitForRequest('/gone');
   go.resolve();
   await gone;
-  await cli('screenshot');
-  expect((await cli('click', last)).exitCode).toBe(1);
+  const changed = await cli('click', last);
+  expect(changed.output + changed.error).toContain('its element has another role or name now');
+  expect(changed.exitCode).toBe(1);
   expect(await names()).toBe('"Carl"');
 
   // What is still the same keeps its ref.
   expect((await cli('--raw', 'eval', 'element => element.textContent', title)).output).toBe('"Friends"');
+});
+
+test('a command may change the element that it uses', async ({ cli, server }) => {
+  server.setContent('/', `
+    <button onclick="this.textContent = this.textContent === 'Play' ? 'Pause' : 'Play'">Play</button>
+    <h2 contenteditable onkeydown="if (event.key === 'Enter') { event.preventDefault(); document.title = this.textContent; }">Untitled</h2>
+    <div role="button" draggable="true" ondragstart="document.querySelector('#bin').textContent = 'Drop it here'">Card</div>
+    <div role="button" id="bin" ondragover="event.preventDefault()" ondrop="document.title = 'dropped'">Bin</div>
+  `, 'text/html');
+  const { snapshot } = await cli('open', server.PREFIX);
+  const [play, heading, card, bin] = ['Play', 'Untitled', 'Card', 'Bin'].map(text => refOf(snapshot, text));
+
+  const script = await cli('--raw', 'run-code', `async page => {
+    const button = page.locator('aria-ref=${play}');
+    await button.click();
+    const pressed = await button.textContent();
+    await page.click('aria-ref=${play}');
+    return [pressed, await button.textContent(), 'aria-ref=${play}'];
+  }`);
+  expect(script.output).toBe(`["Pause","Play","aria-ref=${play}"]`);
+
+  expect((await cli('fill', heading, 'Plans', '--submit')).output).toContain('Page Title: Plans');
+  expect((await cli('drag', card, bin)).output).toContain('Page Title: dropped');
+  // Changed by an earlier command, though.
+  expect((await cli('click', bin)).exitCode).toBe(1);
+});
+
+test('a ref outlives a moment in which its element is busy', async ({ cli, server }) => {
+  server.setContent('/', `<button onclick="document.title = 'saved'">Save</button>`, 'text/html');
+  server.setRoute('/saving', (req, res) => void setTimeout(() => res.end(), 1500));
+  const { snapshot } = await cli('open', server.PREFIX);
+  const save = refOf(snapshot, 'Save');
+  const show = (text: string) => `document.querySelector('button').textContent = '${text}'`;
+  await cli('eval', `() => { ${show('Saving…')}; void fetch('/saving').then(() => ${show('Save')}); }`, '--wait=none');
+  expect((await cli('click', save)).output).toContain('Page Title: saved');
+
+  await cli('eval', `() => { document.title = 'Editor'; ${show('Saving…')}; }`);
+  expect((await cli('click', save)).exitCode).toBe(1);
+  await cli('eval', `() => { ${show('Save')}; }`);
+  expect((await cli('click', save)).output).toContain('Page Title: saved');
 });
 
 test('a ref is not used on the page that has come since', async ({ cli, server }) => {
@@ -462,6 +508,7 @@ test('a ref is not used on the page that has come since', async ({ cli, server }
 });
 
 test('a failed download fails the command that has started it, and no later one', async ({ cli, server }) => {
+  test.slow();
   const fail = Promise.withResolvers<void>();
   server.setContent('/', '<a href="/report.csv" download>Export</a>', 'text/html');
   server.setRoute('/report.csv', (req, res) => {
@@ -469,6 +516,13 @@ test('a failed download fails the command that has started it, and no later one'
     res.write('a,b\n');
     void fail.promise.then(() => res.destroy());
   });
+  // The command that hears of it may be any.
+  const hearsOfIt = async (...command: string[]) => {
+    let answer = await cli(...command);
+    await expect(async () => expect(answer = answer.output.includes('has failed') ? answer : await cli(...command)).toMatchObject({ output: expect.stringContaining('- The download of report.csv has failed: ') })).toPass();
+    expect(answer.output).not.toContain('### Error');
+    expect(answer.exitCode).toBe(0);
+  };
   const { snapshot } = await cli('open', server.PREFIX);
   const link = refOf(snapshot, 'Export');
 
@@ -477,16 +531,27 @@ test('a failed download fails the command that has started it, and no later one'
   expect(started.output).toContain('- Downloading file report.csv ...');
   expect(started.exitCode).toBe(0);
   fail.resolve();
-  let later = await cli('tab-list');
-  await expect(async () => expect(later = later.output.includes('has failed') ? later : await cli('tab-list')).toMatchObject({ output: expect.stringContaining('- The download of report.csv has failed: ') })).toPass();
-  expect(later.output).not.toContain('### Error');
-  expect(later.exitCode).toBe(0);
+  await hearsOfIt('tab-list');
 
   // It ends while the command is still waiting.
   const own = await cli('--raw', 'click', link);
   expect(own.output).toContain('The download of report.csv has failed: ');
-  expect(own.output).not.toContain('earlier');
   expect(own.exitCode).toBe(1);
+
+  // The page starts one by itself, between two commands.
+  const go = Promise.withResolvers<void>();
+  server.setRoute('/go', (req, res) => void go.promise.then(() => res.end()));
+  await cli('eval', '() => void fetch("/go").then(() => document.querySelector("a").click())', '--wait=none');
+  go.resolve();
+  await hearsOfIt('tab-list');
+
+  // The page is gone when somebody asks, and the first to ask only wants a value.
+  await cli('eval', '() => void setTimeout(() => document.querySelector("a").click(), 500)', '--wait=none');
+  await new Promise(f => setTimeout(f, 2000));
+  const { output, exitCode } = await cli('--raw', 'eval', '() => 1 + 1');
+  expect(output).toBe('2');
+  expect(exitCode).toBe(0);
+  await hearsOfIt('goto', server.EMPTY_PAGE);
 });
 
 test('refs outside of a partial snapshot stay in use', async ({ cli, server }) => {

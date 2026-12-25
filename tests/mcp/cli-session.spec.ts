@@ -406,17 +406,6 @@ test('a session gives each snapshot a file of its own, and knows which files are
   late.resolve();
   expect(result.isError).toBeFalsy();
   expect(result.text).toContain('42');
-
-  // One of them follows every snapshot, and only reads. The refs are as good as before then, even that of a heading which
-  // has changed meanwhile, as a clock does.
-  const clickAfterScript = async (params: object) => {
-    const [, heading] = (await cli('-s=a', 'snapshot')).inlineSnapshot!.match(/heading .*\[ref=(\w+)\]/)!;
-    const tick = 'async page => await page.evaluate(() => { document.querySelector("h1").textContent += "!"; })';
-    await ask('run', { args: { _: ['run-code', tick] }, cwd: testInfo.outputPath(), json: true, wait: 'none', ...params });
-    return (await cli('-s=a', 'click', heading)).exitCode;
-  };
-  expect(await clickAfterScript({ onlyReads: true })).toBe(0);
-  expect(await clickAfterScript({})).toBe(1);
 });
 
 const version = 'v' + require('../../packages/playwright-core/package.json').version;

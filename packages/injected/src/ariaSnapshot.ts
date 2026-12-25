@@ -32,6 +32,7 @@ type AriaRef = {
   role: string;
   name: string;
   ref: string;
+  usedBy?: Set<string>;
 };
 
 let lastRef = 0;
@@ -220,24 +221,25 @@ function computeAriaRef(ariaNode: aria.AriaNode, options: InternalOptions) {
   ariaNode.ref = ariaRef.ref;
 }
 
-// rechrome: an element that has got another ref since is not the one that `ref` was given for. With `unchanged`, neither is
-// one whose role or name has changed: it loses its ref, as it does when the page is read again.
-export function hasAriaRef(element: Element, ref: string, options: { unchanged: boolean }): boolean {
+// rechrome: an element that has got another ref since is not the one that `ref` was given for. For a command that hasn't used
+// it yet (see ariaRefs.ts), neither is one whose role or name has changed. It keeps its ref: it may only be busy for a moment.
+export function hasAriaRef(element: Element, ref: string, command: string | undefined): boolean {
   const ariaRef = (element as any)._ariaRef as AriaRef | undefined;
   if (ariaRef?.ref !== ref)
     return false;
-  if (!options.unchanged)
+  if (command === undefined || ariaRef.usedBy?.has(command))
     return true;
   roleUtils.beginAriaCaches();
   try {
     const ariaNode = toAriaNode(element, { ...toInternalOptions({ mode: 'ai' }), refs: 'none' });
-    if (ariaNode?.role === ariaRef.role && ariaNode.name === ariaRef.name)
-      return true;
-    delete (element as any)._ariaRef;
-    return false;
+    if (ariaNode?.role !== ariaRef.role || ariaNode.name !== ariaRef.name)
+      return false;
   } finally {
     roleUtils.endAriaCaches();
   }
+  if (command)
+    (ariaRef.usedBy ??= new Set()).add(command);
+  return true;
 }
 
 function toAriaNode(element: Element, options: InternalOptions): aria.AriaNode | null {

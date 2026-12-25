@@ -719,10 +719,10 @@ export class InjectedScript {
 
   _createAriaRefEngine() {
     const queryAll = (root: SelectorRoot, selector: string): Element[] => {
-      // rechrome: `aria-ref=e5 unchanged` is for a ref from before a command that may have changed the page.
-      const [ref, unchanged] = selector.split(' ');
+      // rechrome: `17:e5` is e5 as command 17 uses it, see hasAriaRef.
+      const [, command, ref] = selector.match(/^(?:(\d*):)?(.*)$/s)!;
       const result = this._lastAriaSnapshotForQuery?.elements?.get(ref);
-      return result && result.isConnected && hasAriaRef(result, ref, { unchanged: !!unchanged }) ? [result] : [];
+      return result && result.isConnected && hasAriaRef(result, ref, command) ? [result] : [];
     };
     return { queryAll };
   }

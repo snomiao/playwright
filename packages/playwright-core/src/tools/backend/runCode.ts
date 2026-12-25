@@ -20,6 +20,7 @@ import vm from 'vm';
 import * as z from 'zod';
 import { ManualPromise } from '@isomorphic/manualPromise';
 
+import { newCommand, scriptFor } from './ariaRefs';
 import { defineTabTool } from './tool';
 
 const codeSchema = z.object({
@@ -45,9 +46,9 @@ const runCode = defineTabTool({
       code = await fs.promises.readFile(resolvedPath, 'utf-8');
     }
     response.addCode(`await (${code})(page);`);
-    // rechrome: a script can use refs too, and may put a selector together from them.
-    if (code?.includes('aria-ref'))
-      await tab.dropChangedRefs(code.match(/\b(f\d+)?e\d+\b/g) ?? []);
+    // rechrome: a script can use refs too.
+    if (code)
+      code = scriptFor(newCommand(), code);
     const __end__ = new ManualPromise<void>();
     const context: any = {
       page: tab.page,

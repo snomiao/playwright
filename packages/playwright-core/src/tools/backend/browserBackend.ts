@@ -15,6 +15,7 @@
  */
 
 import debug from 'debug';
+import { withoutCommand } from './ariaRefs';
 import { Context } from './context';
 import { Response } from './response';
 import { SessionLog } from './sessionLog';
@@ -79,18 +80,14 @@ export class BrowserBackend implements ServerBackend {
     const response = new Response(context, name, parsedArguments, { relativeTo: cwd, raw, json });
     // rechrome: a promise that an earlier script didn't wait for, or a route handler that it set. Not a failure of this command.
     const keepFailures = () => {
-      context.earlierFailures.push(...context.drainPendingUnhandledRejections().map(formatRejectionReason));
-      context.earlierFailures.splice(0, context.earlierFailures.length - 5);
+      for (const reason of context.drainPendingUnhandledRejections().slice(-5))
+        context.addFailure(`Something that an earlier script left behind has failed: ${formatRejectionReason(reason)}`);
     };
     keepFailures();
-    const onlyReads = !!rawArguments._meta?.onlyReads;
     context.setRunningTool(name);
     let responseObject: mcpServer.CallToolResult & { isClose?: boolean };
     try {
-      await tool.handle(context, parsedArguments, response, signal).finally(() => {
-        for (const tab of onlyReads ? [] : context.tabs())
-          tab.refsOutdated = true;
-      });
+      await tool.handle(context, parsedArguments, response, signal);
       if (name !== 'browser_run_code_unsafe')
         keepFailures();
       for (const reason of context.drainPendingUnhandledRejections())
@@ -105,6 +102,10 @@ export class BrowserBackend implements ServerBackend {
     }
     if (this._disconnected)
       responseObject.isClose = true;
+    for (const content of responseObject.content) {
+      if (content.type === 'text')
+        content.text = withoutCommand(content.text);
+    }
     return responseObject;
   }
 }
