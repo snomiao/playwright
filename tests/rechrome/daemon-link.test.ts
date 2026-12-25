@@ -55,6 +55,7 @@ class FakeChrome {
 }
 
 type Seen = { method: string; id?: number; params?: any; result?: object; error?: string };
+type Opens = (connectUrl: string, firstWindow: boolean) => Promise<{ windowless?: boolean }>;
 
 // `key`: what the daemon believes the key to be. `refuse`: it closes with this code instead of answering.
 function startDaemon({ key = KEY, refuse, port = 0 }: { key?: string; refuse?: number; port?: number } = {}) {
@@ -81,20 +82,26 @@ function startDaemon({ key = KEY, refuse, port = 0 }: { key?: string; refuse?: n
     },
   });
   const url = `ws://127.0.0.1:${server.port}/link`;
-  const sign = (who: string, id: string, nonces: string[]) => createHmac('sha256', key).update(['rech-link', who, id, url, ...nonces].join('\n')).digest('hex');
+  const sign = (what: string, id: string, parts: string[]) => createHmac('sha256', key).update(['rech-link', what, id, url, ...parts].join('\n')).digest('hex');
   const stop = () => void server.stop(true);
   cleanups.push(stop);
+  let calls = 0;
+  const request = (method: string, params: object) => {
+    const request = JSON.stringify({ id: ++calls, method, params });
+    const { id, nonce } = (up[0] as any).mine;
+    return { request, signature: sign('request', id, [nonce, 'of-the-daemon', request]) };
+  };
   const call = async (method: string, params: object) => {
-    const id = seen.length + 1;
-    up[0].send(JSON.stringify({ id, method, params }));
+    up[0].send(JSON.stringify(request(method, params)));
+    const id = calls;
     await until(() => seen.some(message => message.id === id));
     return seen.find(message => message.id === id)!;
   };
   return {
     seen, up, stop, port: server.port!,
     link: { id: 'profile-1', url, key: KEY } as DaemonLink,
-    call,
-    open: (address: string) => call('open', { url: address }),
+    request, call,
+    open: (address: string, firstWindow?: boolean) => call('open', { url: address, firstWindow }),
   };
 }
 
@@ -106,7 +113,7 @@ async function until(isTrue: () => boolean, ms = 4_000) {
   throw new Error('Timed out: ' + isTrue);
 }
 
-async function startLinks(open: (connectUrl: string) => Promise<void> = async () => {}, isConnecting = () => false): Promise<DaemonLinks> {
+async function startLinks(open: Opens = async () => ({}), isConnecting = () => false): Promise<DaemonLinks> {
   const { DaemonLinks } = await import('../../packages/extension/src/daemonLink');
   const links = new DaemonLinks(open, isConnecting);
   cleanups.push(() => links.clear());
@@ -115,10 +122,11 @@ async function startLinks(open: (connectUrl: string) => Promise<void> = async ()
 
 test('the daemon opens a session, and hears it when that fails', async () => {
   const browser = new FakeChrome(); const daemon = startDaemon(); const opened: string[] = [];
-  const links = await startLinks(async connectUrl => {
+  const links = await startLinks(async (connectUrl, firstWindow) => {
     opened.push(connectUrl);
     if (connectUrl.includes('fails'))
-      throw new Error('No window');
+      throw new Error('No tab');
+    return { windowless: !firstWindow && connectUrl.includes('windowless') };
   });
   expect(browser.alarms.size).toBe(0);
   await links.add(daemon.link);
@@ -127,8 +135,14 @@ test('the daemon opens a session, and hears it when that fails', async () => {
   // The key stays with the two.
   expect(JSON.stringify(daemon.seen)).not.toContain(KEY);
   expect(await daemon.open('connect.html?1')).toMatchObject({ result: {} });
-  expect(await daemon.open('connect.html?fails')).toMatchObject({ error: 'No window' });
+  expect(await daemon.open('connect.html?fails')).toMatchObject({ error: 'No tab' });
   expect(opened).toEqual(['connect.html?1', 'connect.html?fails']);
+  expect(await daemon.open('connect.html?windowless')).toMatchObject({ result: { windowless: true } });
+  expect(await daemon.open('connect.html?windowless', true)).toMatchObject({ result: { windowless: false } });
+  // Nothing says more about where an extension runs than what it writes to its storage.
+  expect(await daemon.call('prove', { proof: 'a number' })).toMatchObject({ result: {} });
+  expect(browser.stored.rechProof).toBe('a number');
+  expect(await daemon.call('something else', {})).toMatchObject({ error: 'Unknown method: something else' });
   // Each session offers the link again. One connection is enough.
   await links.add(daemon.link);
   await Bun.sleep(50);
@@ -170,13 +184,43 @@ test('it reloads for the version in its folder, once, and not while a session st
 test('whoever listens at the address without the key can open nothing', async () => {
   new FakeChrome();
   const stranger = startDaemon({ key: 'another key' }); const opened: string[] = [];
-  const links = await startLinks(async connectUrl => void opened.push(connectUrl));
+  const links = await startLinks(async connectUrl => { opened.push(connectUrl); return {}; });
   await links.add(stranger.link);
   await until(() => stranger.seen.length > 1);
   expect(stranger.seen.every(message => message.method === 'hello')).toBe(true);
   expect(stranger.up).toHaveLength(0);
   expect(opened).toEqual([]);
 });
+
+test('whoever passes on the messages of the two can have nothing done, not even once more', async () => {
+  new FakeChrome();
+  const daemon = startDaemon(); const opened: string[] = [];
+  const links = await startLinks(async connectUrl => { opened.push(connectUrl); return {}; });
+  await links.add(daemon.link);
+  await until(() => !!daemon.up.length);
+  const real = daemon.request('open', { url: 'connect.html?real' });
+  const say = async (message: object) => { daemon.up[0].send(JSON.stringify(message)); await Bun.sleep(50); };
+  await say(real);
+  await say(real);
+  expect(opened).toEqual(['connect.html?real']);
+  expect(daemon.up).toHaveLength(1);
+
+  const { request, signature } = daemon.request('open', { url: 'connect.html?another' });
+  for (const forged of [
+    { id: 9, method: 'open', params: { url: 'connect.html?forged' } },
+    { request: request.replace('another', 'forged'), signature },
+    { request, signature: real.signature },
+    { request },
+  ]) {
+    await until(() => !!daemon.up.length);
+    await say(forged);
+    expect(daemon.up).toHaveLength(0);
+  }
+  // What was said in an earlier connection is of no use in this one.
+  await until(() => !!daemon.up.length);
+  await say(real);
+  expect(opened).toEqual(['connect.html?real']);
+}, 20_000);
 
 test('only an address on this computer is a link', async () => {
   const browser = new FakeChrome(); const links = await startLinks();
@@ -217,6 +261,19 @@ test('an alarm tries again when the daemon has been away for longer', async () =
   browser.fireAlarm();
   await until(() => !!again.up.length);
   expect(browser.alarms.get('rechLinks')).toEqual({ periodInMinutes: 0.125 });
+});
+
+test('a link that has to make room for another ends, and none is left after a new token', async () => {
+  const browser = new FakeChrome(); const links = await startLinks();
+  const daemons = [1, 2, 3, 4, 5].map(n => { const daemon = startDaemon(); return { ...daemon, link: { ...daemon.link, id: `profile-${n}` } }; });
+  for (const daemon of daemons) {
+    await links.add(daemon.link);
+    await until(() => !!daemon.up.length);
+  }
+  await until(() => !daemons[0].up.length);
+  expect(browser.stored.rechLinks.map((link: DaemonLink) => link.id)).toEqual(['profile-5', 'profile-4', 'profile-3', 'profile-2']);
+  await links.clear();
+  await until(() => daemons.every(daemon => !daemon.up.length));
 });
 
 test('it forgets a link that the daemon no longer knows, and all of them with a new token', async () => {

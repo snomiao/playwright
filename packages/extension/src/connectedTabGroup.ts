@@ -20,7 +20,6 @@ import { workerVersion } from './version';
 
 import type { CloseReport, OwnedTabs, RechSession, TabPolicy } from './ownedTabs';
 import type { FrontTabs } from './frontTabs';
-import type { DaemonLinks } from './daemonLink';
 
 const PLAYWRIGHT_GROUP_TITLE = 'pw';
 const PLAYWRIGHT_GROUP_COLOR = 'green';
@@ -57,13 +56,13 @@ function groupTitle(clientName: string | undefined, seedUrl: string | undefined)
 
 // Ungroups Playwright groups (identified by color) left behind by a prior service
 // worker. Note: a user's own green tab groups would also be ungrouped on SW restart.
-// rechrome: the tabs of recorded sessions stay in their groups.
-export async function cleanupStalePlaywrightGroups(ownedTabs: OwnedTabs): Promise<void> {
+// rechrome: the tabs of recorded sessions stay in their groups, and so do those that a client has.
+export async function cleanupStalePlaywrightGroups(ownedTabs: OwnedTabs, isConnected: (tabId: number) => boolean): Promise<void> {
   try {
     await ownedTabs.ready;
     const groups = await chrome.tabGroups.query({ color: PLAYWRIGHT_GROUP_COLOR });
     const tabsPerGroup = await Promise.all(groups.map(g => chrome.tabs.query({ groupId: g.id })));
-    const tabIds = tabsPerGroup.flat().map(t => t.id).filter((id): id is number => id !== undefined && !ownedTabs.has(id));
+    const tabIds = tabsPerGroup.flat().map(t => t.id).filter((id): id is number => id !== undefined && !ownedTabs.has(id) && !isConnected(id));
     if (tabIds.length)
       await chrome.tabs.ungroup(tabIds);
   } catch (error: any) {
@@ -90,7 +89,7 @@ export type GroupOptions = {
   // Set when the session works in the background: the user then keeps the tab they have in front.
   frontTabs?: FrontTabs;
   // Set when the client may leave a link to its daemon.
-  daemonLinks?: DaemonLinks;
+  takeLink?: (link: unknown) => Promise<void>;
 };
 export type EndTabsParams = { keep?: boolean; skipVisible?: boolean; policy?: TabPolicy };
 export type EndTabsReport = CloseReport & {
@@ -155,8 +154,8 @@ export class ConnectedTabGroup {
   }
 
   private async _onCommand(method: string, params: any): Promise<EndTabsReport | void> {
-    if (method === 'rechrome.link' && this._options.daemonLinks)
-      return await this._options.daemonLinks.add(params);
+    if (method === 'rechrome.link' && this._options.takeLink)
+      return await this._options.takeLink(params);
     if (method === 'rechrome.endTabs' && this.owner)
       return await this._endTabs(this.owner, params);
     throw new Error(`Unknown method: ${method}`);

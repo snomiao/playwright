@@ -9,7 +9,11 @@
 // The first session in a profile comes through the connect page, which checks the extension's token. Its relay
 // hands over the daemon's address and a key. From then on the extension connects there by itself, also after
 // Chrome or the daemon was restarted. Each side proves that it has the key before the other does what it says:
-// while the daemon is away, any program on this computer could be listening at its address.
+// while the daemon is away, any program on this computer could be listening at its address. On macOS it could even
+// pass on the messages of both once the daemon is back, so each request of the daemon's is signed as well.
+//
+// The key doesn't tell a profile from its copy. So the daemon also has the extension write a number to its storage,
+// and looks for it in the folder of the profile that it means.
 //
 // Chrome stops a worker after 30 idle seconds. Messages keep it running (since Chrome 116), and an alarm brings
 // it back if it stopped anyway: sooner than the daemon stops waiting for it (10 s).
@@ -22,6 +26,7 @@ import { workerVersion } from './version';
 const STORE_KEY = 'rechLinks';
 // The version that this worker reloaded for, until that one runs.
 const RELOAD_KEY = 'rechReloadedFor';
+const PROOF_KEY = 'rechProof';
 const ALARM = 'rechLinks';
 const KEEPALIVE_MS = 20_000;
 const ANSWER_MS = 5_000;
@@ -46,10 +51,10 @@ const isLink = (link: any): link is DaemonLink => /^[\w-]{8,64}$/.test(link?.id)
 
 // The address is part of it: whoever listens at an old address of the daemon can't pass on what the daemon
 // answers at its new one.
-async function sign(link: DaemonLink, who: 'daemon' | 'extension', nonces: string[]): Promise<string> {
+async function sign(link: DaemonLink, what: 'daemon' | 'extension' | 'request', parts: string[]): Promise<string> {
   const bytes = (text: string) => new TextEncoder().encode(text);
   const key = await crypto.subtle.importKey('raw', bytes(link.key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const signature = await crypto.subtle.sign('HMAC', key, bytes(['rech-link', who, link.id, link.url, ...nonces].join('\n')));
+  const signature = await crypto.subtle.sign('HMAC', key, bytes(['rech-link', what, link.id, link.url, ...parts].join('\n')));
   return Array.from(new Uint8Array(signature), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
@@ -60,9 +65,10 @@ export class DaemonLinks {
   private _retries = new Map<string, number>();
   private _ready: Promise<void>;
 
-  // `_open` starts the session that a connect page with this address would start. `_isConnecting`: one is just starting.
+  // `_open` starts the session that a connect page with this address would start. If it needs a window for that and
+  // there is none, it says so, unless it may open the first one. `_isConnecting`: a session is just starting.
   // Listeners must be added while the worker's script runs, or the event that woke it is lost.
-  constructor(private _open: (connectUrl: string) => Promise<void>, private _isConnecting: () => boolean) {
+  constructor(private _open: (connectUrl: string, firstWindow: boolean) => Promise<{ windowless?: boolean }>, private _isConnecting: () => boolean) {
     chrome.alarms.onAlarm.addListener(alarm => {
       if (alarm.name === ALARM)
         void this._ready.then(() => this._links.forEach(link => this._connect(link)));
@@ -109,7 +115,8 @@ export class DaemonLinks {
       return;
     }
     this._drop(id);
-    this._links = [{ id, url, key }, ...this._links].slice(0, MAX_LINKS);
+    this._links.slice(MAX_LINKS - 1).forEach(link => this._drop(link.id));
+    this._links = [{ id, url, key }, ...this._links];
     this._save();
     this._connect(this._links[0]);
   }
@@ -143,6 +150,8 @@ export class DaemonLinks {
     this._sockets.set(link.id, socket);
     const mine = crypto.randomUUID();
     let isUp = false;
+    let theirs = '';
+    const answered = new Set<number>();
     // Nobody there, or not the daemon.
     const tooLate = setTimeout(() => socket.close(), ANSWER_MS);
     const keepAlive = setInterval(() => isUp && socket.send(JSON.stringify({ method: 'ping' })), KEEPALIVE_MS);
@@ -159,6 +168,7 @@ export class DaemonLinks {
           return;
         }
         isUp = true;
+        theirs = nonce;
         clearTimeout(tooLate);
         send({ method: 'ready', params: { signature: await sign(link, 'extension', [nonce, mine]) } });
         this._retries.delete(link.id);
@@ -168,16 +178,20 @@ export class DaemonLinks {
         }
         return;
       }
+      if (typeof message.request !== 'string' || message.signature !== await sign(link, 'request', [mine, theirs, message.request])) {
+        debugLog('Somebody sits between the daemon and this extension');
+        socket.close();
+        return;
+      }
+      const { id, method, params } = JSON.parse(message.request);
+      // Said once more by somebody else, or the link was dropped just now.
+      if (answered.has(id) || this._sockets.get(link.id) !== socket)
+        return;
+      answered.add(id);
       try {
-        if (message.method === 'open')
-          await this._open(message.params.url);
-        else if (message.method === 'reload')
-          await this._reload(message.params.version);
-        else
-          return;
-        send({ id: message.id, result: {} });
+        send({ id, result: await this._do(method, params) });
       } catch (error: any) {
-        send({ id: message.id, error: error.message });
+        send({ id, error: error.message });
       }
     };
     socket.onclose = event => {
@@ -188,6 +202,18 @@ export class DaemonLinks {
       this._sockets.delete(link.id);
       this._onLost(link, event.code);
     };
+  }
+
+  private async _do(method: string, params: any): Promise<object> {
+    if (method === 'open')
+      return await this._open(params.url, params.firstWindow === true);
+    if (method === 'prove')
+      await chrome.storage.local.set({ [PROOF_KEY]: params.proof });
+    else if (method === 'reload')
+      await this._reload(params.version);
+    else
+      throw new Error(`Unknown method: ${method}`);
+    return {};
   }
 
   private async _reloadedFor(): Promise<string | undefined> {

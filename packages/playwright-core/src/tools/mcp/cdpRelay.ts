@@ -28,7 +28,6 @@
 
 import { spawn } from 'child_process';
 import { BridgeAttempt } from './bridgeAttempt';
-import fs from 'fs';
 import http from 'http';
 import os from 'os';
 import path from 'path';
@@ -42,20 +41,6 @@ function defaultChromeUserDataDir(): string {
   return path.join(home, '.config', 'google-chrome');
 }
 
-// rechrome: started without a window, Chrome quits again at once, except on macOS. If it runs already, it stays.
-function runsWithoutWindow(userDataDir: string): boolean {
-  if (process.platform === 'darwin')
-    return true;
-  if (process.platform === 'win32')
-    return fs.existsSync(path.join(userDataDir, 'lockfile'));
-  try {
-    // A link to `<host>-<pid>`. It stays behind when Chrome crashes.
-    return process.kill(Number(fs.readlinkSync(path.join(userDataDir, 'SingletonLock')).split('-').pop()), 0);
-  } catch {
-    return false;
-  }
-}
-
 import debug from 'debug';
 import ws, { WebSocketServer as wsServer } from 'ws';
 import { ManualPromise } from '@isomorphic/manualPromise';
@@ -67,6 +52,7 @@ import { addressToString } from '../utils/mcp/http';
 import { logUnhandledError } from './log';
 import { ExtensionProtocolV1 } from './cdpRelayV1';
 import { ExtensionProtocolV2 } from './cdpRelayV2';
+import { mayLoadWithoutWindow, mayOpenFirstWindow } from './chromeProfile';
 import * as protocol from './protocol';
 
 import type websocket from 'ws';
@@ -81,6 +67,9 @@ const extensionConnectionTimeout = () => {
   const configured = Number(process.env.PWMCP_TEST_CONNECTION_TIMEOUT);
   return Number.isFinite(configured) && configured > 0 ? configured : 30_000;
 };
+
+// rechrome: how long a session tries to open over the daemon's link to the extension.
+const linkTimeout = () => Number(process.env.PWMCP_TEST_LINK_TIMEOUT) || 20_000;
 
 type CDPCommand = {
   id: number;
@@ -234,20 +223,28 @@ export class CDPRelayServer implements ExtensionSession {
       return false;
     const url = this._connectPageUrl(clientName);
     url.searchParams.delete('token');
-    const ask = async (started: boolean): Promise<{ opened?: boolean, closed?: boolean }> => {
-      const response = await fetch(opener, { method: 'POST', headers: { authorization: `Bearer ${ticket}` }, body: JSON.stringify({ url: url.href, started }), signal: AbortSignal.timeout(30_000) });
+    const userDataDir = this._userDataDir() ?? defaultChromeUserDataDir();
+    const directory = process.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY;
+    // Where the connect page would open. The daemon uses the link only if the extension runs there.
+    const folder = directory && path.join(userDataDir, directory);
+    // If it takes longer, the connect page still has time to connect before the client gives up.
+    const signal = AbortSignal.timeout(linkTimeout());
+    const ask = async (more: { started?: boolean, firstWindow?: boolean } = {}): Promise<{ opened?: boolean, closed?: boolean, windowless?: boolean }> => {
+      const response = await fetch(opener, { method: 'POST', headers: { authorization: `Bearer ${ticket}` }, body: JSON.stringify({ url: url.href, folder, ...more }), signal });
       return await response.json();
     };
     const open = async () => {
       try {
-        let answer = await ask(false);
-        if (answer.closed && runsWithoutWindow(this._userDataDir() ?? defaultChromeUserDataDir())) {
+        let answer = await ask();
+        if (answer.closed && mayLoadWithoutWindow(userDataDir, directory)) {
           // The profile had a link, but may not be open. Chrome loads it without showing anything, and the extension
           // starts with it. In a profile that is open, this does nothing.
           this._attempt.record('silent-launch');
           this._startChrome('--no-startup-window');
-          answer = await ask(true);
+          answer = await ask({ started: true });
         }
+        if (answer.windowless && mayOpenFirstWindow(userDataDir, directory))
+          answer = await ask({ firstWindow: true });
         return answer.opened === true;
       } catch (error) {
         debugLogger('No link to the extension:', error);

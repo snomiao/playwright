@@ -14,19 +14,23 @@ const LINK = { id: 'id', url: 'ws://127.0.0.1:1/link', key: 'key' };
 const cleanups: (() => unknown)[] = [];
 afterEach(() => cleanups.splice(0).reverse().forEach(cleanup => cleanup()));
 
+type Answer = { opened?: boolean, closed?: boolean, windowless?: boolean };
 // `answers` is what the daemon says, one after the other. When a session is opened, the extension connects.
-async function openSession(answers: { opened?: boolean, closed?: boolean }[], { chromeRuns = true } = {}) {
+async function openSession(answers: (Answer | Promise<Answer>)[], { chromeRuns = true, openProfiles = [] as string[], preferences = {} } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'relay-link-'));
   const chrome = path.join(dir, 'chrome');
   const startsFile = path.join(dir, 'starts');
   writeFileSync(chrome, `#!/bin/sh\necho "$@" >> '${startsFile}'\n`);
   chmodSync(chrome, 0o755);
+  const folder = path.join(dir, 'user-data', 'Profile 1');
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(path.join(folder, 'Preferences'), JSON.stringify(preferences));
+  writeFileSync(path.join(dir, 'user-data', 'Local State'), JSON.stringify({ profile: { last_active_profiles: openProfiles } }));
   // How Chrome shows that it runs.
-  mkdirSync(path.join(dir, 'user-data'));
   if (chromeRuns)
     symlinkSync(`host-${process.pid}`, path.join(dir, 'user-data', 'SingletonLock'));
 
-  const asked: { url: string, started: boolean, authorization: string | null }[] = [];
+  const asked: { url: string, folder?: string, started?: boolean, firstWindow?: boolean, authorization: string | null }[] = [];
   const toldExtension: any[] = [];
   const connectExtension = (relayUrl: string) => {
     const ws = new WebSocket(relayUrl);
@@ -42,7 +46,7 @@ async function openSession(answers: { opened?: boolean, closed?: boolean }[], { 
     hostname: '127.0.0.1', port: 0,
     fetch: async request => {
       asked.push({ ...await request.json(), authorization: request.headers.get('authorization') });
-      const answer = answers.shift() ?? {};
+      const answer = await answers.shift() ?? {};
       if (answer.opened)
         connectExtension(new URL(asked[asked.length - 1].url).searchParams.get('mcpRelayUrl')!);
       return Response.json(answer);
@@ -55,6 +59,7 @@ async function openSession(answers: { opened?: boolean, closed?: boolean }[], { 
     PLAYWRIGHT_MCP_PROFILE_DIRECTORY: 'Profile 1',
     PLAYWRIGHT_MCP_BRIDGE_LOG_DIR: path.join(dir, 'log'),
     PWMCP_TEST_CONNECTION_TIMEOUT: '10000',
+    PWMCP_TEST_LINK_TIMEOUT: '3000',
   };
   const before = Object.keys(env).map(key => [key, process.env[key]] as const);
   Object.assign(process.env, env);
@@ -74,7 +79,7 @@ async function openSession(answers: { opened?: boolean, closed?: boolean }[], { 
   const starts = () => existsSync(startsFile) ? readFileSync(startsFile, 'utf8').trim().split('\n') : [];
   const connected = relay.establishExtensionConnection('test');
   connected.catch(() => {});
-  return { connected, asked, toldExtension, connectExtension, starts, stopDaemon: () => daemon.stop(true) };
+  return { connected, folder, asked, toldExtension, connectExtension, starts, stopDaemon: () => daemon.stop(true) };
 }
 
 async function until<T>(get: () => T | undefined): Promise<T> {
@@ -94,7 +99,7 @@ test('over the link, a session opens without a start of Chrome', async () => {
   await session.connected;
   expect(session.starts()).toEqual([]);
   expect(session.asked).toHaveLength(1);
-  expect(session.asked[0]).toMatchObject({ started: false, authorization: 'Bearer ticket' });
+  expect(session.asked[0]).toEqual({ url: expect.stringContaining('/connect.html?'), folder: session.folder, authorization: 'Bearer ticket' });
   expect(session.asked[0].url).not.toContain('profile-token');
   // The extension hears where the daemon is with every session: it may have moved.
   await until(() => session.toldExtension.length);
@@ -106,7 +111,34 @@ test('a profile that is not open is loaded without a window, and the daemon aske
   await session.connected;
   await until(() => session.starts().length);
   expect(session.starts()).toEqual([expect.stringMatching(/^--user-data-dir=\S+ --profile-directory=Profile 1 --no-startup-window$/)]);
-  expect(session.asked.map(({ started }) => started)).toEqual([false, true]);
+  expect(session.asked.map(({ started, firstWindow }) => [started, firstWindow])).toEqual([[undefined, undefined], [true, undefined]]);
+}, 60_000);
+
+test('a loaded profile without a window: the extension opens the first one', async () => {
+  const session = await openSession([{ closed: true }, { windowless: true }, { opened: true }]);
+  await session.connected;
+  expect(session.asked.map(({ started, firstWindow }) => [started, firstWindow])).toEqual([[undefined, undefined], [true, undefined], [undefined, true]]);
+  await until(() => session.starts().length);
+  expect(connectPage(session.starts())).toBeUndefined();
+}, 60_000);
+
+test('when a first window of the extension would cost the user their pinned tabs, the connect page starts Chrome', async () => {
+  for (const [answers, openProfiles] of [
+    [[{ closed: true }], []],
+    [[{ windowless: true }], []],
+    // It was open a moment ago, and Chrome's files still say so.
+    [[{ closed: true }, { windowless: true }], ['Profile 1']],
+  ] as [Answer[], string[]][]) {
+    const asks = answers.length;
+    const session = await openSession(answers, { openProfiles, preferences: { pinned_tabs: [{ url: 'https://pinned.test/' }] } });
+    const page = await until(() => connectPage(session.starts()));
+    await until(() => session.starts().length >= asks);
+    expect(session.starts()).toHaveLength(asks);
+    expect(session.asked).toHaveLength(asks);
+    session.connectExtension(new URL(page).searchParams.get('mcpRelayUrl')!);
+    await session.connected;
+    cleanups.splice(0).reverse().forEach(cleanup => cleanup());
+  }
 }, 60_000);
 
 // On macOS, Chrome runs without a window as well.
@@ -123,12 +155,24 @@ test('without a link the connect page opens, at once or when loading the profile
     const session = await openSession([...answers]);
     const page = await until(() => connectPage(session.starts()));
     expect(new URL(page).searchParams.get('token')).toBe('profile-token');
+    // The first start is a process of its own and may say so later than the second.
+    await until(() => session.starts().length >= asks);
     expect(session.starts()).toHaveLength(asks);
     expect(session.asked).toHaveLength(asks);
     session.connectExtension(new URL(page).searchParams.get('mcpRelayUrl')!);
     await session.connected;
     cleanups.splice(0).reverse().forEach(cleanup => cleanup());
   }
+}, 60_000);
+
+test('a daemon that does not answer does not keep a session from opening', async () => {
+  const session = await openSession([Bun.sleep(2_000).then(() => ({ closed: true })), new Promise<never>(() => {})]);
+  const startedAt = Date.now();
+  const page = await until(() => connectPage(session.starts()));
+  // One time limit for all that is asked, here 3 s, so that enough is left for the connect page.
+  expect(Date.now() - startedAt).toBeLessThan(4_500);
+  session.connectExtension(new URL(page).searchParams.get('mcpRelayUrl')!);
+  await session.connected;
 }, 60_000);
 
 test('a daemon that is gone does not keep a session from opening', async () => {
