@@ -415,11 +415,13 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     this._requests.length = 0;
   }
 
-  async captureSnapshot(root: playwright.Locator | undefined, depth: number | undefined, boxes: boolean | undefined, relativeTo: string | undefined): Promise<TabSnapshot> {
+  // rechrome: `withoutAria` is for an answer that doesn't show the page. Reading a big page takes seconds, and the page
+  // stands still meanwhile.
+  async captureSnapshot(root: playwright.Locator | undefined, depth: number | undefined, boxes: boolean | undefined, relativeTo: string | undefined, withoutAria?: boolean): Promise<TabSnapshot> {
     await this._initializedPromise;
     let tabSnapshot: TabSnapshot | undefined;
     const modalStates = await this._raceAgainstModalStates(async () => {
-      const ariaSnapshot = root
+      const ariaSnapshot = withoutAria ? '' : root
         ? await root.ariaSnapshot({ mode: 'ai', depth, boxes })
         : await this.page.ariaSnapshot({ mode: 'ai', depth, boxes });
       tabSnapshot = {
@@ -462,9 +464,10 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     ]);
   }
 
-  async waitForCompletion(callback: () => Promise<void>) {
+  // rechrome: with `wait: 'none'`, without waiting for what the callback set off.
+  async waitForCompletion(callback: () => Promise<void>, wait?: 'none') {
     await this._initializedPromise;
-    await this._raceAgainstModalStates(() => waitForCompletion(this, callback));
+    await this._raceAgainstModalStates(() => wait === 'none' ? callback() : waitForCompletion(this, callback));
   }
 
   async targetLocator(params: { element?: string, target: string }): Promise<{ locator: playwright.Locator, resolved: string }> {

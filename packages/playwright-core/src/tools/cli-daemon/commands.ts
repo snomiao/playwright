@@ -44,6 +44,12 @@ const navigationOptions = {
   timeout: numberArg.optional().describe('Navigation timeout in milliseconds.'),
 };
 
+// rechrome: `eval` and `run-code` wait at least 0.5 s for what the script set off, and up to 6 s while the page itself
+// has requests running. A script that only reads doesn't need that.
+const scriptOptions = {
+  wait: z.enum(['none']).optional().describe('none: return at once, without waiting for requests or a navigation that the script started.'),
+};
+
 // Navigation commands
 
 const open = declareCommand({
@@ -433,9 +439,10 @@ const evaluate = declareCommand({
   }),
   options: z.object({
     filename: z.string().optional().describe('Save evaluation result to a file instead of returning it in the response.'),
+    ...scriptOptions,
   }),
   toolName: 'browser_evaluate',
-  toolParams: ({ func, target, filename }) => ({ function: func, filename, target }),
+  toolParams: ({ func, target, filename, wait }) => ({ function: func, filename, target, wait }),
 });
 
 const dialogAccept = declareCommand({
@@ -479,9 +486,10 @@ const runCode = declareCommand({
   }),
   options: z.object({
     filename: z.string().optional().describe('Load code from the specified file.'),
+    ...scriptOptions,
   }),
   toolName: 'browser_run_code_unsafe',
-  toolParams: ({ code, filename }) => ({ code, filename }),
+  toolParams: ({ code, filename, wait }) => ({ code, filename, wait }),
 });
 
 // Tabs
