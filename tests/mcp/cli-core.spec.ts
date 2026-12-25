@@ -417,7 +417,7 @@ test('a ref is not used for an element that has become another', async ({ cli, s
   for (const time of ['first', 'second']) {
     const changed = await cli('click', last);
     expect({ time, exitCode: changed.exitCode }).toEqual({ time, exitCode: 1 });
-    carl = (changed.output + changed.error).match(/its element is button "Delete Carl" \[ref=(\w+)\] now\. Use \1 if you mean that\./)![1];
+    carl = (changed.output + changed.error).match(/its element is button "Delete Carl" (?:\[active\] )?\[ref=(\w+)\] now\. Use \1 if you mean that\./)![1];
     expect(carl).not.toBe(last);
   }
   expect(await names()).toBe('"Carl"');
@@ -464,7 +464,7 @@ test('a ref outlives a moment in which its element is busy', async ({ cli, serve
   expect((await cli('click', save)).output).toContain('Page Title: saved');
 
   await cli('eval', `() => { document.title = 'Editor'; ${show('Saving…')}; }`);
-  expect((await cli('click', save)).output).toContain('its element is button "Saving…" [ref=');
+  expect((await cli('click', save)).output).toContain('its element is button "Saving…" [active] [ref=');
   await cli('eval', `() => { ${show('Save')}; }`);
   expect((await cli('click', save)).output).toContain('Page Title: saved');
 

@@ -72,6 +72,21 @@ it('should give a command only the element that the snapshot has shown', async (
   }
 });
 
+it('should give an element its ref back when it is what it was', async ({ page }) => {
+  await page.setContent(`<button>Save</button>`);
+  const refAs = async (name: string) => {
+    await page.locator('button').evaluate((e, name) => { e.textContent = name; }, name);
+    return (await snapshotForAI(page)).match(/button "(.*)" \[ref=(\w+)\]/)!.slice(1).join();
+  };
+  for (const expected of ['Save,e2', 'Saving…,e3', 'Saved,e4', 'Save,e2', 'Saving…,e3'])
+    expect(await refAs(expected.split(',')[0])).toBe(expected);
+
+  // It may be a clock: it doesn't keep the refs of everything that it has ever been.
+  for (let i = 0; i < 10; i++)
+    await refAs(`12:00:0${i}`);
+  expect(await refAs('Save')).toBe('Save,e15');
+});
+
 it('should list iframes', async ({ page }) => {
   await page.setContent(`
     <h1>Hello</h1>
