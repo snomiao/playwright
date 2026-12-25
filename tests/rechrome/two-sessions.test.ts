@@ -91,7 +91,7 @@ async function setUp() {
     } };
     const connection = new RelayConnection(ws, 2);
     const group = new ConnectedTabGroup(connection, [{ ...browser.tabs.get(tabId)! }] as any, session, { tabs, session: { session } as any, relayUrl: '' });
-    return { group, act: () => send('chrome.debugger.sendCommand', { tabId }, 'Runtime.evaluate', {}), tabs: () => [...connection.attachedTabs] };
+    return { group, send, act: () => send('chrome.debugger.sendCommand', { tabId }, 'Runtime.evaluate', {}), tabs: () => [...connection.attachedTabs] };
   };
   return { browser, connect, list, users };
 }
@@ -145,6 +145,28 @@ test("another session's connect page is not the session's in front", async () =>
     expect(front.tabs()).toEqual([1, 3]);
     front.group.close('done');
   }
+});
+
+test("no client has Chrome pause the service workers of its pages: the connect page's is the extension itself", async () => {
+  const { connect } = await setUp();
+  const sent: any[] = [];
+  (globalThis as any).chrome.debugger.sendCommand = async (_: any, method: string, params: any) => {
+    sent.push([method, params]);
+    return {};
+  };
+  const { group, send } = connect('a', 1);
+  await settle();
+  const params = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
+  send('chrome.debugger.sendCommand', { tabId: 1 }, 'Target.setAutoAttach', params);
+  send('chrome.debugger.sendCommand', { tabId: 1 }, 'Target.setAutoAttach', { ...params, filter: [{}] });
+  send('chrome.debugger.sendCommand', { tabId: 1 }, 'Page.enable');
+  await settle();
+  expect(sent).toEqual([
+    ['Target.setAutoAttach', { ...params, filter: [{ type: 'service_worker', exclude: true }, { type: 'browser', exclude: true }, { type: 'tab', exclude: true }, {}] }],
+    ['Target.setAutoAttach', { ...params, filter: [{}] }],
+    ['Page.enable', undefined],
+  ]);
+  group.close('done');
 });
 
 test('a tab the user opens from the session in the back stays theirs', async () => {
