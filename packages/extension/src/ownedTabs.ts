@@ -121,7 +121,7 @@ const newIds = new Map<number, number>();
 const currentId = (tabId: number): number => newIds.has(tabId) ? currentId(newIds.get(tabId)!) : tabId;
 
 const getTab = (tabId: number) => chrome.tabs.get(currentId(tabId)).catch(() => undefined);
-const lastUsed = (tab: chrome.tabs.Tab) => (tab as { lastAccessed?: number }).lastAccessed ?? 0;
+export const lastUsed = (tab: chrome.tabs.Tab) => (tab as { lastAccessed?: number }).lastAccessed ?? 0;
 
 // Whether a debugger is on the tab: DevTools, another extension, a client on the debugging port.
 const isDebugged = async (tabId: number) => (await chrome.debugger.getTargets()).some(target => target.tabId === tabId && target.attached);

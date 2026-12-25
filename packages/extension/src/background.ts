@@ -67,17 +67,6 @@ type SessionStart = {
   pickedByUser?: boolean;
 };
 
-// Chrome may be running without a window, as it does on macOS.
-async function openTab(active: boolean): Promise<TabWithId> {
-  const url = startPage();
-  const hasWindow = (await chrome.windows.getAll({ windowTypes: ['normal'] })).length;
-  let tab = hasWindow ? await chrome.tabs.create({ url, active }) : (await chrome.windows.create({ url, focused: active })).tabs![0];
-  // The session goes on to its first address at once. Before Chrome got here, that would leave this page out of the history.
-  for (const end = Date.now() + 5_000; tab.url !== url && Date.now() < end; tab = await chrome.tabs.get(tab.id!))
-    await new Promise(resolve => setTimeout(resolve, 20));
-  return tab as TabWithId;
-}
-
 export class PlaywrightExtension {
   // Multiple concurrent clients can share one Chrome profile — each connection gets
   // its own ConnectedTabGroup (its own Chrome tab group), so a new client no longer
@@ -99,6 +88,8 @@ export class PlaywrightExtension {
   // rechrome: what the user looks at, for the sessions that work in the background.
   private _frontTabs = new FrontTabs();
   // rechrome: the daemon opens sessions over these, without the connect page.
+  // While the first window of the profile opens: other sessions that start meanwhile go there.
+  private _firstWindow: Promise<chrome.windows.Window> | undefined;
   private _daemonLinks = new DaemonLinks(connectUrl => this._openForDaemon(connectUrl), () => !!this._connecting.size || !!this._comingBack.size || this._pendingConnections.isWaiting);
 
   private _isConnected(tabId: number): boolean {
@@ -253,7 +244,7 @@ export class PlaywrightExtension {
     if (session)
       this._comingBack.add(session);
     const tab = async () => {
-      opened ??= await openTab(!background);
+      opened ??= await this._openTab(!background);
       connecting.push(opened.id);
       return opened;
     };
@@ -275,6 +266,27 @@ export class PlaywrightExtension {
       if (session)
         this._comingBack.delete(session);
     }
+  }
+
+  private async _openTab(active: boolean): Promise<TabWithId> {
+    const url = startPage();
+    let tab: chrome.tabs.Tab;
+    if ((await chrome.windows.getAll({ windowTypes: ['normal'] })).length) {
+      tab = await chrome.tabs.create({ url, active });
+    } else if (this._firstWindow) {
+      tab = await chrome.tabs.create({ url, active, windowId: (await this._firstWindow).id });
+    } else {
+      // Chrome may be running without a window, as it does on macOS.
+      const openedAt = Date.now();
+      this._firstWindow = chrome.windows.create({ url, focused: active }).finally(() => this._firstWindow = undefined);
+      tab = (await this._firstWindow).tabs![0];
+      if (!active)
+        this._frontTabs.giveWay(tab as TabWithId, openedAt);
+    }
+    // The session goes on to its first address at once. Before Chrome got here, that would leave this page out of the history.
+    for (const end = Date.now() + 5_000; tab.url !== url && Date.now() < end; tab = await chrome.tabs.get(tab.id!))
+      await new Promise(resolve => setTimeout(resolve, 20));
+    return tab as TabWithId;
   }
 
   // Stale-group cleanup is best-effort. A Chrome tabGroups API call can remain pending

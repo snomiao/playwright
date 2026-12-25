@@ -10,10 +10,12 @@
 // if the user had been there last. Only the events do. They are kept in storage.session, because Chrome stops
 // the worker after 30 idle seconds.
 
+import { lastUsed } from './ownedTabs';
 import { debugLog } from './relayConnection';
 
 const STORE_KEY = 'rechFrontTabs';
 const REMEMBER = 10;
+const RESTORE_MS = 30_000;
 
 const getTab = (tabId: number) => chrome.tabs.get(tabId).catch(() => undefined);
 const isConnectPage = (tab: chrome.tabs.Tab) => [tab.url, tab.pendingUrl].some(url => url?.startsWith(chrome.runtime.getURL('connect.html')));
@@ -99,6 +101,29 @@ export class FrontTabs {
     // The user stays at it, or never went there, and then it isn't a tab to go back to either.
     const tab = await getTab(tabId);
     this._then(() => tab?.active ? this._cameToFront(tabId, tab.windowId) : this._forget(tabId));
+  }
+
+  // The extension opened a window for this tab, the profile's first one. If the user goes on where they left off, Chrome
+  // adds their tabs from last time to it, but leaves the one in front that is there. This puts theirs in front again.
+  giveWay({ id, windowId }: { id: number, windowId: number }, openedAt: number): void {
+    const look = async () => {
+      const tabs = await chrome.tabs.query({ windowId });
+      // Chrome brings back when a tab was last in front, too.
+      const [theirs] = tabs.filter(tab => lastUsed(tab) && lastUsed(tab) < openedAt).sort((a, b) => lastUsed(b) - lastUsed(a));
+      if (!theirs)
+        return;
+      stop();
+      if (tabs.some(tab => tab.id === id && tab.active))
+        await chrome.tabs.update(theirs.id!, { active: true });
+    };
+    const lookAgain = () => void look().catch(error => debugLog('Error looking for the tabs from last time:', error));
+    const stop = () => {
+      clearTimeout(timer);
+      chrome.tabs.onCreated.removeListener(lookAgain);
+    };
+    const timer = setTimeout(stop, RESTORE_MS);
+    chrome.tabs.onCreated.addListener(lookAgain);
+    lookAgain();
   }
 
   private _forget(tabId: number): boolean {

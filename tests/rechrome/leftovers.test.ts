@@ -513,7 +513,7 @@ for (const [who, relay] of [['its client', 'ws://127.0.0.1:12345/other'], ['a se
 }
 
 // The daemon asks for a session over its link, and the session's relay is a real one.
-async function openOverLink(profile: any, { hangsUp = false, fresh = false, task = undefined as string | undefined, onConnection = () => {} } = {}): Promise<void> {
+async function openOverLink(profile: any, { hangsUp = false, fresh = false, name = session.session, task = undefined as string | undefined, onConnection = () => {} } = {}): Promise<void> {
   const relay = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -535,7 +535,7 @@ async function openOverLink(profile: any, { hangsUp = false, fresh = false, task
     await Bun.sleep(hangsUp ? 200 : 0); // by then the extension has heard that nobody is there
     return taken;
   };
-  const params = { mcpRelayUrl: `ws://127.0.0.1:${relay.port}/extension/one`, client: '{"name":"client"}', rech: JSON.stringify({ ...session, background: true, fresh, task }) };
+  const params = { mcpRelayUrl: `ws://127.0.0.1:${relay.port}/extension/one`, client: '{"name":"client"}', rech: JSON.stringify({ ...session, session: name, background: true, fresh, task }) };
   try {
     await profile._openForDaemon(`${EXTENSION}/connect.html?${new URLSearchParams(params)}`);
   } finally {
@@ -567,6 +567,30 @@ test('over the link, too, a session that was closed after it got lost starts in 
   expect(browser.tabs.get(NEW)!.active).toBe(false);
   expect(browser.tabs.get(NEW)!.url).toStartWith(`${EXTENSION}/session.html?opened=`); // for `leftovers`, should its session be lost
   expect(browser.removed).toEqual([]); // its time isn't up yet
+});
+
+test('sessions that open over the link at once in a profile without a window share one', async () => {
+  const browser = new FakeChrome();
+  const windows: number[] = [];
+  const tabs: number[] = [];
+  const open = (url: string, windowId: number, active: boolean) => {
+    const id = NEW + tabs.length;
+    tabs.push(id);
+    return { ...browser.add(id, url, { windowId, active }).tabs.get(id)! };
+  };
+  browser.api.windows.getAll = async () => windows.map(id => ({ id }));
+  browser.api.windows.create = async ({ url, focused }: any) => {
+    expect(focused).toBe(false);
+    await Bun.sleep(5);
+    windows.push(70 + windows.length);
+    return { id: windows.at(-1), tabs: [open(url, windows.at(-1)!, true)] };
+  };
+  const { profile } = await start(browser);
+  browser.api.tabs.create = async ({ url, active, windowId = windows[0] }: any) => open(url, windowId, active);
+  await Promise.all(['one', 'two', 'three'].map(name => openOverLink(profile, { name })));
+  await openOverLink(profile, { name: 'four' });
+  expect(windows).toEqual([70]);
+  expect(tabs.map(id => browser.tabs.get(id)!).map(tab => [tab.windowId, tab.active])).toEqual([[70, true], [70, false], [70, false], [70, false]]);
 });
 
 test('over the link, too, the tabs of sessions that a restart of Chrome ended are found', async () => {
