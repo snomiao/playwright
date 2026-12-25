@@ -48,7 +48,7 @@ class FakeChrome {
       return { ...found };
     };
     this.api = {
-      runtime: { id: 'test', onMessage: event('message'), onStartup: event('startup'), getURL: (p: string) => EXTENSION + p, getManifest: () => ({ version: '0' }), getPlatformInfo: async () => ({ os: 'mac' }) },
+      runtime: { id: 'test', onMessage: event('message'), onStartup: event('startup'), onInstalled: event('installed'), getURL: (p: string) => EXTENSION + p, getManifest: () => ({ version: '0' }), getPlatformInfo: async () => ({ os: 'mac' }) },
       action: { onClicked: event('clicked'), setBadgeText: async () => {}, setTitle: async () => {}, setBadgeBackgroundColor: async () => {} },
       alarms: { onAlarm: event('alarm'), create: async () => {}, clear: async () => {} },
       idle: { queryState: async () => 'idle' },

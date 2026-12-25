@@ -16,10 +16,13 @@
  */
 
 import { RelayConnection, debugLog } from './relayConnection';
-import { PendingConnections } from './pendingConnection';
+import { PendingConnections, openRelayConnection } from './pendingConnection';
 import { ConnectedTabGroup, cleanupStalePlaywrightGroups, isNonDebuggableUrl } from './connectedTabGroup';
 import { OwnedTabs, rechParams } from './ownedTabs';
 import { FrontTabs } from './frontTabs';
+import { DaemonLinks } from './daemonLink';
+
+import type { RechSession } from './ownedTabs';
 
 type PageMessage = {
   type: 'connectionRequested';
@@ -40,6 +43,8 @@ type PageMessage = {
   type: 'disconnect';
 } | {
   type: 'keepalive';
+} | {
+  type: 'tokenChanged';
 };
 
 // rechrome: a connect page that has the token asks the user nothing, it connects or fails by itself.
@@ -48,6 +53,24 @@ function asksNothing(connectUrl: string | undefined): boolean {
     return false;
   const { task, background } = rechParams(connectUrl);
   return !!task || !!background;
+}
+
+type TabWithId = chrome.tabs.Tab & { id: number };
+type SessionStart = {
+  // The tab the session starts in, unless it gets back the ones it had.
+  tab: () => Promise<TabWithId>;
+  relayUrl: string;
+  clientName?: string;
+  session?: RechSession;
+  background?: boolean;
+  pickedByUser?: boolean;
+};
+
+// Chrome may be running without a window, as it does on macOS.
+async function openTab(active: boolean): Promise<TabWithId> {
+  if ((await chrome.windows.getAll({ windowTypes: ['normal'] })).length)
+    return await chrome.tabs.create({ url: 'about:blank', active }) as TabWithId;
+  return (await chrome.windows.create({ url: 'about:blank', focused: active })).tabs![0] as TabWithId;
 }
 
 export class PlaywrightExtension {
@@ -68,6 +91,8 @@ export class PlaywrightExtension {
   private _ownedTabs = new OwnedTabs(tabId => [...this._connecting].flat().includes(tabId) || [...this._activeGroups].some(group => group.holds(tabId)));
   // rechrome: what the user looks at, for the sessions that work in the background.
   private _frontTabs = new FrontTabs();
+  // rechrome: the daemon opens sessions over these, without the connect page.
+  private _daemonLinks = new DaemonLinks(connectUrl => this._openForDaemon(connectUrl));
 
   constructor() {
     chrome.runtime.onMessage.addListener(this._onMessage.bind(this));
@@ -125,6 +150,9 @@ export class PlaywrightExtension {
         // Connect page pings us every ~20s so receiving this message resets
         // the MV3 service worker idle timer and keeps the relay WebSocket alive.
         return false;
+      case 'tokenChanged':
+        void this._daemonLinks.clear();
+        return false;
     }
   }
 
@@ -149,7 +177,7 @@ export class PlaywrightExtension {
     }));
   }
 
-  private async _connectTab(selectorTabId: number, tab: chrome.tabs.Tab & { id: number }, clientName: string | undefined, connectUrl: string | undefined, pickedByUser: boolean): Promise<void> {
+  private async _connectTab(selectorTabId: number, tab: TabWithId, clientName: string | undefined, connectUrl: string | undefined, pickedByUser: boolean): Promise<void> {
     const { session, task, background } = rechParams(connectUrl);
     const inBackground = background && !pickedByUser;
     const connecting = [selectorTabId, tab.id];
@@ -159,12 +187,7 @@ export class PlaywrightExtension {
       if (inBackground)
         await this._frontTabs.giveBack(selectorTabId);
 
-      // Stale-group cleanup is best-effort. A Chrome tabGroups API call can remain pending
-      // after a daemon/restart storm; never let it block all future connection messages.
-      await Promise.race([
-        this._cleanupPromise ??= cleanupStalePlaywrightGroups(this._ownedTabs),
-        new Promise<void>(resolve => setTimeout(resolve, 2_000)),
-      ]);
+      await this._cleanedUp();
       // Do NOT evict existing connections: multiple clients coexist, each in its own
       // tab group. (Previously: this._disconnect('Another connection is requested').)
 
@@ -177,34 +200,9 @@ export class PlaywrightExtension {
         return;
       }
 
-      let tabs = [tab];
-      let tookBack = false;
       const relayUrl = new URL(connectUrl || 'about:blank').searchParams.get('mcpRelayUrl') ?? '';
-      if (session && !pickedByUser) {
-        const taken = await this._takeBack(session.session, relayUrl);
-        tookBack = !!taken.length;
-        if (tookBack) {
-          tabs = taken;
-          tab = taken[0];
-        }
-      }
-
-      const group = new ConnectedTabGroup(connection, tabs, clientName, session && { tabs: this._ownedTabs, session, relayUrl }, { pickedByUser, tookBack, frontTabs: inBackground ? this._frontTabs : undefined });
-      group.onclose = () => {
-        this._activeGroups.delete(group);
-        this._clientNames.delete(group);
-      };
-      this._activeGroups.add(group);
-      this._clientNames.set(group, clientName);
-
-      if (!inBackground) {
-        await Promise.all([
-          chrome.tabs.update(tab.id, { active: true }),
-          chrome.windows.update(tab.windowId, { focused: true }),
-        ]).catch(() => {});
-      }
-
-      if (tab.id !== selectorTabId)
+      const first = await this._startSession(connection, { tab: async () => tab, relayUrl, clientName, session, background: inBackground, pickedByUser });
+      if (first.id !== selectorTabId)
         await chrome.tabs.remove(selectorTabId).catch(() => {});
     } catch (error: any) {
       debugLog(`Failed to connect tab ${tab.id}:`, error.message);
@@ -214,10 +212,87 @@ export class PlaywrightExtension {
     }
   }
 
+  // rechrome: starts the session that the connect page with this address would start, without that page. Only a
+  // daemon that got its key through the connect page can ask for this.
+  private async _openForDaemon(connectUrl: string): Promise<void> {
+    const params = new URL(connectUrl).searchParams;
+    const { session, task, background } = rechParams(connectUrl);
+    const relayUrl = params.get('mcpRelayUrl') ?? '';
+    if (!['127.0.0.1', '[::1]'].includes(new URL(relayUrl).hostname))
+      throw new Error('Only programs on this computer can connect');
+    if (task === 'leftovers') {
+      await this._listLeftovers(await openRelayConnection(relayUrl, 2));
+      return;
+    }
+
+    await this._cleanedUp();
+    const clientName = JSON.parse(params.get('client') ?? '{}').name;
+    let opened: TabWithId | undefined;
+    const connecting: number[] = [];
+    this._connecting.add(connecting);
+    const tab = async () => {
+      opened ??= await openTab(!background);
+      connecting.push(opened.id);
+      return opened;
+    };
+    try {
+      // A relay takes one connection only, and without one it goes on to open the connect page. So the
+      // tab, which may fail to open, comes first.
+      if (!session || !this._ownedTabs.ofSession(session.session).length)
+        await tab();
+      const connection = await openRelayConnection(relayUrl, 2);
+      await this._startSession(connection, { tab, relayUrl, clientName, session, background });
+    } catch (error: any) {
+      debugLog('Failed to open a session for the daemon:', error.message);
+      if (opened)
+        await chrome.tabs.remove(opened.id).catch(() => {});
+      throw error;
+    } finally {
+      this._connecting.delete(connecting);
+    }
+  }
+
+  // Stale-group cleanup is best-effort. A Chrome tabGroups API call can remain pending
+  // after a daemon/restart storm; never let it block all future connection messages.
+  private async _cleanedUp(): Promise<void> {
+    await Promise.race([
+      this._cleanupPromise ??= cleanupStalePlaywrightGroups(this._ownedTabs),
+      new Promise<void>(resolve => setTimeout(resolve, 2_000)),
+    ]);
+  }
+
+  // Returns the first tab of the session.
+  private async _startSession(connection: RelayConnection, { tab, relayUrl, clientName, session, background, pickedByUser }: SessionStart): Promise<TabWithId> {
+    const taken = session && !pickedByUser ? await this._takeBack(session.session, relayUrl) : [];
+    const tookBack = !!taken.length;
+    const tabs = tookBack ? taken : [await tab()];
+    const group = new ConnectedTabGroup(connection, tabs, clientName, session && { tabs: this._ownedTabs, session, relayUrl }, {
+      pickedByUser,
+      tookBack,
+      frontTabs: background ? this._frontTabs : undefined,
+      // Whoever has the token may open sessions anyway. A user who allows one tab doesn't allow more than that.
+      daemonLinks: pickedByUser ? undefined : this._daemonLinks,
+    });
+    group.onclose = () => {
+      this._activeGroups.delete(group);
+      this._clientNames.delete(group);
+    };
+    this._activeGroups.add(group);
+    this._clientNames.set(group, clientName);
+
+    if (!background) {
+      await Promise.all([
+        chrome.tabs.update(tabs[0].id, { active: true }),
+        chrome.windows.update(tabs[0].windowId, { focused: true }),
+      ]).catch(() => {});
+    }
+    return tabs[0];
+  }
+
   // rechrome: a session that opens again gets the tabs its lost connection left waiting. When the
   // earlier connection of the same session is still up, it goes first. A second page for the same
   // relay is only a retry of the first one and must not end it.
-  private async _takeBack(session: string, relayUrl: string): Promise<(chrome.tabs.Tab & { id: number })[]> {
+  private async _takeBack(session: string, relayUrl: string): Promise<TabWithId[]> {
     for (const group of [...this._activeGroups]) {
       if (group.owner?.session.session !== session)
         continue;
@@ -228,11 +303,15 @@ export class PlaywrightExtension {
     return await this._ownedTabs.takeBack(session);
   }
 
-  // rechrome: `rech session leftovers` opened this page. It gets no tab to drive, only answers.
-  private async _listLeftovers(connection: RelayConnection, selectorTabId: number): Promise<void> {
-    const behind = await this._frontTabs.before(selectorTabId);
-    await this._frontTabs.giveBack(selectorTabId);
-    connection.onclose = () => void chrome.tabs.remove(selectorTabId).catch(() => {});
+  // rechrome: what `rech session leftovers` connects for. It gets no tab to drive, only answers. Without a link to
+  // the daemon, it opened the connect page for this.
+  private async _listLeftovers(connection: RelayConnection, selectorTabId?: number): Promise<void> {
+    let behind: number | undefined;
+    if (selectorTabId !== undefined) {
+      behind = await this._frontTabs.before(selectorTabId);
+      await this._frontTabs.giveBack(selectorTabId);
+      connection.onclose = () => void chrome.tabs.remove(selectorTabId).catch(() => {});
+    }
     connection.oncommand = async (method, { close }: { close?: number[] | 'all' }) => {
       if (method !== 'rechrome.leftovers')
         throw new Error(`Unknown method: ${method}`);

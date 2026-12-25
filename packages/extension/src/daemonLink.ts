@@ -1,0 +1,196 @@
+/**
+ * Copyright (c) 2026 rechrome contributors.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+// A standing link to the rech daemon. Over it, the daemon opens a session without starting Chrome: that would
+// bring Chrome to the front, with the connect page in it.
+//
+// The first session in a profile comes through the connect page, which checks the extension's token. Its relay
+// hands over the daemon's address and a key. From then on the extension connects there by itself, also after
+// Chrome or the daemon was restarted. Each side proves that it has the key before the other does what it says:
+// while the daemon is away, any program on this computer could be listening at its address.
+//
+// Chrome stops a worker after 30 idle seconds. Messages keep it running (since Chrome 116), and an alarm brings
+// it back if it stopped anyway.
+
+import { debugLog } from './relayConnection';
+
+const STORE_KEY = 'rechLinks';
+const ALARM = 'rechLinks';
+const KEEPALIVE_MS = 20_000;
+const ANSWER_MS = 5_000;
+// After a link is lost: the daemon is back in a few seconds if it was restarted.
+const RETRY_MS = [500, 1_000, 2_000, 4_000, 8_000];
+// Then the alarm tries, rarely once the daemon seems to be gone for good.
+const AWAY_MS = 10 * 60_000;
+const FORGET_MS = 30 * 24 * 60 * 60_000;
+const MAX_LINKS = 4;
+// The daemon's answer to a key that it doesn't know (any more).
+const UNKNOWN_KEY = 4401;
+
+// `id` names the daemon and the profile. The key is only ever used to sign.
+export type DaemonLink = { id: string; url: string; key: string };
+type StoredLink = DaemonLink & { lostAt?: number };
+
+const isLink = (link: any): link is DaemonLink => /^[\w-]{8,64}$/.test(link?.id) && /^[\w-]{32,128}$/.test(link?.key)
+  && /^ws:\/\/(127\.0\.0\.1|\[::1\]):\d{1,5}\/link$/.test(link?.url);
+
+// The address is part of it: whoever listens at an old address of the daemon can't pass on what the daemon
+// answers at its new one.
+async function sign(link: DaemonLink, who: 'daemon' | 'extension', nonces: string[]): Promise<string> {
+  const bytes = (text: string) => new TextEncoder().encode(text);
+  const key = await crypto.subtle.importKey('raw', bytes(link.key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const signature = await crypto.subtle.sign('HMAC', key, bytes(['rech-link', who, link.id, link.url, ...nonces].join('\n')));
+  return Array.from(new Uint8Array(signature), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export class DaemonLinks {
+  private _links: StoredLink[] = [];
+  // The connections, also those that are not up yet. By link id.
+  private _sockets = new Map<string, WebSocket>();
+  private _retries = new Map<string, number>();
+  private _ready: Promise<void>;
+
+  // `_open` starts the session that a connect page with this address would start.
+  // Listeners must be added while the worker's script runs, or the event that woke it is lost.
+  constructor(private _open: (connectUrl: string) => Promise<void>) {
+    chrome.alarms.onAlarm.addListener(alarm => {
+      if (alarm.name === ALARM)
+        void this._ready.then(() => this._links.forEach(link => this._connect(link)));
+    });
+    // Chrome starts the worker for these; starting it is all they are for.
+    chrome.runtime.onStartup.addListener(() => {});
+    chrome.runtime.onInstalled.addListener(() => {});
+    this._ready = this._load().catch(error => debugLog('Error reading the links:', error));
+  }
+
+  private async _load(): Promise<void> {
+    const stored = (await chrome.storage.local.get(STORE_KEY))[STORE_KEY];
+    this._links = (Array.isArray(stored) ? stored : []).filter(isLink);
+    this._links.forEach(link => this._connect(link));
+    this._setAlarm();
+  }
+
+  private _save(): void {
+    void chrome.storage.local.set({ [STORE_KEY]: this._links }).catch(error => debugLog('Error keeping the links:', error));
+    this._setAlarm();
+  }
+
+  private _setAlarm(): void {
+    if (!this._links.length) {
+      void chrome.alarms.clear(ALARM);
+      return;
+    }
+    const isAway = this._links.every(link => link.lostAt && Date.now() > link.lostAt + AWAY_MS);
+    void chrome.alarms.create(ALARM, { periodInMinutes: isAway ? 5 : 0.5 });
+  }
+
+  // A session's relay says where its daemon is. The relay was let in with the extension's token.
+  async add(link: unknown): Promise<void> {
+    await this._ready;
+    if (!isLink(link))
+      throw new Error('Not a link');
+    const { id, url, key } = link;
+    const known = this._links.find(other => other.id === id);
+    if (known?.url === url && known.key === key) {
+      this._connect(known);
+      return;
+    }
+    this._drop(id);
+    this._links = [{ id, url, key }, ...this._links].slice(0, MAX_LINKS);
+    this._save();
+    this._connect(this._links[0]);
+  }
+
+  // The user made a new token: whoever had the old one is out, over the links as well.
+  async clear(): Promise<void> {
+    await this._ready;
+    for (const { id } of this._links)
+      this._drop(id);
+    this._save();
+  }
+
+  private _drop(id: string): void {
+    this._links = this._links.filter(link => link.id !== id);
+    this._retries.delete(id);
+    const socket = this._sockets.get(id);
+    this._sockets.delete(id);
+    socket?.close();
+  }
+
+  private _connect(link: StoredLink): void {
+    if (this._sockets.has(link.id) || !this._links.includes(link))
+      return;
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(link.url);
+    } catch (error) {
+      debugLog('Error connecting to the daemon:', error);
+      return;
+    }
+    this._sockets.set(link.id, socket);
+    const mine = crypto.randomUUID();
+    let isUp = false;
+    // Nobody there, or not the daemon.
+    const tooLate = setTimeout(() => socket.close(), ANSWER_MS);
+    const keepAlive = setInterval(() => isUp && socket.send(JSON.stringify({ method: 'ping' })), KEEPALIVE_MS);
+    const send = (message: object) => socket.readyState === WebSocket.OPEN && socket.send(JSON.stringify(message));
+
+    socket.onopen = () => send({ method: 'hello', params: { id: link.id, nonce: mine, version: chrome.runtime.getManifest().version } });
+    socket.onmessage = async event => {
+      const message = JSON.parse(event.data);
+      if (!isUp) {
+        const { nonce, signature } = message.params ?? {};
+        if (message.method !== 'hello' || typeof nonce !== 'string' || signature !== await sign(link, 'daemon', [mine, nonce])) {
+          debugLog('Whoever answers at the address of the daemon is not the daemon');
+          socket.close();
+          return;
+        }
+        isUp = true;
+        clearTimeout(tooLate);
+        send({ method: 'ready', params: { signature: await sign(link, 'extension', [nonce, mine]) } });
+        this._retries.delete(link.id);
+        if (link.lostAt) {
+          delete link.lostAt;
+          this._save();
+        }
+        return;
+      }
+      if (message.method !== 'open')
+        return;
+      try {
+        await this._open(message.params.url);
+        send({ id: message.id, result: {} });
+      } catch (error: any) {
+        send({ id: message.id, error: error.message });
+      }
+    };
+    socket.onclose = event => {
+      clearTimeout(tooLate);
+      clearInterval(keepAlive);
+      if (this._sockets.get(link.id) !== socket)
+        return;
+      this._sockets.delete(link.id);
+      this._onLost(link, event.code);
+    };
+  }
+
+  private _onLost(link: StoredLink, code: number): void {
+    if (code === UNKNOWN_KEY || Date.now() > (link.lostAt ?? Infinity) + FORGET_MS) {
+      this._drop(link.id);
+      this._save();
+      return;
+    }
+    if (!link.lostAt) {
+      link.lostAt = Date.now();
+      this._save();
+    } else {
+      this._setAlarm();
+    }
+    const retry = this._retries.get(link.id) ?? 0;
+    this._retries.set(link.id, retry + 1);
+    if (retry < RETRY_MS.length)
+      setTimeout(() => this._connect(link), RETRY_MS[retry]);
+  }
+}

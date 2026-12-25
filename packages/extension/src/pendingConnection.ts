@@ -98,7 +98,7 @@ export class PendingConnections {
   }
 }
 
-async function openRelayConnection(mcpRelayUrl: string, protocolVersion: number): Promise<RelayConnection> {
+export async function openRelayConnection(mcpRelayUrl: string, protocolVersion: number): Promise<RelayConnection> {
   let socket: WebSocket | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {

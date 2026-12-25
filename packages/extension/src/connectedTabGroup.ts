@@ -19,6 +19,7 @@ import { RelayConnection, debugLog } from './relayConnection';
 
 import type { CloseReport, OwnedTabs, RechSession, TabPolicy } from './ownedTabs';
 import type { FrontTabs } from './frontTabs';
+import type { DaemonLinks } from './daemonLink';
 
 const PLAYWRIGHT_GROUP_TITLE = 'pw';
 const PLAYWRIGHT_GROUP_COLOR = 'green';
@@ -87,6 +88,8 @@ export type GroupOptions = {
   tookBack?: boolean;
   // Set when the session works in the background: the user then keeps the tab they have in front.
   frontTabs?: FrontTabs;
+  // Set when the client may leave a link to its daemon.
+  daemonLinks?: DaemonLinks;
 };
 export type EndTabsParams = { keep?: boolean; skipVisible?: boolean; policy?: TabPolicy };
 export type EndTabsReport = CloseReport & {
@@ -132,11 +135,11 @@ export class ConnectedTabGroup {
     }
     if (this.owner || _options.frontTabs)
       chrome.webNavigation.onCreatedNavigationTarget.addListener(this._onPageOpenedTabListener);
+    this._connection.oncommand = (method, params) => this._onCommand(method, params);
     if (!this.owner) {
       this._connection.didInitialize();
       return;
     }
-    this._connection.oncommand = (method, params) => this._onCommand(method, params);
     this._connection.didInitialize([{
       version: chrome.runtime.getManifest().version,
       graceMs: this.owner.session.graceMs,
@@ -144,10 +147,15 @@ export class ConnectedTabGroup {
     }]);
   }
 
-  private async _onCommand(method: string, params: EndTabsParams): Promise<EndTabsReport> {
-    if (method !== 'rechrome.endTabs' || !this.owner)
-      throw new Error(`Unknown method: ${method}`);
-    const { tabs, session } = this.owner;
+  private async _onCommand(method: string, params: any): Promise<EndTabsReport | void> {
+    if (method === 'rechrome.link' && this._options.daemonLinks)
+      return await this._options.daemonLinks.add(params);
+    if (method === 'rechrome.endTabs' && this.owner)
+      return await this._endTabs(this.owner, params);
+    throw new Error(`Unknown method: ${method}`);
+  }
+
+  private async _endTabs({ tabs, session }: GroupOwner, params: EndTabsParams): Promise<EndTabsReport> {
     const tabIds = tabs.ofSession(session.session);
     const yours = [...this._groupTabIds].filter(tabId => !tabs.has(tabId)).length;
     if (params.keep) {

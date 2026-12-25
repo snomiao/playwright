@@ -81,6 +81,11 @@ export type ExtensionCommandV2 = {
     params: [options: { keep?: boolean, skipVisible?: boolean, policy?: string }];
     result: any;
   };
+  // rechrome: where the rech daemon is, for the extension to connect to. See daemonLink.ts in the extension.
+  'rechrome.link': {
+    params: [link: object];
+    result: void;
+  };
 };
 
 // Protocol v2 events mirror chrome.<api>.<event>.addListener callback signatures.
