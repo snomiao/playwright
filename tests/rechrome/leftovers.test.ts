@@ -676,7 +676,10 @@ for (const protocol of [1, 2]) {
     const relay = Bun.serve({
       hostname: '127.0.0.1', port: 0,
       fetch: (request, server) => server.upgrade(request, { data: new URL(request.url).pathname }) ? undefined : new Response(null, { status: 404 }),
-      websocket: { data: '', open: ws => { if (ws.data !== '/extension/one') ws.close(4004, 'Invalid path'); }, message: () => {} },
+      websocket: { data: '', open: ws => {
+        if (ws.data !== '/extension/one')
+          ws.close(4004, 'Invalid path');
+      }, message: () => {} },
     });
     const asked = new Promise(resolve => profile._onMessage({ type: 'connectionRequested', mcpRelayUrl: `ws://127.0.0.1:${relay.port}/extension/one`, protocolVersion: protocol }, { tab: { id: 60 } }, resolve));
     expect(await asked).toEqual({ success: true });
@@ -716,7 +719,10 @@ test('no reload while leftovers are being closed', async () => {
   const browser = new FakeChrome().addOld(1, 'https://a.test/').addOld(2, 'https://b.test/');
   const { profile } = await start(browser);
   const inTheWay: (string | undefined)[] = [];
-  browser.step = name => { if (name === 'remove') inTheWay.push(profile._inTheWay([])); };
+  browser.step = name => {
+    if (name === 'remove')
+      inTheWay.push(profile._inTheWay([]));
+  };
   await openOverLink(profile, { task: 'leftovers', during: async ({ ws, heard }) => {
     ws.send(JSON.stringify({ id: 1, method: 'rechrome.leftovers', params: [{ close: 'all' }] }));
     await until(() => heard.some(message => message.id === 1));
