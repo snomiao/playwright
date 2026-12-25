@@ -162,6 +162,12 @@ async function start(browser: FakeChrome, { timers = false } = {}) {
   };
 }
 
+// At most 3 s. What is still not so by then fails the check that follows.
+const until = async (ok: () => boolean) => {
+  for (let i = 0; i < 300 && !ok(); i++)
+    await Bun.sleep(10);
+};
+
 const once = (when: (name: string, tabId?: number) => boolean, what: () => unknown) => {
   let done = false;
   return (name: string, tabId?: number) => {
@@ -658,8 +664,42 @@ test("a tab that is being grouped when the client goes away is lost, not the use
       if (back)
         expect(await takeBack()).toEqual([1]);
     });
-    await Bun.sleep(30);
+    await until(() => browser.tabs.get(1)!.groupId === CLIENT && profile._ownedTabs.isWaiting(1) === !back);
+    await Bun.sleep(10);
     expect(profile._ownedTabs.has(1)).toBe(true);
     expect(profile._ownedTabs.isWaiting(1)).toBe(!back);
   }
+});
+
+// The relay attaches the tabs that a session gets back all at once.
+test('tabs that are attached at the same time share one group, and the list knows it', async () => {
+  const ids = [121, 122, 123];
+  const browser = new FakeChrome();
+  ids.forEach(id => browser.add(id, `https://a.test/${id}`));
+  let groups = 20;
+  browser.api.tabs.group = async ({ tabIds, groupId = ++groups }: any) => {
+    await Bun.sleep(1);
+    tabIds.forEach((id: number) => browser.change(id, { groupId }));
+    return groupId;
+  };
+  browser.api.tabGroups.update = () => Bun.sleep(3);
+  const { connect, profile } = await start(browser);
+  await connect(ids, session);
+  const listed = () => ids.map(id => profile._ownedTabs._tabs.get(id)?.groupId);
+  await until(() => !listed().includes(NO_GROUP));
+  await Bun.sleep(20);
+  expect(ids.map(id => browser.tabs.get(id)!.groupId)).toEqual([21, 21, 21]);
+  expect(listed()).toEqual([21, 21, 21]);
+});
+
+test('a tab that Chrome is still creating when the client goes away is lost, too', async () => {
+  const browser = new FakeChrome().add(131, 'https://a.test/').add(132, 'about:blank');
+  const { connect, profile } = await start(browser);
+  const client = await connect([131], session);
+  await until(() => browser.tabs.get(131)!.groupId === CLIENT);
+  client.onclose();
+  await Bun.sleep(10);
+  client.ontabcreated(132);
+  await until(() => profile._ownedTabs.isWaiting(132));
+  expect(profile._ownedTabs.isWaiting(132)).toBe(true);
 });
