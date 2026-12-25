@@ -48,6 +48,9 @@ const CHROME_EVENT_METHODS = [
 // a page do so for 5 seconds after a click.
 const ACTIONS = /^(Input\.|Runtime\.(evaluate|callFunctionOn)$|Page\.(navigate|navigateToHistoryEntry|reload|handleJavaScriptDialog)$)/;
 const ACTION_WINDOW_MS = 6_000;
+// These are answered when they are done. A script may never be: it waits for a promise of the page. What it is
+// allowed to open, it opens right after it starts.
+const FINISHES = /^(Input|Page)\./;
 
 export class RelayConnection {
   private _ws: WebSocket;
@@ -73,6 +76,10 @@ export class RelayConnection {
   ontabcreated?: (tabId: number) => void;
   // rechrome: commands of our own, `rechrome.*`.
   oncommand?: (method: string, params: any) => Promise<any>;
+
+  get closed(): boolean {
+    return this._closed;
+  }
 
   get attachedTabs(): ReadonlySet<number> {
     return this._attachedTabs;
@@ -145,6 +152,11 @@ export class RelayConnection {
   }
 
   private _notifyTabAttached(tabId: number): void {
+    // rechrome: the client went away meanwhile.
+    if (this._closed) {
+      chrome.debugger.detach({ tabId }).catch(() => {});
+      return;
+    }
     this._attachedTabs.add(tabId);
     this._hasEverAttached = true;
     this.ontabattached?.(tabId);
@@ -239,7 +251,10 @@ export class RelayConnection {
       id: message.id,
     };
     const isAction = message.method === 'chrome.debugger.sendCommand' && ACTIONS.test(message.params?.[1]);
+    const finishes = isAction && FINISHES.test(message.params?.[1]);
     if (isAction)
+      this._lastActionAt = Date.now();
+    if (finishes)
       ++this._actionsRunning;
     try {
       if (this.oncommand && message.method?.startsWith('rechrome.'))
@@ -250,10 +265,10 @@ export class RelayConnection {
       debugLog(`Error handling command ${JSON.stringify(message)}:`, error);
       response.error = error.message;
     } finally {
-      if (isAction) {
+      if (finishes)
         --this._actionsRunning;
+      if (isAction)
         this._lastActionAt = Date.now();
-      }
     }
     this._sendMessage(response);
   }

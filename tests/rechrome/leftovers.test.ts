@@ -5,13 +5,19 @@
 
 // Closing the tabs rech left behind (rechrome #184), against a stand-in for Chrome where a test can do something at
 // any step of the search or of the closing: a session comes back, the user pins a tab, and so on.
-import { expect, test } from 'bun:test';
+import { afterEach, beforeAll, expect, test } from 'bun:test';
+
+// `chrome` is the one of the test that runs, so no client may still be attaching when the next test starts.
+const attaching: Promise<void>[] = [];
+afterEach(async () => { await Promise.all(attaching.splice(0)); });
 
 const EXTENSION = 'chrome-extension://test';
 const TOKEN = 'synthetic-extension-token';
 const NO_GROUP = -1;
 const CLOSING = 7;
 const CLIENT = 8;
+// The tab that the extension opens itself.
+const NEW = 500;
 
 type Tab = { id: number; url: string; title: string; windowId: number; index: number; groupId: number; active: boolean; pinned: boolean; discarded: boolean; lastAccessed: number };
 type Record = { session: string; graceMs: number; policy: string; tabId: number; groupId: number; openedAt: number; lostAt?: number };
@@ -58,9 +64,10 @@ class FakeChrome {
       tabs: {
         onRemoved: event('removed'), onReplaced: event('replaced'), onUpdated: event('updated'), onActivated: event('activated'), onCreated: event('created'),
         query: async (q: any = {}) => [...this.tabs.values()].filter(t => ['groupId', 'windowId', 'active'].every(key => q[key] === undefined || (t as any)[key] === q[key])).map(t => ({ ...t })),
-        get: async (id: number) => tab(id),
+        get: async (id: number) => { await this.step('get', id); return tab(id); },
+        create: async ({ url, active }: any) => { this.add(NEW, url, { active }); return tab(NEW); },
         update: async (id: number, o: any) => this.change(id, o),
-        group: async ({ tabIds }: { tabIds: number[] }) => { tabIds.forEach(id => this.change(id, { groupId: CLIENT })); return CLIENT; },
+        group: async ({ tabIds }: { tabIds: number[] }) => { await this.step('group', tabIds[0]); tabIds.forEach(id => this.change(id, { groupId: CLIENT })); return CLIENT; },
         ungroup: async (ids: number[]) => [ids].flat().forEach(id => this.change(id, { groupId: NO_GROUP })),
         discard: async (id: number) => { await this.step('discard', id); this.tabs.get(id)!.discarded = true; return tab(id); },
         remove: async (id: number) => { await this.step('remove', id); this.tabs.delete(id); this.removed.push(id); this.fire('removed', id); },
@@ -72,7 +79,7 @@ class FakeChrome {
         return [{ result }];
       } },
       debugger: {
-        onEvent: event('debugger'),
+        onEvent: event('debugger'), onDetach: event('debuggerDetached'),
         getTargets: async () => [],
         attach: async () => {}, detach: async () => {},
         sendCommand: async ({ tabId }: any, method: string) => {
@@ -115,12 +122,24 @@ class FakeChrome {
   }
 }
 
-const lostRecord = (tabId: number, session = 'session-a'): Record => ({ session, graceMs: 600_000, policy: 'all', tabId, groupId: CLOSING, openedAt: 1, lostAt: Date.now() });
+// The module starts an extension of its own when it is loaded. It gets a Chrome without tabs.
+beforeAll(async () => {
+  new FakeChrome();
+  await import('../../packages/extension/src/background');
+  await Bun.sleep(10);
+});
 
-async function start(browser: FakeChrome) {
+// Its time is up, but the tab is still there, as when the user was looking at it.
+const lostRecord = (tabId: number, session = 'session-a'): Record => ({ session, graceMs: 600_000, policy: 'all', tabId, groupId: CLOSING, openedAt: 1, lostAt: Date.now() - 700_000 });
+const justLost = (tabId: number): Record => ({ ...lostRecord(tabId), lostAt: Date.now() });
+
+// Without `timers`, only the test closes tabs whose time is up.
+async function start(browser: FakeChrome, { timers = false } = {}) {
   const { PlaywrightExtension } = await import('../../packages/extension/src/background');
   const { ConnectedTabGroup } = await import('../../packages/extension/src/connectedTabGroup');
   const profile: any = new PlaywrightExtension();
+  if (!timers)
+    profile._ownedTabs._wake = () => {};
   await profile._ownedTabs.ready;
   const asking = 999;
   browser.add(asking, connectPage({ expires: Date.now() + 30_000 }), { active: true, windowId: 2 });
@@ -131,9 +150,11 @@ async function start(browser: FakeChrome) {
     // A client that got these tabs. Attaching to them takes Chrome a moment.
     connect: async (tabIds: number[], owner?: any) => {
       const client: any = { attachedTabs: new Set(), didInitialize() {}, detachTab() {}, attachTab(tab: Tab) {
-        setTimeout(() => { client.attachedTabs.add(tab.id); client.ontabattached(tab.id); });
+        attaching.push(new Promise(done => setTimeout(() => { client.attachedTabs.add(tab.id); client.ontabattached(tab.id); setTimeout(done); })));
       } };
-      profile._activeGroups.add(new ConnectedTabGroup(client, tabIds.map(id => ({ ...browser.tabs.get(id)! })) as any, 'client', owner && { tabs: profile._ownedTabs, session: owner, relayUrl: '' }));
+      const group = new ConnectedTabGroup(client, tabIds.map(id => ({ ...browser.tabs.get(id)! })) as any, 'client', owner && { tabs: profile._ownedTabs, session: owner, relayUrl: '' });
+      group.onclose = () => profile._activeGroups.delete(group);
+      profile._activeGroups.add(group);
       return client;
     },
     leftovers: async (close?: 'all' | number[]) => await connection.oncommand('rechrome.leftovers', { close }) as { tabs: { id: number, url: string, title: string, closed?: boolean }[], report?: any },
@@ -297,4 +318,300 @@ test('when the time of a lost session is up, a tab the user turned to while othe
   const { profile } = await start(browser);
   await profile._ownedTabs._sweep();
   expect(browser.removed).toEqual([1]);
+});
+
+test('a session that was closed after it got lost starts without its old tabs, and they still close', async () => {
+  const browser = new FakeChrome([justLost(71), justLost(72)]).add(71, 'https://a.test/', { groupId: CLOSING }).add(72, 'https://b.test/', { groupId: CLOSING });
+  const { profile, takeBack } = await start(browser);
+  expect(await profile._takeBack({ session: 'session-a', graceMs: 600_000, policy: 'all', fresh: true }, '')).toEqual([]);
+  expect(await takeBack()).toEqual([]); // nor does a later connection get them
+  for (const tab of profile._ownedTabs._tabs.values())
+    tab.lostAt = Date.now() - 700_000;
+  for (let i = 0; i < 100 && browser.removed.length < 2; i++) {
+    await profile._ownedTabs._sweep(); // returns at once while takeBack()'s own is still running
+    await Bun.sleep(10);
+  }
+  expect(browser.removed.sort()).toEqual([71, 72]);
+});
+
+test('a waiting time longer than a timer can hold does not keep the worker busy', async () => {
+  const browser = new FakeChrome([{ ...justLost(71), graceMs: 30 * 24 * 3600_000 }]).add(71, 'https://a.test/', { groupId: CLOSING });
+  let alarms = 0;
+  browser.api.alarms.create = async () => { ++alarms; };
+  await start(browser, { timers: true });
+  await Bun.sleep(300);
+  expect(alarms).toBeGreaterThan(0);
+  expect(alarms).toBeLessThan(10);
+  expect(browser.removed).toEqual([]);
+});
+
+test('"all" leaves the tabs of a session that was just lost: it can still come back for them', async () => {
+  const browser = new FakeChrome([justLost(71), justLost(72)]).add(71, 'https://a.test/', { groupId: CLOSING }).add(72, 'https://b.test/', { groupId: CLOSING }).addOld(73, 'https://c.test/');
+  const { leftovers, takeBack } = await start(browser);
+  expect((await leftovers()).tabs.map((tab: any) => [tab.id, tab.closesAt > Date.now()])).toEqual([[71, true], [72, true], [73, false]]);
+  const { tabs, report } = await leftovers('all');
+  expect(tabs.map(tab => [tab.id, tab.closed])).toEqual([[73, true]]);
+  expect(report).toMatchObject({ total: 1, closed: 1, visible: 0 });
+  expect((await leftovers([72])).tabs.map(tab => [tab.id, tab.closed])).toEqual([[72, true]]); // picked by its number
+  expect(await takeBack()).toEqual([71]);
+  expect(browser.removed).toEqual([73, 72]);
+});
+
+test('"all" leaves a tab whose session came back and was lost again while others closed', async () => {
+  const browser = new FakeChrome([{ ...lostRecord(72), openedAt: Date.now() }]).addOld(71, 'https://a.test/').add(72, 'https://b.test/', { groupId: CLOSING });
+  const { leftovers, profile } = await start(browser);
+  browser.step = once((name, tabId) => name === 'remove' && tabId === 71, () => { profile._ownedTabs._tabs.get(72).lostAt = Date.now(); });
+  expect((await leftovers('all')).tabs.map(tab => tab.id)).toEqual([71]);
+  expect(browser.removed).toEqual([71]);
+});
+
+test('"all" closes the waiting tabs of a session that was closed: nobody comes back for them', async () => {
+  const browser = new FakeChrome([justLost(71)]).add(71, 'https://a.test/', { groupId: CLOSING });
+  const { leftovers, profile } = await start(browser);
+  await profile._ownedTabs.letGo('session-a');
+  expect((await leftovers('all')).tabs.map(tab => [tab.id, tab.closed])).toEqual([[71, true]]);
+});
+
+for (const [when, wait] of [['a while later', 30], ['at once', 0]] as const) {
+  test(`popups that Chrome creates right in the session's group go with it when it is lost ${when}`, async () => {
+    const browser = new FakeChrome().add(81, 'https://a.test/');
+    const { connect, profile } = await start(browser);
+    const client = await connect([81], { session: 'session-a', graceMs: 0, policy: 'all' });
+    await Bun.sleep(30);
+    client.isActing = true;
+    browser.add(82, 'https://a.test/popup', { groupId: CLIENT }); // no event says that it is in the group
+    browser.fire('navigationTarget', { sourceTabId: 81, tabId: 82 });
+    await Bun.sleep(wait);
+    client.onclose();
+    for (let i = 0; i < 100 && browser.removed.length < 2; i++) {
+      await profile._ownedTabs._sweep();
+      await Bun.sleep(10);
+    }
+    expect(browser.removed.sort()).toEqual([81, 82]);
+  });
+}
+
+const session = { session: 'session-a', graceMs: 600_000, policy: 'all' };
+const due = (tabId: number) => ({ ...lostRecord(tabId), graceMs: 0 });
+
+// The session comes back at every call the worker makes, and a moment after it.
+for (const how of ['all', 'by number', 'its time is up']) {
+  test(`a lost tab is given back or closed, never both, whenever its session comes back (${how})`, async () => {
+    for (const later of [false, true]) {
+      for (let at = 0; ; at++) {
+        const browser = new FakeChrome([how === 'its time is up' ? due(1) : lostRecord(1)]).add(1, 'https://a.test/', { groupId: CLOSING });
+        const host = await start(browser);
+        let calls = 0;
+        let back: Promise<number[]> | undefined;
+        browser.step = () => {
+          if (calls++ === at)
+            back = later ? new Promise(resolve => setTimeout(() => resolve(host.takeBack()), 1)) : host.takeBack();
+        };
+        if (how === 'its time is up')
+          await host.profile._ownedTabs._sweep();
+        else
+          await host.leftovers(how === 'all' ? 'all' : [1]);
+        if (!back) {
+          expect(at).toBeGreaterThan(5);
+          break;
+        }
+        await back;
+        await Bun.sleep(later ? 60 : 0);
+        expect({ at, later, closed: browser.removed.length + (await back).length }).toEqual({ at, later, closed: 1 });
+      }
+    }
+  });
+}
+
+test('a tab that would not close is still a leftover, and closes the next time', async () => {
+  const browser = new FakeChrome([lostRecord(1)]).add(1, 'https://a.test/', { groupId: CLOSING });
+  const { leftovers } = await start(browser);
+  const { remove } = browser.api.tabs;
+  browser.api.tabs.remove = async () => { throw new Error('no'); };
+  expect((await leftovers('all')).report).toMatchObject({ total: 1, closed: 0, failed: 1 });
+  browser.api.tabs.remove = remove;
+  expect((await leftovers('all')).report).toMatchObject({ total: 1, closed: 1, failed: 0 });
+});
+
+test('a second connection that the relay refuses does not make the tabs of the first one lost', async () => {
+  const browser = new FakeChrome().add(1, 'https://a.test/').add(2, connectPage());
+  const { profile, connect } = await start(browser);
+  await connect([1], session);
+  const refused = await connect([2], session);
+  await Bun.sleep(10); // both are in their groups
+  refused.onclose();
+  await Bun.sleep(5);
+  expect(profile._ownedTabs.has(1)).toBe(true);
+  expect([1, 2].map(id => profile._ownedTabs.isWaiting(id))).toEqual([false, true]);
+});
+
+// Numbers of its own: the module remembers which one became which.
+test('a tab whose number Chrome changed is still the one its connection had', async () => {
+  const browser = new FakeChrome().add(90, 'https://a.test/');
+  const { profile, connect } = await start(browser);
+  const client = await connect([90], session);
+  await Bun.sleep(5);
+  browser.add(91, 'https://a.test/', { groupId: CLIENT });
+  browser.fire('replaced', 91, 90);
+  await Bun.sleep(5);
+  client.onclose();
+  await Bun.sleep(5);
+  expect(profile._ownedTabs.isWaiting(91)).toBe(true);
+});
+
+test('a close that is still running leaves the tabs that the session has back', async () => {
+  const browser = new FakeChrome().add(101, 'https://a.test/').add(102, 'https://b.test/').add(103, 'https://c.test/');
+  const { connect, takeBack } = await start(browser);
+  const client = await connect([101, 102, 103], { ...session, session: 'session-c' });
+  await Bun.sleep(10);
+  let back: number[] = [];
+  browser.step = once((name, tabId) => name === 'remove' && tabId === 101, async () => {
+    client.onclose();
+    back = await takeBack('session-c');
+  });
+  await client.oncommand('rechrome.endTabs', {});
+  expect(back.sort()).toEqual([102, 103]);
+  expect(browser.removed).toEqual([101]);
+});
+
+for (const [who, relay] of [['its client', 'ws://127.0.0.1:12345/other'], ['a second page of it', 'ws://127.0.0.1:12345/first']] as const) {
+  test(`${who} goes away while a session gets its tabs back: they wait again, and no other tab does`, async () => {
+    const browser = new FakeChrome([justLost(111)]).add(111, 'https://a.test/', { groupId: CLOSING }).add(112, 'https://b.test/').add(113, connectPage());
+    const { profile, connect } = await start(browser);
+    const second = who !== 'its client';
+    if (second) {
+      await connect([112], session);
+      await Bun.sleep(10); // it is in its group
+      [...profile._activeGroups][0].owner.relayUrl = relay;
+    }
+    const gone: any = { closed: false, attachedTabs: new Set(), didInitialize() {}, attachTab() {} };
+    profile._cleanupPromise = Promise.resolve();
+    profile._pendingConnections.take = async () => { gone.closed = second; return gone; };
+    browser.step = once((name, tabId) => name === 'ask' && tabId === 111, () => { gone.closed = true; });
+    const page = `${EXTENSION}/connect.html?${new URLSearchParams({ mcpRelayUrl: relay, rech: JSON.stringify(session) })}`;
+    await expect(profile._connectTab(113, { ...browser.tabs.get(113)! }, 'client', page, false)).rejects.toThrow('went away');
+    await Bun.sleep(5);
+    expect(browser.removed).toEqual([113]);
+    expect(profile._ownedTabs.isWaiting(111)).toBe(true);
+    expect(profile._ownedTabs.has(112)).toBe(second);
+    expect(profile._ownedTabs.isWaiting(112)).toBe(false);
+    expect(profile._activeGroups.size).toBe(second ? 1 : 0);
+    expect(profile._comingBack.size).toBe(0);
+  });
+}
+
+// The daemon asks for a session over its link, and the session's relay is a real one.
+async function openOverLink(profile: any, { hangsUp = false, fresh = false, onConnection = () => {} } = {}): Promise<void> {
+  const relay = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: (request, server) => server.upgrade(request) ? undefined : new Response(null, { status: 404 }),
+    websocket: {
+      open: ws => {
+        onConnection();
+        if (hangsUp)
+          setTimeout(() => ws.close(), 10);
+      },
+      message: () => {},
+    },
+  });
+  profile._cleanupPromise = Promise.resolve();
+  const takeBack = profile._takeBack.bind(profile);
+  profile._takeBack = async (...args: any[]) => {
+    const taken = await takeBack(...args);
+    await Bun.sleep(hangsUp ? 200 : 0); // by then the extension has heard that nobody is there
+    return taken;
+  };
+  const params = { mcpRelayUrl: `ws://127.0.0.1:${relay.port}/extension/one`, client: '{"name":"client"}', rech: JSON.stringify({ ...session, background: true, fresh }) };
+  try {
+    await profile._openForDaemon(`${EXTENSION}/connect.html?${new URLSearchParams(params)}`);
+  } finally {
+    void relay.stop(true);
+  }
+}
+
+test('the client goes away while its session opens over the link: old tabs wait again, and a new one closes', async () => {
+  for (const had of [[111], []]) {
+    const browser = new FakeChrome(had.map(justLost));
+    had.forEach(id => browser.add(id, 'https://a.test/', { groupId: CLOSING }));
+    const { profile } = await start(browser);
+    await expect(openOverLink(profile, { hangsUp: true })).rejects.toThrow('went away');
+    await Bun.sleep(5);
+    expect(browser.removed).toEqual(had.length ? [] : [NEW]);
+    expect(had.map(id => profile._ownedTabs.isWaiting(id))).toEqual(had.map(() => true));
+    expect([profile._activeGroups.size, profile._comingBack.size, profile._connecting.size]).toEqual([0, 0, 0]);
+  }
+});
+
+test('over the link, too, a session that was closed after it got lost starts in a new tab', async () => {
+  const browser = new FakeChrome([justLost(71)]).add(71, 'https://a.test/', { groupId: CLOSING });
+  const { profile } = await start(browser);
+  // The relay takes one connection only. If there can be no tab, it must still be free for the connect page.
+  let hadTab = false;
+  await openOverLink(profile, { fresh: true, onConnection: () => { hadTab = browser.tabs.has(NEW); } });
+  expect(hadTab).toBe(true);
+  expect(profile._ownedTabs.ofSession('session-a')).toEqual([NEW]);
+  expect(browser.tabs.get(NEW)!.active).toBe(false);
+  expect(browser.removed).toEqual([]); // its time isn't up yet
+});
+
+test('a tab picked by its number stays when the user turns to it after a slow search', async () => {
+  const browser = new FakeChrome([lostRecord(1)]).add(1, 'https://a.test/', { groupId: CLOSING }).add(50, 'https://user.test/');
+  const { leftovers, profile } = await start(browser);
+  profile._ownedTabs._wasTypedIn = async () => undefined; // the page doesn't say, so it may be in use
+  browser.step = duringTheSearch(() => browser.change(1, { active: true }));
+  expect((await leftovers([1])).tabs.map(tab => tab.closed)).toEqual([false]);
+  expect(browser.removed).toEqual([]);
+});
+
+test('the tabs of a session that is just connecting are not closed', async () => {
+  const browser = new FakeChrome([due(1)]).add(1, 'https://a.test/', { groupId: CLOSING });
+  const { profile, leftovers, takeBack } = await start(browser);
+  profile._comingBack.add(session);
+  await profile._ownedTabs._sweep();
+  await leftovers('all');
+  expect(browser.removed).toEqual([]);
+  profile._comingBack.delete(session);
+  expect(await takeBack()).toEqual([1]);
+});
+
+test('when the time of a lost session is up, a tab the user turns to at the last moment stays', async () => {
+  for (let at = 0; ; at++) {
+    const browser = new FakeChrome([due(1)]).add(1, 'https://a.test/', { groupId: CLOSING });
+    browser.api.idle.queryState = async () => 'active';
+    const { profile } = await start(browser);
+    let calls = 0;
+    let turned = false;
+    let marked = false;
+    browser.step = () => {
+      marked ||= profile._ownedTabs._going.has(1);
+      if (!marked && calls++ === at) {
+        turned = true;
+        browser.change(1, { active: true });
+      }
+    };
+    await profile._ownedTabs._sweep();
+    if (!turned) {
+      expect(at).toBeGreaterThan(3);
+      break;
+    }
+    expect({ at, removed: browser.removed }).toEqual({ at, removed: [] });
+  }
+});
+
+test("a tab that is being grouped when the client goes away is lost, not the user's, unless its session has it back", async () => {
+  for (const back of [false, true]) {
+    const browser = new FakeChrome().add(1, 'https://a.test/');
+    const { profile, connect, takeBack } = await start(browser);
+    const client = await connect([1], session);
+    browser.step = once(name => name === 'group', async () => {
+      client.onclose();
+      await Bun.sleep(5);
+      if (back)
+        expect(await takeBack()).toEqual([1]);
+    });
+    await Bun.sleep(30);
+    expect(profile._ownedTabs.has(1)).toBe(true);
+    expect(profile._ownedTabs.isWaiting(1)).toBe(!back);
+  }
 });
