@@ -19,6 +19,7 @@ import { spawn } from 'child_process';
 import * as z from 'zod';
 
 import { libPath } from '../../package';
+import { forAnyCommand } from './ariaRefs';
 import { defineTabTool, defineTool } from './tool';
 import { elementSchema, optionalElementSchema } from './snapshot';
 
@@ -85,7 +86,7 @@ const highlight = defineTabTool({
 
   handle: async (tab, params, response) => {
     const { locator } = await tab.targetLocator(params);
-    await locator.highlight({ style: params.style });
+    await forAnyCommand(tab.page, locator).highlight({ style: params.style });
     response.addTextResult(`Highlighted ${locator}`);
   },
 });
@@ -105,7 +106,7 @@ const hideHighlight = defineTabTool({
   handle: async (tab, params, response) => {
     if (params.target) {
       const { locator } = await tab.targetLocator({ target: params.target, element: params.element });
-      await locator.hideHighlight();
+      await forAnyCommand(tab.page, locator).hideHighlight();
       response.addTextResult(`Hid highlight for ${locator}`);
     } else {
       await tab.page.hideHighlight();

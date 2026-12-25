@@ -27,7 +27,6 @@ import { JsonOutput, TextOutput } from './output';
 import { clientKey, createClientInfo, explicitSessionName, Registry, resolveSessionName } from './registry';
 import { Session } from './session';
 import { libPath } from '../../package';
-import { serverRegistry } from '../../serverRegistry';
 import { minimist } from './minimist';
 
 import type { ListData, ListedBrowser, Output } from './output';
@@ -71,11 +70,15 @@ const booleanOptions: (keyof (GlobalOptions & OpenOptions & AttachOptions & { al
   'version',
 ];
 
-export async function program(options?: { embedderVersion?: string}) {
-  const clientInfo = createClientInfo();
-  const help = require(libPath('tools', 'cli-client', 'help.json'));
+type Help = {
+  global: string,
+  booleanOptions: string[],
+  commands: Record<string, { args: string[], flags: Record<string, 'boolean' | 'string'>, help: string, raw?: boolean }>,
+};
 
-  const argv = process.argv.slice(2);
+const loadHelp = (): Help => require(libPath('tools', 'cli-client', 'help.json'));
+
+function parseArgs(argv: string[], help: Help): MinimistArgs {
   const boolean = [...help.booleanOptions, ...booleanOptions];
   const args: MinimistArgs = minimist(argv, { boolean, string: ['_'] });
   // Normalize -s alias to --session
@@ -83,6 +86,35 @@ export async function program(options?: { embedderVersion?: string}) {
     args.session = args.s;
     delete args.s;
   }
+  return args;
+}
+
+// The commands that program() carries out itself. It sends all others to the session.
+const clientCommands = new Set(['list', 'close-all', 'delete-data', 'kill-all', 'open', 'attach', 'close', 'detach', 'install', 'install-browser', 'show']);
+
+/**
+ * rechrome: what the command would send to its open session, for rech's daemon, which then sends it itself. Starting
+ * this CLI takes 0.1 s on a quiet computer, but seconds on a busy one. Undefined for every other command, and for one
+ * that isn't right: the CLI has to run then, and says what is wrong.
+ */
+export function sessionRequest(argv: string[]): { session: string | undefined, args: MinimistArgs, raw: boolean, json: boolean } | undefined {
+  const help = loadHelp();
+  const args = parseArgs(argv, help);
+  const command = Object.hasOwn(help.commands, args._[0]) ? help.commands[args._[0]] : undefined;
+  if (!command || clientCommands.has(args._[0]) || args.help || args.h || args.version || args.v)
+    return undefined;
+  if (unknownFlags(args, command).length || args._.length - 1 > command.args.length)
+    return undefined;
+  const request = { session: args.session as string | undefined, raw: !!args.raw || !!command.raw, json: !!args.json };
+  for (const globalOption of globalOptions)
+    delete args[globalOption];
+  return { ...request, args };
+}
+
+export async function program(options?: { embedderVersion?: string}) {
+  const clientInfo = createClientInfo();
+  const help = loadHelp();
+  const args = parseArgs(process.argv.slice(2), help);
 
   const output: Output = args.json ? new JsonOutput() : new TextOutput();
   const commandName = args._?.[0];
@@ -236,8 +268,7 @@ export async function program(options?: { embedderVersion?: string}) {
         if (!entry)
           output.errorBrowserNotOpenForTool(sessionName);
         args.raw = true;
-        const text = await runInSession(entry, clientInfo, args, output);
-        output.toolResult(text);
+        output.toolResult(await runInSession(entry, clientInfo, args, output));
         return;
       }
       const foreground = args.port !== undefined;
@@ -272,12 +303,15 @@ async function startSession(sessionName: string, registry: Registry, clientInfo:
   return await Session.startDaemon(clientInfo, args, mode);
 }
 
+// rechrome: a command that failed says so in its text, and in the exit code, for scripts.
 async function runInSession(entry: SessionFile, clientInfo: ClientInfo, args: MinimistArgs, output: Output): Promise<string> {
   const raw = !!args.raw;
   for (const globalOption of globalOptions)
     delete args[globalOption];
   const session = new Session(entry);
   const result = await session.run(clientInfo, args, { raw, json: output.json });
+  if (result.isError)
+    process.exitCode = 1;
   return result.text;
 }
 
@@ -378,6 +412,8 @@ async function collectList(registry: Registry, clientInfo: ClientInfo, all: bool
   const entries = registry.entryMap();
 
   // List early to GC.
+  // rechrome: only `list` needs it. It loads a native library, which takes macOS about 0.4 s for every command.
+  const { serverRegistry } = require('../../serverRegistry') as typeof import('../../serverRegistry');
   const serverEntries = await serverRegistry.list();
   const key = clientKey(clientInfo);
   for (const [workspaceKey, list] of entries) {
@@ -414,18 +450,14 @@ async function collectList(registry: Registry, clientInfo: ClientInfo, all: bool
   return { all, browsers, servers, channelSessions: await listChannelSessions() };
 }
 
+function unknownFlags(args: MinimistArgs, command: { flags: Record<string, 'boolean' | 'string'> }): string[] {
+  return Object.keys(args).filter(key => key !== '_' && !(globalOptions as readonly string[]).includes(key) && !(key in command.flags));
+}
+
 function validateFlags(args: MinimistArgs, command: { flags: Record<string, 'boolean' | 'string'>, help: string }, output: Output) {
-  const unknownFlags: string[] = [];
-  for (const key of Object.keys(args)) {
-    if (key === '_')
-      continue;
-    if ((globalOptions as readonly string[]).includes(key))
-      continue;
-    if (!(key in command.flags))
-      unknownFlags.push(key);
-  }
-  if (unknownFlags.length)
-    output.errorUnknownOption(unknownFlags, command.help);
+  const unknown = unknownFlags(args, command);
+  if (unknown.length)
+    output.errorUnknownOption(unknown, command.help);
 }
 
 function validateArgs(args: MinimistArgs, command: { args: string[], help: string }, output: Output) {

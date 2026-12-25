@@ -15,6 +15,7 @@
  */
 
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
 import { test, expect, daemonFolder } from './cli-fixtures';
 import { killProcessGroup } from '../config/commonFixtures';
@@ -347,6 +348,64 @@ workspace1:
   - data-dir: <in-memory>
   - run \`playwright-cli attach \"foobar\"\` to attach`);
   });
+});
+
+// rechrome
+test('a session gives each snapshot a file of its own, and knows which files are its own', async ({ cli, server }, testInfo) => {
+  // Files are named by the time. With a clock that ticks every 2 seconds, all want the same name.
+  await fs.promises.writeFile(testInfo.outputPath('clock.cjs'), `
+    const RealDate = Date;
+    globalThis.Date = class extends RealDate {
+      constructor(...args) { args.length ? super(...args) : super(RealDate.now() - RealDate.now() % 2000); }
+    };
+  `);
+  const env = { NODE_OPTIONS: `--require=${testInfo.outputPath('clock.cjs')}` };
+  const files: Record<string, string[]> = { a: [], b: [] };
+  for (const name of ['a', 'b']) {
+    server.setContent(`/${name}`, `<h1>page ${name}</h1>`, 'text/html');
+    await cli(`-s=${name}`, 'open', `${server.PREFIX}/${name}`, { env });
+  }
+  for (let i = 0; i < 3; i++) {
+    await Promise.all(['a', 'b'].map(async name => {
+      const { output } = await cli(`-s=${name}`, 'reload');
+      files[name].push(await fs.promises.realpath(testInfo.outputPath(output.match(/\[Snapshot\]\((.*?)\)/)![1])));
+    }));
+  }
+  expect(new Set([...files.a, ...files.b]).size).toBe(6);
+  for (const name of ['a', 'b']) {
+    for (const file of files[name])
+      expect(await fs.promises.readFile(file, 'utf8')).toContain(`page ${name}`);
+  }
+
+  // A name that somebody chose may be anybody's file.
+  await cli('-s=a', 'snapshot', '--filename=chosen.yml');
+  const chosen = await fs.promises.realpath(testInfo.outputPath('chosen.yml'));
+  const { socketPath } = JSON.parse(await fs.promises.readFile(path.join(await daemonFolder(), 'a.session'), 'utf8'));
+  const ask = (method: string, params: any) => new Promise<any>((resolve, reject) => {
+    const socket = net.connect(socketPath, () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'));
+    let text = '';
+    socket.on('error', reject).on('data', data => {
+      text += data;
+      if (text.endsWith('\n'))
+        socket.end(() => resolve(JSON.parse(text)));
+    });
+  });
+  expect((await ask('wrote', { files: [...files.b, ...files.a, chosen, '/etc/hosts'] })).result).toEqual(files.a);
+
+  // What rech's daemon leaves here for the next one.
+  expect((await ask('keepSealed', {})).result).toEqual({});
+  await ask('keepSealed', { sealed: 'abc' });
+  expect((await ask('keepSealed', {})).result).toEqual({ sealed: 'abc' });
+  expect((await ask('watch', {})).result).toMatchObject({ keepsSealed: true });
+
+  // rech's own scripts come without an option in the arguments.
+  const late = Promise.withResolvers<void>();
+  server.setRoute('/late', (req, res) => void late.promise.then(() => res.end()));
+  const code = 'async page => await page.evaluate(() => { void fetch("/late"); return 42; })';
+  const { result } = await ask('run', { args: { _: ['run-code', code] }, cwd: testInfo.outputPath(), json: true, wait: 'none' });
+  late.resolve();
+  expect(result.isError).toBeFalsy();
+  expect(result.text).toContain('42');
 });
 
 const version = 'v' + require('../../packages/playwright-core/package.json').version;

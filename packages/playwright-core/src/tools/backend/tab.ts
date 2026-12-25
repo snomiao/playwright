@@ -19,8 +19,10 @@ import debug from 'debug';
 import { asLocator } from '@isomorphic/locatorGenerators';
 import { locatorOrSelectorAsSelector } from '@isomorphic/locatorParser';
 import { ManualPromise } from '@isomorphic/manualPromise';
+import { monotonicTime } from '@isomorphic/time';
 import { eventsHelper } from '@utils/eventsHelper';
 import { disposeAll } from '@isomorphic/disposable';
+import { newCommand, selectorFor } from './ariaRefs';
 import { waitForCompletion, eventWaiter } from './utils';
 import { LogFile } from './logFile';
 import { ModalState } from './tool';
@@ -217,7 +219,15 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     };
     this._downloads.push(entry);
     this._addLogEntry({ type: 'download-start', wallTime: Date.now(), download: entry });
-    await download.saveAs(entry.outputFile);
+    const startTime = monotonicTime();
+    try {
+      await download.saveAs(entry.outputFile);
+    } catch (e) {
+      // rechrome: nobody waits for this, and a later command is not to blame.
+      const reason = String(e instanceof Error ? e.message : e).replace(/^download\.saveAs: /, '');
+      this.context.addFailure(`The download of ${download.suggestedFilename()} has failed: ${reason}`, startTime);
+      return;
+    }
     entry.finished = true;
     this._addLogEntry({ type: 'download-finish', wallTime: Date.now(), download: entry });
   }
@@ -415,11 +425,13 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     this._requests.length = 0;
   }
 
-  async captureSnapshot(root: playwright.Locator | undefined, depth: number | undefined, boxes: boolean | undefined, relativeTo: string | undefined): Promise<TabSnapshot> {
+  // rechrome: `withoutAria` is for an answer that doesn't show the page. Reading a big page takes seconds, and the page
+  // stands still meanwhile.
+  async captureSnapshot(root: playwright.Locator | undefined, depth: number | undefined, boxes: boolean | undefined, relativeTo: string | undefined, withoutAria?: boolean): Promise<TabSnapshot> {
     await this._initializedPromise;
     let tabSnapshot: TabSnapshot | undefined;
     const modalStates = await this._raceAgainstModalStates(async () => {
-      const ariaSnapshot = root
+      const ariaSnapshot = withoutAria ? '' : root
         ? await root.ariaSnapshot({ mode: 'ai', depth, boxes })
         : await this.page.ariaSnapshot({ mode: 'ai', depth, boxes });
       tabSnapshot = {
@@ -462,9 +474,10 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     ]);
   }
 
-  async waitForCompletion(callback: () => Promise<void>) {
+  // rechrome: with `wait: 'none'`, without waiting for what the callback set off.
+  async waitForCompletion(callback: () => Promise<void>, wait?: 'none') {
     await this._initializedPromise;
-    await this._raceAgainstModalStates(() => waitForCompletion(this, callback));
+    await this._raceAgainstModalStates(() => wait === 'none' ? callback() : waitForCompletion(this, callback));
   }
 
   async targetLocator(params: { element?: string, target: string }): Promise<{ locator: playwright.Locator, resolved: string }> {
@@ -474,26 +487,51 @@ export class Tab extends EventEmitter<TabEventsInterface> {
 
   async targetLocators(params: { element?: string, target: string }[]): Promise<{ locator: playwright.Locator, resolved: string }[]> {
     await this._initializedPromise;
-    return Promise.all(params.map(async param => {
+    const command = newCommand();
+    const locators = Promise.all(params.map(async param => {
       if (!param.target.match(/^(f\d+)?e\d+$/)) {
         const selector = locatorOrSelectorAsSelector('javascript', param.target, this.context.config.testIdAttribute || 'data-testid');
-        const handle = await this.page.$(selector);
+        const handle = await this.page.$(selectorFor('', selector));
         if (!handle)
           throw new Error(`"${param.target}" does not match any elements.`);
         handle.dispose().catch(() => {});
-        return { locator: this.page.locator(selector), resolved: asLocator('javascript', selector) };
+        return { locator: this.page.locator(selectorFor(command, selector)), resolved: asLocator('javascript', selector) };
       } else {
-        try {
-          let locator = this.page.locator(`aria-ref=${param.target}`);
-          if (param.element)
-            locator = locator.describe(param.element);
-          const resolved = await locator.normalize();
-          return { locator, resolved: resolved.toString() };
-        } catch (e) {
-          throw new Error(`Ref ${param.target} not found in the current page snapshot. Try capturing new snapshot.`);
-        }
+        let locator = this.page.locator(`aria-ref=${command}:${param.target}`);
+        if (param.element)
+          locator = locator.describe(param.element);
+        // rechrome: a drag may change its target before it gets there.
+        const resolved = await this._resolveRef(param.target, params.length > 1 ? command : '');
+        return { locator, resolved: resolved.toString() };
       }
     }));
+    // rechrome: a page that has opened a dialog meanwhile doesn't answer.
+    await this._raceAgainstModalStates(() => locators.then(() => {}, () => {}));
+    if (this._javaScriptBlocked())
+      throw new Error('The page has opened a dialog. Answer it first.');
+    return await locators;
+  }
+
+  // rechrome: see ariaRefs.ts. Never by reading the page again: that takes long, and if another page has come, it gives the same
+  // refs to other elements. An element that is only busy for a moment, as a button that says "Saving…", gets 2 seconds. After
+  // that, the error says what it is now, with a new ref for that: the old one must not work when it is simply tried again.
+  private async _resolveRef(ref: string, command: string): Promise<playwright.Locator> {
+    const deadline = monotonicTime() + 2000;
+    while (true) {
+      const resolved = await this.page.locator(`aria-ref=${command}:${ref}`).normalize().catch(() => undefined);
+      if (resolved)
+        return resolved;
+      const isThere = await this.page.locator(`aria-ref=${ref}`).count().catch(() => 0);
+      if (!isThere)
+        throw new Error(`Ref ${ref} not found in the current page snapshot. Try capturing new snapshot.`);
+      if (monotonicTime() > deadline) {
+        const now = await this.page.locator(`aria-ref=${ref}`).ariaSnapshot({ mode: 'ai', depth: 1, timeout: 1000 }).catch(() => '');
+        // Without its value, which may be a password.
+        const [, description, newRef] = now.match(/^- '?(.*? \[ref=(\w+)\])/) ?? [];
+        throw new Error(`Ref ${ref} not found in the current page snapshot: its element ${newRef ? `is ${description} now. Use ${newRef} if you mean that. Otherwise try` : 'is hidden or has another role now. Try'} capturing new snapshot, or use a selector if it keeps changing.`);
+      }
+      await new Promise(f => setTimeout(f, 100));
+    }
   }
 
   async waitForTimeout(time: number) {

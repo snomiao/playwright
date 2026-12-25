@@ -20,11 +20,13 @@ import vm from 'vm';
 import * as z from 'zod';
 import { ManualPromise } from '@isomorphic/manualPromise';
 
+import { newCommand, scriptFor } from './ariaRefs';
 import { defineTabTool } from './tool';
 
 const codeSchema = z.object({
   code: z.string().optional().describe(`A JavaScript function containing Playwright code to execute. It will be invoked with a single argument, page, which you can use for any page interaction. For example: \`async (page) => { await page.getByRole('button', { name: 'Submit' }).click(); return await page.title(); }\``),
   filename: z.string().optional().describe('Load code from the specified file. If both code and filename are provided, code will be ignored.'),
+  wait: z.enum(['none']).optional().describe('Use none to return at once, without waiting for requests or a navigation that the code started.'),
 });
 
 const runCode = defineTabTool({
@@ -44,6 +46,9 @@ const runCode = defineTabTool({
       code = await fs.promises.readFile(resolvedPath, 'utf-8');
     }
     response.addCode(`await (${code})(page);`);
+    // rechrome: a script can use refs too.
+    if (code)
+      code = scriptFor(newCommand(), code);
     const __end__ = new ManualPromise<void>();
     const context: any = {
       page: tab.page,
@@ -78,7 +83,7 @@ const runCode = defineTabTool({
         const result = await __end__;
         if (typeof result === 'string')
           response.addTextResult(result);
-      });
+      }, params.wait);
     } finally {
       unsubscribe();
     }
