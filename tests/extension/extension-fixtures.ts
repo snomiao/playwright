@@ -53,6 +53,9 @@ type WorkerFixtures = {
 
 export const extensionId = 'mmlmfjhmonkocbjadbfplnigmagldckm';
 
+// rechrome: PWTEST_EXTENSION_HEADLESS=1 runs the tests without opening windows (not on Windows).
+const headless = !!process.env.PWTEST_EXTENSION_HEADLESS;
+
 export const test = base.extend<TestFixtures, WorkerFixtures & ExtensionTestOptions>({
   protocolVersion: [2, { option: true, scope: 'worker' }],
 
@@ -91,16 +94,21 @@ export const test = base.extend<TestFixtures, WorkerFixtures & ExtensionTestOpti
         browserContext = await chromium.launchPersistentContext(userDataDir, {
           channel: mcpBrowser,
           // Opening the browser singleton only works in headed.
-          headless: false,
+          headless,
           // Automation disables singleton browser process behavior, which is necessary for the extension.
           ignoreDefaultArgs: mode === 'cdp-unpacked' ? ['--enable-automation', '--disable-extensions'] : ['--enable-automation'],
-          args: mode === 'disable-extension' ? [] : mode === 'cdp-unpacked' ? [
-            '--enable-unsafe-extension-debugging',
-          ] : [
-            `--disable-extensions-except=${pathToExtension}`,
-            `--load-extension=${pathToExtension}`,
+          args: [
+            ...(headless ? ['--remote-debugging-port=0'] : []),
+            ...(mode === 'disable-extension' ? [] : mode === 'cdp-unpacked' ? [
+              '--enable-unsafe-extension-debugging',
+            ] : [
+              `--disable-extensions-except=${pathToExtension}`,
+              `--load-extension=${pathToExtension}`,
+            ]),
           ],
         });
+        if (headless)
+          process.env.PLAYWRIGHT_MCP_EXECUTABLE_PATH = path.join(__dirname, 'open-in-running-chrome.js');
 
         if (mode === 'cdp-unpacked') {
           const cdp = await browserContext.browser()!.newBrowserCDPSession();
@@ -117,6 +125,8 @@ export const test = base.extend<TestFixtures, WorkerFixtures & ExtensionTestOpti
       }
     });
     await browserContext?.close();
+    if (headless)
+      delete process.env.PLAYWRIGHT_MCP_EXECUTABLE_PATH;
 
     // Free up disk space.
     await fs.rm(userDataDir, { recursive: true, force: true }).catch(() => {});

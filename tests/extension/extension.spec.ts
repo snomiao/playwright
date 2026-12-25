@@ -77,7 +77,9 @@ test(`protocolVersion defaults to 2`, async ({ startExtensionClient, server, pro
   const url = new URL(selectorPage.url());
   expect(url.searchParams.get('protocolVersion')).toBe('2');
 
-  process.env.PLAYWRIGHT_EXTENSION_PROTOCOL = saved;
+  // rechrome: assigning undefined would leave the text "undefined", and with it v1, to the next tests.
+  if (saved !== undefined)
+    process.env.PLAYWRIGHT_EXTENSION_PROTOCOL = saved;
 });
 
 test(`browser_run_code_unsafe can evaluate in a web worker`, async ({ startExtensionClient, server, protocolVersion }) => {
