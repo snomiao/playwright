@@ -23,6 +23,7 @@ import { makeSocketPath } from '@utils/fileUtils';
 import { gracefullyProcessExitDoNotHang } from '@utils/processLauncher';
 
 import { BrowserBackend } from '../backend/browserBackend';
+import { ownFiles } from '../backend/response';
 import { browserTools } from '../backend/tools';
 import { parseCommand } from './command';
 import { commands } from './commands';
@@ -108,8 +109,14 @@ export async function startCliDaemonServer(
         } else if (method === 'run') {
           const { toolName, toolParams } = parseCliCommand(params.args);
           toolParams._meta = { cwd: params.cwd, raw: params.raw || params.json, json: !!params.json };
+          // rechrome: rech's own scripts only read. Not an option in `args`, which a session from before it would refuse.
+          if (params.wait)
+            toolParams.wait = params.wait;
           const response = await backend.callTool(toolName, toolParams, abortController.signal);
           await connection.send({ id, result: formatResult(response) });
+        } else if (method === 'wrote') {
+          // rechrome: which of these files are from this session alone?
+          await connection.send({ id, result: params.files.filter((file: string) => ownFiles.has(file)) });
         } else if (method === 'watch') {
           watchers.add(connection);
           await connection.send({ id, result: { pid: process.pid, extension: options.extensionSession?.info } });

@@ -41,6 +41,9 @@ type Section = {
   codeframe?: 'yaml' | 'js';
 };
 
+// rechrome: the files this process wrote under a name of its own, for rech, which asks before it hands one out.
+export const ownFiles = new Set<string>();
+
 export class Response {
   private _results: string[] = [];
   private _errors: string[] = [];
@@ -111,6 +114,25 @@ export class Response {
       await fs.promises.writeFile(resolvedFile.fileName, this._redactSecrets(data), 'utf-8');
     else if (data)
       await fs.promises.writeFile(resolvedFile.fileName, data);
+  }
+
+  // rechrome: sessions share the output folder, and name their files by the time in ms. Never write into another's file.
+  private async _writeOwnFile(template: FilenameTemplate, title: string, text: string): Promise<ResolvedFile> {
+    while (true) {
+      const resolvedFile = await this.resolveClientFile(template, title);
+      try {
+        await fs.promises.writeFile(resolvedFile.fileName, this._redactSecrets(text), { flag: 'wx' });
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST')
+          throw e;
+        await new Promise(f => setTimeout(f, 2));
+        continue;
+      }
+      ownFiles.add(await fs.promises.realpath(resolvedFile.fileName));
+      if (ownFiles.size > 1000)
+        ownFiles.delete(ownFiles.values().next().value!);
+      return resolvedFile;
+    }
   }
 
   async addFileResult(resolvedFile: ResolvedFile, data: Buffer | string | null) {
@@ -262,8 +284,13 @@ export class Response {
     if (tabSnapshot && this._includeSnapshot !== 'none') {
       if (this._includeSnapshot !== 'explicit' || this._includeSnapshotFileName) {
         const suggestedFilename = this._includeSnapshotFileName === '<auto>' ? undefined : this._includeSnapshotFileName;
-        const resolvedFile = await this.resolveClientFile({ prefix: 'page', ext: 'yml', suggestedFilename }, 'Snapshot');
-        await this._writeFile(resolvedFile, tabSnapshot.ariaSnapshot);
+        let resolvedFile: ResolvedFile;
+        if (suggestedFilename) {
+          resolvedFile = await this.resolveClientFile({ prefix: 'page', ext: 'yml', suggestedFilename }, 'Snapshot');
+          await this._writeFile(resolvedFile, tabSnapshot.ariaSnapshot);
+        } else {
+          resolvedFile = await this._writeOwnFile({ prefix: 'page', ext: 'yml' }, 'Snapshot', tabSnapshot.ariaSnapshot);
+        }
         addSection('Snapshot', [resolvedFile.printableLink]);
       } else {
         addSection('Snapshot', [tabSnapshot.ariaSnapshot], 'yaml');
