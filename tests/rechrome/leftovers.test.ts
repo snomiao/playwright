@@ -54,7 +54,7 @@ class FakeChrome {
       return { ...found };
     };
     this.api = {
-      runtime: { id: 'test', onMessage: event('message'), onStartup: event('startup'), onInstalled: event('installed'), getURL: (p: string) => EXTENSION + p, getManifest: () => ({ version: '0' }), getPlatformInfo: async () => ({ os: 'mac' }) },
+      runtime: { id: 'test', onMessage: event('message'), onStartup: event('startup'), onInstalled: event('installed'), getURL: (p: string) => `${EXTENSION}/${p}`, getManifest: () => ({ version: '0' }), getPlatformInfo: async () => ({ os: 'mac' }) },
       action: { onClicked: event('clicked'), setBadgeText: async () => {}, setTitle: async () => {}, setBadgeBackgroundColor: async () => {} },
       alarms: { onAlarm: event('alarm'), create: async () => {}, clear: async () => {} },
       idle: { queryState: async () => 'idle' },
@@ -157,7 +157,7 @@ async function start(browser: FakeChrome, { timers = false } = {}) {
       profile._activeGroups.add(group);
       return client;
     },
-    leftovers: async (close?: 'all' | number[]) => await connection.oncommand('rechrome.leftovers', { close }) as { tabs: { id: number, url: string, title: string, closed?: boolean }[], report?: any },
+    leftovers: async (close?: 'all' | number[]) => await connection.oncommand('rechrome.leftovers', { close }) as { tabs: { id: number, url: string, title: string, openedAt?: number, closed?: boolean }[], report?: any },
     takeBack: async (session = 'session-a') => (await profile._ownedTabs.takeBack(session)).map((tab: Tab) => tab.id) as number[],
   };
 }
@@ -294,6 +294,18 @@ test('a connect page is listed once nobody can connect through it any more, with
   const closed = await leftovers('all');
   expect(browser.removed.sort()).toEqual([1, 2]);
   expect(JSON.stringify(closed)).not.toMatch(/synthetic/);
+});
+
+test('a tab that a session opened without the connect page is known by how its history starts', async () => {
+  const startPage = (opened: number, extension = EXTENSION) => `${extension}/session.html?opened=${opened}`;
+  const browser = new FakeChrome()
+      .addOld(1, 'https://a.test/', {}, startPage(1_000_000))
+      .add(2, startPage(1_000_001)) // its session was lost before it went anywhere
+      .add(3, startPage(Date.now())) // a session that is just opening
+      .addOld(4, 'https://a.test/', {}, 'about:blank') // the user's
+      .addOld(5, 'https://a.test/', {}, startPage(1_000_002, 'chrome-extension://other'));
+  const { leftovers } = await start(browser);
+  expect((await leftovers()).tabs.map(tab => [tab.id, tab.url, tab.openedAt])).toEqual([[1, 'https://a.test/', 1_000_000], [2, `${EXTENSION}/session.html`, 1_000_001]]);
 });
 
 test('a tab the user drags out of a session while its others close stays', async () => {
@@ -501,7 +513,7 @@ for (const [who, relay] of [['its client', 'ws://127.0.0.1:12345/other'], ['a se
 }
 
 // The daemon asks for a session over its link, and the session's relay is a real one.
-async function openOverLink(profile: any, { hangsUp = false, fresh = false, onConnection = () => {} } = {}): Promise<void> {
+async function openOverLink(profile: any, { hangsUp = false, fresh = false, task = undefined as string | undefined, onConnection = () => {} } = {}): Promise<void> {
   const relay = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -515,14 +527,15 @@ async function openOverLink(profile: any, { hangsUp = false, fresh = false, onCo
       message: () => {},
     },
   });
-  profile._cleanupPromise = Promise.resolve();
+  if (!task)
+    profile._cleanupPromise = Promise.resolve();
   const takeBack = profile._takeBack.bind(profile);
   profile._takeBack = async (...args: any[]) => {
     const taken = await takeBack(...args);
     await Bun.sleep(hangsUp ? 200 : 0); // by then the extension has heard that nobody is there
     return taken;
   };
-  const params = { mcpRelayUrl: `ws://127.0.0.1:${relay.port}/extension/one`, client: '{"name":"client"}', rech: JSON.stringify({ ...session, background: true, fresh }) };
+  const params = { mcpRelayUrl: `ws://127.0.0.1:${relay.port}/extension/one`, client: '{"name":"client"}', rech: JSON.stringify({ ...session, background: true, fresh, task }) };
   try {
     await profile._openForDaemon(`${EXTENSION}/connect.html?${new URLSearchParams(params)}`);
   } finally {
@@ -552,7 +565,18 @@ test('over the link, too, a session that was closed after it got lost starts in 
   expect(hadTab).toBe(true);
   expect(profile._ownedTabs.ofSession('session-a')).toEqual([NEW]);
   expect(browser.tabs.get(NEW)!.active).toBe(false);
+  expect(browser.tabs.get(NEW)!.url).toStartWith(`${EXTENSION}/session.html?opened=`); // for `leftovers`, should its session be lost
   expect(browser.removed).toEqual([]); // its time isn't up yet
+});
+
+test('over the link, too, the tabs of sessions that a restart of Chrome ended are found', async () => {
+  const browser = new FakeChrome().addOld(1, 'https://a.test/', { groupId: CLIENT }).add(50, 'https://user.test/');
+  browser.api.tabGroups.query = async ({ color }: any) => [{ id: color === 'green' ? CLIENT : CLOSING }]; // Chrome brings the groups back, too
+  const { profile } = await start(browser);
+  let listed: number[] | undefined;
+  profile._listLeftovers = async () => { listed = (await profile._ownedTabs.leftovers()).tabs.map((tab: Tab) => tab.id); };
+  await openOverLink(profile, { task: 'leftovers' });
+  expect(listed).toEqual([1]);
 });
 
 test('a tab picked by its number stays when the user turns to it after a slow search', async () => {

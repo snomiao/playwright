@@ -18,11 +18,9 @@
 import { RelayConnection, debugLog } from './relayConnection';
 import { PendingConnections, openRelayConnection } from './pendingConnection';
 import { ConnectedTabGroup, cleanupStalePlaywrightGroups, isNonDebuggableUrl } from './connectedTabGroup';
-import { OwnedTabs, rechParams } from './ownedTabs';
+import { OwnedTabs, rechParams, startPage } from './ownedTabs';
 import { FrontTabs } from './frontTabs';
 import { DaemonLinks } from './daemonLink';
-
-import type { RechSession } from './ownedTabs';
 
 import type { RechSession } from './ownedTabs';
 
@@ -70,9 +68,13 @@ type SessionStart = {
 
 // Chrome may be running without a window, as it does on macOS.
 async function openTab(active: boolean): Promise<TabWithId> {
-  if ((await chrome.windows.getAll({ windowTypes: ['normal'] })).length)
-    return await chrome.tabs.create({ url: 'about:blank', active }) as TabWithId;
-  return (await chrome.windows.create({ url: 'about:blank', focused: active })).tabs![0] as TabWithId;
+  const url = startPage();
+  const hasWindow = (await chrome.windows.getAll({ windowTypes: ['normal'] })).length;
+  let tab = hasWindow ? await chrome.tabs.create({ url, active }) : (await chrome.windows.create({ url, focused: active })).tabs![0];
+  // The session goes on to its first address at once. Before Chrome got here, that would leave this page out of the history.
+  for (const end = Date.now() + 5_000; tab.url !== url && Date.now() < end; tab = await chrome.tabs.get(tab.id!))
+    await new Promise(resolve => setTimeout(resolve, 20));
+  return tab as TabWithId;
 }
 
 export class PlaywrightExtension {
@@ -238,6 +240,7 @@ export class PlaywrightExtension {
     if (!['127.0.0.1', '[::1]'].includes(new URL(relayUrl).hostname))
       throw new Error('Only programs on this computer can connect');
     if (task === 'leftovers') {
+      await this._cleanedUp();
       await this._listLeftovers(await openRelayConnection(relayUrl, 2));
       return;
     }

@@ -13,6 +13,7 @@ Modified by rechrome contributors:
   session works in the background.
 - `src/daemonLink.ts` (added): a standing link to the rech daemon, over which a session opens
   without a start of Chrome.
+- `src/ui/session.html` (added): the empty page where such a session's tab starts.
 - `src/background.ts`, `src/connectedTabGroup.ts`, `src/pendingConnection.ts`,
   `src/relayConnection.ts`: concurrent clients, client tab groups, shorter titles,
   recovery from stalled relay connections, whose tab is whose, and why a connection ends.

@@ -87,6 +87,9 @@ const PATIENCE_MS = 15_000;
 const USER_TRANSITIONS = new Set(['address_bar', 'auto_bookmark', 'generated', 'keyword', 'keyword_generated']);
 // The relay gives its connect page this long to connect.
 const CONNECT_MS = 30_000;
+// Where a tab starts that a session opens without the connect page. An extension can attach to its own pages and to
+// about:blank, but not to `about:blank#something`.
+export const startPage = () => chrome.runtime.getURL(`session.html?opened=${Date.now()}`);
 
 // `background`: a program opened the session, so the user keeps what they have in front. An older rech doesn't say.
 export function rechParams(url: string | undefined): { session?: RechSession; task?: string; background?: boolean } {
@@ -666,8 +669,8 @@ export class OwnedTabs {
   // ─── Tabs left behind before there was a list ────────────────────────────
 
   // Tabs that provably came from rech and belong to no session: on the list and lost, or with this
-  // extension's own connect page as the first entry of their history. A tab the session opened as a
-  // second one (`tab-new`) starts at about:blank, like any other, so it can't be told apart.
+  // extension's own connect page, or startPage(), as the first entry of their history. A tab the session
+  // opened as a second one (`tab-new`) starts at about:blank, like any other, so it can't be told apart.
   // Reading a tab's history takes the debugger, so this runs only when rech asks for it.
   // `askingTabId` is rech's page that asks, and `behind` the tab it covers. With `close`, closes them.
   async leftovers(askingTabId: number | undefined, behind: number | undefined, close?: 'all' | number[]): Promise<{ tabs: (Leftover & { closed?: boolean })[], report?: CloseReport }> {
@@ -748,8 +751,8 @@ function reportOf(outcomes: Map<number, Outcome>): CloseReport {
   return { total: outcomes.size - count('theirs'), closed: count('closed'), failed: count('failed'), visible: count('visible'), blanked: !!count('blanked') };
 }
 
-// When rech's connect page opened the tab. Undefined if another page did, if the user went on in the tab, or while a
-// client may still connect through the page.
+// When rech opened the tab, with its connect page or for the daemon. Undefined if somebody else did, if the user went on
+// in the tab, or while a client may still connect through the page.
 async function connectPageTime(tab: chrome.tabs.Tab): Promise<number | undefined> {
   const own = connectTime(tab.url);
   if (own !== undefined)
@@ -778,8 +781,11 @@ async function connectPageTime(tab: chrome.tabs.Tab): Promise<number | undefined
 function connectTime(value: string | undefined): number | undefined {
   try {
     const url = new URL(value!);
-    if (url.protocol !== 'chrome-extension:' || url.host !== chrome.runtime.id || url.pathname !== '/connect.html'
-        || !url.searchParams.get('mcpRelayUrl') || !/^[0-9a-f-]{36}$/.test(url.searchParams.get('attempt') ?? ''))
+    if (url.protocol !== 'chrome-extension:' || url.host !== chrome.runtime.id)
+      return undefined;
+    if (url.pathname === '/session.html')
+      return Number(url.searchParams.get('opened')) || 0;
+    if (url.pathname !== '/connect.html' || !url.searchParams.get('mcpRelayUrl') || !/^[0-9a-f-]{36}$/.test(url.searchParams.get('attempt') ?? ''))
       return undefined;
     return Math.max(Number(url.searchParams.get('expires')) - CONNECT_MS, 0) || 0;
   } catch {

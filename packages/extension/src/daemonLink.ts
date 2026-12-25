@@ -12,7 +12,7 @@
 // while the daemon is away, any program on this computer could be listening at its address.
 //
 // Chrome stops a worker after 30 idle seconds. Messages keep it running (since Chrome 116), and an alarm brings
-// it back if it stopped anyway.
+// it back if it stopped anyway: sooner than the daemon stops waiting for it (10 s).
 
 import { debugLog } from './relayConnection';
 
@@ -22,7 +22,10 @@ const KEEPALIVE_MS = 20_000;
 const ANSWER_MS = 5_000;
 // After a link is lost: the daemon is back in a few seconds if it was restarted.
 const RETRY_MS = [500, 1_000, 2_000, 4_000, 8_000];
-// Then the alarm tries, rarely once the daemon seems to be gone for good.
+// Then the alarm tries, rarely once the daemon seems to be gone for good. In an extension from a store, 30 s was
+// long the shortest that Chrome allowed.
+const ALARM_MINUTES = 0.125;
+const AWAY_ALARM_MINUTES = 5;
 const AWAY_MS = 10 * 60_000;
 const FORGET_MS = 30 * 24 * 60 * 60_000;
 const MAX_LINKS = 4;
@@ -83,7 +86,7 @@ export class DaemonLinks {
       return;
     }
     const isAway = this._links.every(link => link.lostAt && Date.now() > link.lostAt + AWAY_MS);
-    void chrome.alarms.create(ALARM, { periodInMinutes: isAway ? 5 : 0.5 });
+    void chrome.alarms.create(ALARM, { periodInMinutes: isAway ? AWAY_ALARM_MINUTES : ALARM_MINUTES });
   }
 
   // A session's relay says where its daemon is. The relay was let in with the extension's token.

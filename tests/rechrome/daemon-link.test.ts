@@ -120,7 +120,7 @@ test('the daemon opens a session, and hears it when that fails', async () => {
   await links.add(daemon.link);
   await Bun.sleep(50);
   expect(daemon.up).toHaveLength(1);
-  expect(browser.alarms.get('rechLinks')).toEqual({ periodInMinutes: 0.5 });
+  expect(browser.alarms.get('rechLinks')).toEqual({ periodInMinutes: 0.125 });
 });
 
 test('whoever listens at the address without the key can open nothing', async () => {
@@ -172,7 +172,7 @@ test('an alarm tries again when the daemon has been away for longer', async () =
   const again = startDaemon({ port: daemon.port });
   browser.fireAlarm();
   await until(() => !!again.up.length);
-  expect(browser.alarms.get('rechLinks')).toEqual({ periodInMinutes: 0.5 });
+  expect(browser.alarms.get('rechLinks')).toEqual({ periodInMinutes: 0.125 });
 });
 
 test('it forgets a link that the daemon no longer knows, and all of them with a new token', async () => {
