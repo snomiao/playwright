@@ -98,6 +98,9 @@ export class ConnectedTabGroup {
   private _onPageOpenedTabListener: (details: { sourceTabId: number, tabId: number }) => void;
   private _groupTitle: string;
   private _selectedTabIds: Set<number>;
+  // The tabs this connection put on the list. Another connection of the same session has its own.
+  private _recorded = new Set<number>();
+  private _closed = false;
 
   onclose?: () => void;
 
@@ -143,6 +146,7 @@ export class ConnectedTabGroup {
     const tabIds = tabs.ofSession(session.session);
     const yours = [...this._groupTabIds].filter(tabId => !tabs.has(tabId)).length;
     if (params.keep) {
+      this._recorded.clear();
       for (const tabId of tabIds)
         tabs.keep(tabId);
       return { total: tabIds.length, closed: 0, failed: 0, visible: 0, blanked: false, yours, kept: tabIds.length };
@@ -153,6 +157,8 @@ export class ConnectedTabGroup {
         attached: tabId => this._connection.attachedTabs.has(tabId),
         policy: params.policy,
         skipVisible: params.skipVisible,
+        // The connection may end before this is done, and the session may open again and take back what is left.
+        check: tab => this._closed && !tabs.isWaiting(tab.id!) ? 'theirs' : undefined,
       });
       return { ...report, yours, kept: 0 };
     } finally {
@@ -167,6 +173,7 @@ export class ConnectedTabGroup {
 
   // The user disconnected on the status page: what is open is theirs to keep.
   keepTabs(): void {
+    this._recorded.clear();
     for (const tabId of this.owner?.tabs.ofSession(this.owner.session.session) ?? [])
       this.owner?.tabs.keep(tabId);
   }
@@ -187,6 +194,7 @@ export class ConnectedTabGroup {
   private _recordTab(tabId: number): void {
     if (!this.owner)
       return;
+    this._recorded.add(tabId);
     this.owner.tabs.add(tabId, this.owner.session);
     if (this._groupTabIds.has(tabId))
       this.owner.tabs.setGroup(tabId, this._groupId!);
@@ -196,8 +204,17 @@ export class ConnectedTabGroup {
   // so it looks like one the user dragged in, and names the tab in front as its opener, so only this
   // event says where it came from.
   private _onPageOpenedTab({ sourceTabId, tabId }: { sourceTabId: number, tabId: number }): void {
-    if (this._connection.attachedTabs.has(sourceTabId) && this._connection.isActing)
+    if (this._connection.attachedTabs.has(sourceTabId) && this._connection.isActing) {
       this._recordTab(tabId);
+      void this._noticeGroup(tabId);
+    }
+  }
+
+  // A tab that Chrome creates right in the group need not get an event about it, or got it before it was recorded.
+  private async _noticeGroup(tabId: number): Promise<void> {
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+    if (tab && !this._closed && this._groupId !== null && tab.groupId === this._groupId && !this._groupTabIds.has(tabId))
+      this._onTabGroupChanged(tabId, tab);
   }
 
   private _onTabUpdated(tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab): void {
@@ -237,6 +254,7 @@ export class ConnectedTabGroup {
   private async _onTabLeftGroup(tabId: number): Promise<void> {
     if (!await chrome.tabs.get(tabId).catch(() => undefined) || this._groupTabIds.has(tabId))
       return;
+    this._recorded.delete(tabId);
     this.owner?.tabs.keep(tabId);
     if (this._connection.attachedTabs.has(tabId))
       this._connection.detachTab(tabId);
@@ -259,6 +277,7 @@ export class ConnectedTabGroup {
   }
 
   private _onConnectionClose(): void {
+    this._closed = true;
     chrome.tabs.onUpdated.removeListener(this._onTabUpdatedListener);
     chrome.tabs.onRemoved.removeListener(this._onTabRemovedListener);
     chrome.webNavigation.onCreatedNavigationTarget.removeListener(this._onPageOpenedTabListener);
@@ -267,7 +286,7 @@ export class ConnectedTabGroup {
     for (const tabId of groupTabs)
       this.owner?.tabs.keep(tabId);
     this._groupTabIds.clear();
-    void this.owner?.tabs.lost(this.owner.session.session);
+    void this.owner?.tabs.lost(this.owner.session.session, this._recorded, this._groupId ?? undefined);
     if (groupTabs.length) {
       this._retryOnDrag(() => chrome.tabs.ungroup(groupTabs)).catch(error => {
         debugLog('Error ungrouping tabs on close:', error);
@@ -304,6 +323,10 @@ export class ConnectedTabGroup {
           await chrome.tabs.group({ groupId: this._groupId, tabIds: [tabId] });
         }
       });
+      if (this._closed && this._recorded.has(tabId)) {
+        await this.owner!.tabs.lostWhileGrouping(tabId, this.owner!.session, this._groupId!);
+        return;
+      }
       this._groupTabIds.add(tabId);
       this.owner?.tabs.setGroup(tabId, this._groupId!);
     } catch (error: any) {

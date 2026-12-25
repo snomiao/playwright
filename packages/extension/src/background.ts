@@ -20,6 +20,8 @@ import { PendingConnections } from './pendingConnection';
 import { ConnectedTabGroup, cleanupStalePlaywrightGroups, isNonDebuggableUrl } from './connectedTabGroup';
 import { OwnedTabs, rechParams, tabBehind } from './ownedTabs';
 
+import type { RechSession } from './ownedTabs';
+
 type PageMessage = {
   type: 'connectionRequested';
   mcpRelayUrl: string;
@@ -55,8 +57,14 @@ export class PlaywrightExtension {
   private _cleanupPromise: Promise<void> | undefined;
   // rechrome: the tabs of clients that are just connecting: the connect page, and the tab picked in it.
   private _connecting = new Set<number[]>();
+  // rechrome: the sessions that are just connecting and don't have their waiting tabs back yet.
+  private _comingBack = new Set<RechSession>();
   // rechrome: the tabs rech opened. Closes those of lost sessions.
-  private _ownedTabs = new OwnedTabs(tabId => [...this._connecting].flat().includes(tabId) || [...this._activeGroups].some(group => group.holds(tabId)));
+  private _ownedTabs = new OwnedTabs(tabId => this._isConnected(tabId), session => [...this._comingBack].some(s => s.session === session));
+
+  private _isConnected(tabId: number): boolean {
+    return [...this._connecting].flat().includes(tabId) || [...this._activeGroups].some(group => group.holds(tabId));
+  }
 
   constructor() {
     chrome.runtime.onMessage.addListener(this._onMessage.bind(this));
@@ -120,10 +128,9 @@ export class PlaywrightExtension {
     const relay = current.searchParams.get('mcpRelayUrl');
     if (current.protocol !== 'chrome-extension:' || current.host !== chrome.runtime.id || current.pathname !== '/connect.html'
         || !/^[0-9a-f-]{36}$/.test(attempt || '') || !relay) return;
-    const attached = new Set([...this._activeGroups].flatMap(g => g.connectedTabIds()));
     const tabs = await chrome.tabs.query({});
     await Promise.all(tabs.map(async tab => {
-      if (tab.id === undefined || tab.id === sender.tab?.id || attached.has(tab.id) || !tab.url) return;
+      if (tab.id === undefined || tab.id === sender.tab?.id || this._isConnected(tab.id) || !tab.url) return;
       const other = new URL(tab.url);
       if (other.protocol !== current.protocol || other.host !== current.host || other.pathname !== current.pathname
           || other.searchParams.get('attempt') !== attempt || other.searchParams.get('mcpRelayUrl') !== relay) return;
@@ -136,6 +143,8 @@ export class PlaywrightExtension {
     const { session, task } = rechParams(connectUrl);
     const connecting = [selectorTabId, tab.id];
     this._connecting.add(connecting);
+    if (session)
+      this._comingBack.add(session);
     try {
       // Stale-group cleanup is best-effort. A Chrome tabGroups API call can remain pending
       // after a daemon/restart storm; never let it block all future connection messages.
@@ -159,13 +168,21 @@ export class PlaywrightExtension {
       let tookBack = false;
       const relayUrl = new URL(connectUrl || 'about:blank').searchParams.get('mcpRelayUrl') ?? '';
       if (session && !pickedByUser) {
-        const taken = await this._takeBack(session.session, relayUrl);
+        const taken = await this._takeBack(session, relayUrl);
         tookBack = !!taken.length;
         if (tookBack) {
           tabs = taken;
           tab = taken[0];
         }
+        this._comingBack.delete(session);
+        // Nobody was listening for the end of the connection yet.
+        if (connection.closed) {
+          void this._ownedTabs.lost(session.session, taken.map(t => t.id));
+          await chrome.tabs.remove(selectorTabId).catch(() => {});
+        }
       }
+      if (connection.closed)
+        throw new Error('The client went away');
 
       const group = new ConnectedTabGroup(connection, tabs, clientName, session && { tabs: this._ownedTabs, session, relayUrl }, { pickedByUser, tookBack });
       group.onclose = () => {
@@ -187,19 +204,25 @@ export class PlaywrightExtension {
       throw error;
     } finally {
       this._connecting.delete(connecting);
+      if (session)
+        this._comingBack.delete(session);
     }
   }
 
   // rechrome: a session that opens again gets the tabs its lost connection left waiting. When the
   // earlier connection of the same session is still up, it goes first. A second page for the same
   // relay is only a retry of the first one and must not end it.
-  private async _takeBack(session: string, relayUrl: string): Promise<(chrome.tabs.Tab & { id: number })[]> {
+  private async _takeBack({ session, fresh }: RechSession, relayUrl: string): Promise<(chrome.tabs.Tab & { id: number })[]> {
     for (const group of [...this._activeGroups]) {
       if (group.owner?.session.session !== session)
         continue;
       if (group.owner.relayUrl === relayUrl)
         return [];
       group.close('replaced by a new connection of the same session');
+    }
+    if (fresh) {
+      await this._ownedTabs.letGo(session);
+      return [];
     }
     return await this._ownedTabs.takeBack(session);
   }
@@ -213,6 +236,8 @@ export class PlaywrightExtension {
         await chrome.tabs.update(behind, { active: true }).catch(() => {});
       await chrome.tabs.remove(selectorTabId).catch(() => {});
     };
+    if (connection.closed)
+      return connection.onclose();
     connection.oncommand = async (method, { close }: { close?: number[] | 'all' }) => {
       if (method !== 'rechrome.leftovers')
         throw new Error(`Unknown method: ${method}`);

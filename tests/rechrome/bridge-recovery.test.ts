@@ -28,7 +28,7 @@ test('profile recovery retires only same-attempt unclaimed pages and never reloa
   };
   const { PlaywrightExtension } = await import('../../packages/extension/src/background');
   const profile: any = new PlaywrightExtension();
-  profile._activeGroups.add({ connectedTabIds: () => [5] });
+  profile._activeGroups.add({ holds: (tabId: number) => tabId === 5 });
   await profile._retireSupersededPages({ tab: tabs[1], url: tabs[1].url });
   expect(removed).toEqual([1]);
   expect(reloads).toBe(0);
