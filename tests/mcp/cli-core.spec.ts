@@ -412,10 +412,18 @@ test('a ref is not used for an element that has become another', async ({ cli, s
   const gone = server.waitForRequest('/gone');
   go.resolve();
   await gone;
-  const changed = await cli('click', last);
-  expect(changed.output + changed.error).toContain('its element has another role or name now');
-  expect(changed.exitCode).toBe(1);
+  // The error says so, and again when the same is simply tried again. Who does mean Carl gets a ref for that.
+  let carl = '';
+  for (const time of ['first', 'second']) {
+    const changed = await cli('click', last);
+    expect({ time, exitCode: changed.exitCode }).toEqual({ time, exitCode: 1 });
+    carl = (changed.output + changed.error).match(/its element is button "Delete Carl" \[ref=(\w+)\] now\. Use \1 if you mean that\./)![1];
+    expect(carl).not.toBe(last);
+  }
   expect(await names()).toBe('"Carl"');
+  await cli('click', carl);
+  await cli('dialog-accept');
+  expect(await names()).toBe('""');
 
   // What is still the same keeps its ref.
   expect((await cli('--raw', 'eval', 'element => element.textContent', title)).output).toBe('"Friends"');
@@ -456,9 +464,22 @@ test('a ref outlives a moment in which its element is busy', async ({ cli, serve
   expect((await cli('click', save)).output).toContain('Page Title: saved');
 
   await cli('eval', `() => { document.title = 'Editor'; ${show('Saving…')}; }`);
-  expect((await cli('click', save)).exitCode).toBe(1);
+  expect((await cli('click', save)).output).toContain('its element is button "Saving…" [ref=');
   await cli('eval', `() => { ${show('Save')}; }`);
   expect((await cli('click', save)).output).toContain('Page Title: saved');
+
+  await cli('eval', `() => { document.querySelector('button').hidden = true; }`);
+  expect((await cli('click', save)).output).toContain('its element is hidden or has another role now');
+});
+
+test('what a field holds is not in the error about it', async ({ cli, server }) => {
+  server.setContent('/', `<input type="password" aria-label="Password" value="hunter2">`, 'text/html');
+  const { snapshot } = await cli('open', server.PREFIX);
+  await cli('eval', `() => document.querySelector('input').setAttribute('aria-label', 'New password')`);
+  const { output, exitCode } = await cli('fill', refOf(snapshot, 'Password'), 'x');
+  expect(exitCode).toBe(1);
+  expect(output).toContain('its element is textbox "New password" [ref=');
+  expect(output).not.toContain('hunter2');
 });
 
 test('a ref is not used on the page that has come since', async ({ cli, server }) => {

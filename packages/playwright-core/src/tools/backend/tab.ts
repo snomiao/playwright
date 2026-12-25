@@ -513,7 +513,8 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   }
 
   // rechrome: see ariaRefs.ts. Never by reading the page again: that takes long, and if another page has come, it gives the same
-  // refs to other elements. An element that is only busy for a moment, as a button that says "Saving…", gets 2 seconds.
+  // refs to other elements. An element that is only busy for a moment, as a button that says "Saving…", gets 2 seconds. After
+  // that, the error says what it is now, with a new ref for that: the old one must not work when it is simply tried again.
   private async _resolveRef(ref: string, command: string): Promise<playwright.Locator> {
     const deadline = monotonicTime() + 2000;
     while (true) {
@@ -523,8 +524,12 @@ export class Tab extends EventEmitter<TabEventsInterface> {
       const isThere = await this.page.locator(`aria-ref=${ref}`).count().catch(() => 0);
       if (!isThere)
         throw new Error(`Ref ${ref} not found in the current page snapshot. Try capturing new snapshot.`);
-      if (monotonicTime() > deadline)
-        throw new Error(`Ref ${ref} not found in the current page snapshot: its element has another role or name now. Try capturing new snapshot, or use a selector if it keeps changing.`);
+      if (monotonicTime() > deadline) {
+        const now = await this.page.locator(`aria-ref=${ref}`).ariaSnapshot({ mode: 'ai', depth: 1, timeout: 1000 }).catch(() => '');
+        // Without its value, which may be a password.
+        const [, description, newRef] = now.match(/^- '?(.*? \[ref=(\w+)\])/) ?? [];
+        throw new Error(`Ref ${ref} not found in the current page snapshot: its element ${newRef ? `is ${description} now. Use ${newRef} if you mean that. Otherwise try` : 'is hidden or has another role now. Try'} capturing new snapshot, or use a selector if it keeps changing.`);
+      }
       await new Promise(f => setTimeout(f, 100));
     }
   }

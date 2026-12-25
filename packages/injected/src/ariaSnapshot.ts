@@ -33,6 +33,7 @@ type AriaRef = {
   name: string;
   ref: string;
   usedBy?: Set<string>;
+  before?: AriaRef;
 };
 
 let lastRef = 0;
@@ -215,17 +216,18 @@ function computeAriaRef(ariaNode: aria.AriaNode, options: InternalOptions) {
   const element = ariaNodeElement(ariaNode);
   let ariaRef = (element as any)._ariaRef as AriaRef | undefined;
   if (!ariaRef || ariaRef.role !== ariaNode.role || ariaRef.name !== ariaNode.name) {
-    ariaRef = { role: ariaNode.role, name: ariaNode.name, ref: (options.refPrefix ?? '') + 'e' + (++lastRef) };
+    ariaRef = { role: ariaNode.role, name: ariaNode.name, ref: (options.refPrefix ?? '') + 'e' + (++lastRef), before: ariaRef && { ...ariaRef, before: undefined } };
     (element as any)._ariaRef = ariaRef;
   }
   ariaNode.ref = ariaRef.ref;
 }
 
-// rechrome: an element that has got another ref since is not the one that `ref` was given for. For a command that hasn't used
-// it yet (see ariaRefs.ts), neither is one whose role or name has changed. It keeps its ref: it may only be busy for a moment.
+// rechrome: for a command that hasn't used it yet (see ariaRefs.ts), an element whose role or name has changed is not the one that
+// `ref` was given for. It keeps that ref, also when it has got another one for what it is now: it may only be busy for a moment.
 export function hasAriaRef(element: Element, ref: string, command: string | undefined): boolean {
-  const ariaRef = (element as any)._ariaRef as AriaRef | undefined;
-  if (ariaRef?.ref !== ref)
+  const last = (element as any)._ariaRef as AriaRef | undefined;
+  const ariaRef = [last, last?.before].find(ariaRef => ariaRef?.ref === ref);
+  if (!ariaRef)
     return false;
   if (command === undefined || ariaRef.usedBy?.has(command))
     return true;
