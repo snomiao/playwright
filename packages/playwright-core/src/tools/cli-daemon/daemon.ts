@@ -113,6 +113,9 @@ export async function startCliDaemonServer(
         } else if (method === 'watch') {
           watchers.add(connection);
           await connection.send({ id, result: { pid: process.pid, extension: options.extensionSession?.info } });
+        } else if (method === 'focus') {
+          const bringToFront = () => backend.bringToFront(params?.index);
+          await connection.send({ id, result: await (options.extensionSession?.inFront(bringToFront) ?? bringToFront()) });
         } else if (method === 'endTabs' && options.extensionSession) {
           await connection.send({ id, result: await options.extensionSession.endTabs(params) });
         } else {

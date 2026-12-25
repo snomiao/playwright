@@ -88,15 +88,17 @@ const USER_TRANSITIONS = new Set(['address_bar', 'auto_bookmark', 'generated', '
 // The relay gives its connect page this long to connect.
 const CONNECT_MS = 30_000;
 
-export function rechParams(url: string | undefined): { session?: RechSession; task?: string } {
+// `background`: a program opened the session, so the user keeps what they have in front. An older rech doesn't say.
+export function rechParams(url: string | undefined): { session?: RechSession; task?: string; background?: boolean } {
   try {
     const value = JSON.parse(new URL(url!).searchParams.get('rech')!);
     if (typeof value.task === 'string')
       return { task: value.task };
+    const background = value.background === true;
     if (typeof value.session !== 'string' || !/^[\w-]{8,64}$/.test(value.session) || !Number.isFinite(value.graceMs) || value.graceMs < 0)
-      return {};
+      return { background };
     const policy = value.policy === 'all' || value.policy === 'keep-last' ? value.policy : 'auto';
-    return { session: { session: value.session, graceMs: value.graceMs, policy, fresh: value.fresh === true } };
+    return { session: { session: value.session, graceMs: value.graceMs, policy, fresh: value.fresh === true }, background };
   } catch {
     return {};
   }
@@ -144,13 +146,6 @@ function watchTyping(): void {
     if (event.isTrusted)
       scope.rechTypedAt = Date.now();
   }, { capture: true, passive: true });
-}
-
-// The tab the user had in front until this one opened in its window.
-export async function tabBehind(tabId: number): Promise<number | undefined> {
-  const tab = await getTab(tabId);
-  const others = tab ? (await chrome.tabs.query({ windowId: tab.windowId })).filter(t => t.id !== tabId && lastUsed(t)) : [];
-  return others.sort((a, b) => lastUsed(b) - lastUsed(a))[0]?.id;
 }
 
 // ─── Closing a tab for good ────────────────────────────────────────────────

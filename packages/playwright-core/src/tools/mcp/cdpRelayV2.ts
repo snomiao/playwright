@@ -40,8 +40,8 @@ export class ExtensionProtocolV2 implements ExtensionProtocolHandler {
   // relay — the model itself is oblivious to this phase.
   private _ready = new ManualPromise<void>();
 
-  constructor(sendCommand: SendCommand) {
-    this._model = new BrowserModel(sendCommand);
+  constructor(sendCommand: SendCommand, background = false) {
+    this._model = new BrowserModel(sendCommand, background);
     void this._ready.catch(logUnhandledError);
   }
 

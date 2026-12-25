@@ -60,7 +60,8 @@ export class BrowserModel {
   private _autoAttach = false;
   private _nextSessionId = 1;
 
-  constructor(sendToExtension: SendCommand) {
+  // rechrome: with `_background`, new tabs open behind the one the user looks at.
+  constructor(sendToExtension: SendCommand, private readonly _background = false) {
     this._sendToExtension = sendToExtension;
   }
 
@@ -128,7 +129,7 @@ export class BrowserModel {
   }
 
   async createTarget(url: string | undefined): Promise<{ targetId: string | undefined }> {
-    const tab = await this._sendToExtension('chrome.tabs.create', [{ url }]);
+    const tab = await this._sendToExtension('chrome.tabs.create', [this._background ? { url, active: false } : { url }]);
     if (tab?.id === undefined)
       throw new Error('Failed to create tab');
     this._knownTabs.set(tab.id, tab);
