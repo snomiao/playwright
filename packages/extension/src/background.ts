@@ -15,9 +15,10 @@
  * limitations under the License.
  */
 
-import { debugLog } from './relayConnection';
+import { RelayConnection, debugLog } from './relayConnection';
 import { PendingConnections } from './pendingConnection';
 import { ConnectedTabGroup, cleanupStalePlaywrightGroups, isNonDebuggableUrl } from './connectedTabGroup';
+import { OwnedTabs, currentId, rechParams, tabBehind } from './ownedTabs';
 
 type PageMessage = {
   type: 'connectionRequested';
@@ -49,12 +50,15 @@ export class PlaywrightExtension {
   private _pendingConnections = new PendingConnections();
   // Service worker restarts lose all connection state, so any existing
   // Playwright groups are stale. Connections wait on this before reconciling.
-  private _cleanupPromise: Promise<void>;
+  // rechrome: this starts with the first connection. The worker now also starts for tab events and
+  // alarms, and the cleanup ungroups every green group, the user's own included.
+  private _cleanupPromise: Promise<void> | undefined;
+  // rechrome: the tabs rech opened. Closes those of lost sessions.
+  private _ownedTabs = new OwnedTabs();
 
   constructor() {
     chrome.runtime.onMessage.addListener(this._onMessage.bind(this));
     chrome.action.onClicked.addListener(this._onActionClicked.bind(this));
-    this._cleanupPromise = cleanupStalePlaywrightGroups();
   }
 
   // Promise-based message handling is not supported in Chrome: https://issues.chromium.org/issues/40753031
@@ -79,7 +83,7 @@ export class PlaywrightExtension {
         // sender.tab and UI-supplied tabs come from chrome.tabs.query / runtime
         // message sender, where `id` is always defined.
         const selectedTab = (message.tab ?? sender.tab!) as chrome.tabs.Tab & { id: number };
-        this._connectTab(sender.tab!.id!, selectedTab, message.clientName).then(
+        this._connectTab(sender.tab!.id!, selectedTab, message.clientName, sender.url, !!message.tab).then(
             () => sendResponse({ success: true }),
             (error: any) => sendResponse({ success: false, error: error.message }));
         return true; // Return true to indicate that the response will be sent asynchronously
@@ -126,12 +130,13 @@ export class PlaywrightExtension {
     }));
   }
 
-  private async _connectTab(selectorTabId: number, tab: chrome.tabs.Tab & { id: number }, clientName: string | undefined): Promise<void> {
+  private async _connectTab(selectorTabId: number, tab: chrome.tabs.Tab & { id: number }, clientName: string | undefined, connectUrl: string | undefined, pickedByUser: boolean): Promise<void> {
+    const { session, task } = rechParams(connectUrl);
     try {
       // Stale-group cleanup is best-effort. A Chrome tabGroups API call can remain pending
       // after a daemon/restart storm; never let it block all future connection messages.
       await Promise.race([
-        this._cleanupPromise,
+        this._cleanupPromise ??= cleanupStalePlaywrightGroups(this._ownedTabs),
         new Promise<void>(resolve => setTimeout(resolve, 2_000)),
       ]);
       // Do NOT evict existing connections: multiple clients coexist, each in its own
@@ -141,7 +146,24 @@ export class PlaywrightExtension {
       if (!connection)
         throw new Error('Pending client connection closed');
 
-      const group = new ConnectedTabGroup(connection, tab, clientName);
+      if (task === 'leftovers') {
+        await this._listLeftovers(connection, selectorTabId);
+        return;
+      }
+
+      let tabs = [tab];
+      let tookBack = false;
+      const relayUrl = new URL(connectUrl || 'about:blank').searchParams.get('mcpRelayUrl') ?? '';
+      if (session && !pickedByUser) {
+        const taken = await this._takeBack(session.session, relayUrl);
+        tookBack = !!taken.length;
+        if (tookBack) {
+          tabs = taken;
+          tab = taken[0];
+        }
+      }
+
+      const group = new ConnectedTabGroup(connection, tabs, clientName, session && { tabs: this._ownedTabs, session, relayUrl }, { pickedByUser, tookBack });
       group.onclose = () => {
         this._activeGroups.delete(group);
         this._clientNames.delete(group);
@@ -162,6 +184,47 @@ export class PlaywrightExtension {
     }
   }
 
+  // rechrome: a session that opens again gets the tabs its lost connection left waiting. When the
+  // earlier connection of the same session is still up, it goes first. A second page for the same
+  // relay is only a retry of the first one and must not end it.
+  private async _takeBack(session: string, relayUrl: string): Promise<(chrome.tabs.Tab & { id: number })[]> {
+    for (const group of [...this._activeGroups]) {
+      if (group.owner?.session.session !== session)
+        continue;
+      if (group.owner.relayUrl === relayUrl)
+        return [];
+      group.close('replaced by a new connection of the same session');
+    }
+    return await this._ownedTabs.takeBack(session);
+  }
+
+  // rechrome: `rech session leftovers` opened this page. It gets no tab to drive, only answers.
+  private async _listLeftovers(connection: RelayConnection, selectorTabId: number): Promise<void> {
+    const behind = await tabBehind(selectorTabId);
+    const connected = () => new Set([...this._activeGroups].flatMap(group => group.connectedTabIds()));
+    connection.onclose = async () => {
+      // The user gets back the tab they had in front; Chrome would show the one next to this page.
+      if (behind !== undefined && (await chrome.tabs.get(selectorTabId).catch(() => undefined))?.active)
+        await chrome.tabs.update(behind, { active: true }).catch(() => {});
+      await chrome.tabs.remove(selectorTabId).catch(() => {});
+    };
+    connection.oncommand = async (method, { close }: { close?: number[] | 'all' }) => {
+      if (method !== 'rechrome.leftovers')
+        throw new Error(`Unknown method: ${method}`);
+      const live = connected();
+      const tabs = await this._ownedTabs.leftovers(tabId => live.has(tabId), selectorTabId, behind);
+      if (!close)
+        return { tabs };
+      const asked = close === 'all' ? tabs : tabs.filter(tab => close.includes(tab.id));
+      // With "all", nobody looked at the list first: a tab the user has in front, or in DevTools, stays.
+      const picked = close === 'all' ? asked.filter(tab => !tab.inUse) : asked;
+      const report = await this._ownedTabs.close(picked.map(tab => tab.id), { attached: () => false });
+      const open = new Set((await chrome.tabs.query({})).map(tab => tab.id));
+      return { tabs: asked.map(tab => ({ ...tab, closed: !open.has(currentId(tab.id)) })), report: { ...report, visible: asked.length - picked.length } };
+    };
+    connection.didInitialize([{ version: chrome.runtime.getManifest().version, leftovers: true }]);
+  }
+
   private async _getTabs(): Promise<chrome.tabs.Tab[]> {
     const tabs = await chrome.tabs.query({});
     return tabs.filter(tab => !isNonDebuggableUrl(tab.url));
@@ -177,8 +240,10 @@ export class PlaywrightExtension {
   // Closes every active group's connection. ConnectedTabGroup's onclose handles
   // per-group state cleanup (connectedTabIds, badges, reconcile).
   private _disconnect(reason: string) {
-    for (const group of this._activeGroups)
+    for (const group of this._activeGroups) {
+      group.keepTabs();
       group.close(reason);
+    }
     this._activeGroups.clear();
     this._clientNames.clear();
   }

@@ -30,6 +30,9 @@ export interface RelayContext {
   // Records that a tab's debugger is now detached. Fires ontabdetached on the
   // owning RelayConnection.
   notifyTabDetached(tabId: number): void;
+  // rechrome: the client is about to close these tabs, or has just opened one.
+  notifyTabsRemoving(tabIds: number | number[]): void;
+  notifyTabCreated(tabId: number): void;
 }
 
 export interface ProtocolHandler {
@@ -48,7 +51,8 @@ export interface ProtocolHandler {
   // Signals that the initial set of `onUserAttachRequest` calls is complete.
   // For v2 this sends `extension.initialized` so the relay can unblock CDP
   // traffic from Playwright; v1 has no handshake and ignores it.
-  didInitialize(): void;
+  // rechrome: `params` tells a relay that asked for it what this extension does.
+  didInitialize(params?: any[]): void;
 }
 
 // ─── Protocol v1 (legacy single-tab) ───────────────────────────────────────
@@ -138,7 +142,11 @@ export class ProtocolV2Handler implements ProtocolHandler {
   async handleCommand(message: ProtocolCommand): Promise<any> {
     if (ALLOWED_CHROME_COMMANDS.has(message.method)) {
       const args = (message.params ?? []) as any[];
+      if (message.method === 'chrome.tabs.remove')
+        this._context.notifyTabsRemoving(args[0]);
       const result = await invokeChromeMethod(message.method, args);
+      if (message.method === 'chrome.tabs.create' && result?.id !== undefined)
+        this._context.notifyTabCreated(result.id);
       // Attach bookkeeping; detach flows through the chrome.debugger.onDetach event.
       if (message.method === 'chrome.debugger.attach') {
         const target = args[0] as chrome.debugger.Debuggee | undefined;
@@ -160,11 +168,11 @@ export class ProtocolV2Handler implements ProtocolHandler {
     this._context.sendMessage({ method: 'chrome.tabs.onCreated', params: [tab] });
   }
 
-  didInitialize(): void {
+  didInitialize(params: any[] = []): void {
     // Signals the end of the initial-tab handshake. The relay holds CDP
     // traffic from Playwright until it sees this event, so that
     // `Target.setAutoAttach` is answered from a populated tab model.
-    this._context.sendMessage({ method: 'extension.initialized', params: [] });
+    this._context.sendMessage({ method: 'extension.initialized', params });
   }
 
   onUserDetachRequest(tabId: number): void {

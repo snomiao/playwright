@@ -21,11 +21,12 @@ import { playwright } from '../../inprocess';
 import { isPlaywrightExtensionInstalled, playwrightExtensionInstallUrl } from '../utils/extension';
 import { CDPRelayServer } from './cdpRelay';
 
+import type { ExtensionSession } from './cdpRelay';
 import type * as playwrightTypes from '../../..';
 
 const debugLogger = debug('pw:mcp:relay');
 
-export async function createExtensionBrowser(channel: string, executablePath: string | undefined, clientName: string): Promise<playwrightTypes.Browser> {
+export async function createExtensionBrowser(channel: string, executablePath: string | undefined, clientName: string): Promise<{ browser: playwrightTypes.Browser, extensionSession: ExtensionSession }> {
   // Custom executablePath may target a browser in a different filesystem (e.g. Windows chrome.exe from WSL2), so the local profile path is not meaningful.
   // A provisioned token lets the extension authenticate the connection itself.
   // Its on-disk install probe is only a convenience check: macOS TCC can deny
@@ -48,7 +49,8 @@ export async function createExtensionBrowser(channel: string, executablePath: st
 
   try {
     await relay.establishExtensionConnection(clientName);
-    return await playwright.chromium.connectOverCDP(relay.cdpEndpoint(), { isLocal: true, timeout: 0 });
+    const browser = await playwright.chromium.connectOverCDP(relay.cdpEndpoint(), { isLocal: true, timeout: 0 });
+    return { browser, extensionSession: relay };
   } catch (error) {
     relay.stop();
     httpServer.close();

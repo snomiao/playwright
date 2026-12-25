@@ -75,6 +75,12 @@ export type ExtensionCommandV2 = {
     params: [tabIds: number | number[]];
     result: void;
   };
+  // rechrome: the extension closes the tabs it opened for this session, or lets them go (`keep`),
+  // and answers with what is left open. See ownedTabs.ts in the extension.
+  'rechrome.endTabs': {
+    params: [options: { keep?: boolean, skipVisible?: boolean, policy?: string }];
+    result: any;
+  };
 };
 
 // Protocol v2 events mirror chrome.<api>.<event>.addListener callback signatures.
@@ -99,8 +105,9 @@ export type ExtensionEventsV2 = {
   // withholds Playwright-side CDP messages until this event arrives, so that
   // `Target.setAutoAttach` can be answered from a fully-populated tab model
   // rather than blocking on a user pick.
+  // rechrome: our extension describes itself in the first parameter.
   'extension.initialized': {
-    params: [];
+    params: [] | [info: { version: string, graceMs: number, tookBack: number }];
   };
 };
 

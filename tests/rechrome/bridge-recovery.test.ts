@@ -14,12 +14,14 @@ test('profile recovery retires only same-attempt unclaimed pages and never reloa
     { id: 6, url: connect() }, // navigated since query
     { id: 7, url: 'https://example.com/' },
   ];
-  const event = { addListener() {} };
+  const event = { addListener() {}, removeListener() {} };
   (globalThis as any).chrome = {
-    runtime: { id: 'test', onMessage: event, getURL: (p: string) => 'chrome-extension://test' + p, reload: () => reloads++ },
+    runtime: { id: 'test', onMessage: event, onStartup: event, getURL: (p: string) => 'chrome-extension://test' + p, reload: () => reloads++ },
     action: { onClicked: event },
+    alarms: { onAlarm: event },
+    storage: { local: { get: async () => ({}) } },
     tabGroups: { query: async () => [] },
-    tabs: { onRemoved: event, query: async () => tabs,
+    tabs: { onRemoved: event, onReplaced: event, onUpdated: event, onActivated: event, onCreated: event, query: async () => tabs,
       get: async (id: number) => id === 6 ? { id, url: 'https://example.com/changed' } : tabs.find(t => t.id === id),
       remove: async (id: number) => { removed.push(id); },
     },

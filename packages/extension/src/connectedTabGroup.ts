@@ -17,6 +17,8 @@
 
 import { RelayConnection, debugLog } from './relayConnection';
 
+import type { CloseReport, OwnedTabs, RechSession, TabPolicy } from './ownedTabs';
+
 const PLAYWRIGHT_GROUP_TITLE = 'pw';
 const PLAYWRIGHT_GROUP_COLOR = 'green';
 // Tab group titles are space-constrained; keep them to 7 chars, no marker prefix.
@@ -52,11 +54,13 @@ function groupTitle(clientName: string | undefined, seedUrl: string | undefined)
 
 // Ungroups Playwright groups (identified by color) left behind by a prior service
 // worker. Note: a user's own green tab groups would also be ungrouped on SW restart.
-export async function cleanupStalePlaywrightGroups(): Promise<void> {
+// rechrome: the tabs of recorded sessions stay in their groups.
+export async function cleanupStalePlaywrightGroups(ownedTabs: OwnedTabs): Promise<void> {
   try {
+    await ownedTabs.ready;
     const groups = await chrome.tabGroups.query({ color: PLAYWRIGHT_GROUP_COLOR });
     const tabsPerGroup = await Promise.all(groups.map(g => chrome.tabs.query({ groupId: g.id })));
-    const tabIds = tabsPerGroup.flat().map(t => t.id).filter((id): id is number => id !== undefined);
+    const tabIds = tabsPerGroup.flat().map(t => t.id).filter((id): id is number => id !== undefined && !ownedTabs.has(id));
     if (tabIds.length)
       await chrome.tabs.ungroup(tabIds);
   } catch (error: any) {
@@ -72,32 +76,97 @@ export async function cleanupStalePlaywrightGroups(): Promise<void> {
 //    flows back through `_onTabGroupChanged` for consistency.
 // `_groupTabIds` caches group membership from Chrome events so hot-path checks
 // in `_onTabUpdated` stay synchronous.
+//
+// rechrome: `owner` is set when rech opened the session. The tabs the session opened are then
+// recorded in `owner.tabs`, which closes them if the session gets lost. Every other tab in the group
+// is the user's: picked in the connect page, dragged in, or opened by a click of theirs.
+export type GroupOwner = { tabs: OwnedTabs; session: RechSession; relayUrl: string };
+export type EndTabsParams = { keep?: boolean; skipVisible?: boolean; policy?: TabPolicy };
+export type EndTabsReport = CloseReport & {
+  // Tabs the user added to the session. They stay open.
+  yours: number;
+  // Tabs of the session that stay open because `keep` asked for it.
+  kept: number;
+};
+
 export class ConnectedTabGroup {
   private _connection: RelayConnection;
   private _groupId: number | null = null;
   private _groupTabIds: Set<number> = new Set();
   private _onTabUpdatedListener: (tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void;
   private _onTabRemovedListener: (tabId: number) => void;
+  private _onPageOpenedTabListener: (details: { sourceTabId: number, tabId: number }) => void;
   private _groupTitle: string;
 
   onclose?: () => void;
 
-  constructor(connection: RelayConnection, selectedTab: chrome.tabs.Tab, clientName?: string) {
+  constructor(connection: RelayConnection, selectedTabs: chrome.tabs.Tab[], clientName?: string, readonly owner?: GroupOwner, options: { pickedByUser?: boolean, tookBack?: boolean } = {}) {
     this._connection = connection;
-    this._groupTitle = groupTitle(clientName, selectedTab.url);
+    this._groupTitle = groupTitle(clientName, selectedTabs[0].url);
     this._connection.onclose = () => this._onConnectionClose();
+    this._connection.ontabcreated = (tabId: number) => this._recordTab(tabId);
     this._connection.ontabattached = (tabId: number) => this._onTabAttached(tabId);
     this._connection.ontabdetached = (tabId: number) => this._onTabDetached(tabId);
     this._onTabUpdatedListener = this._onTabUpdated.bind(this);
     this._onTabRemovedListener = this._onTabRemoved.bind(this);
+    this._onPageOpenedTabListener = this._onPageOpenedTab.bind(this);
     chrome.tabs.onUpdated.addListener(this._onTabUpdatedListener);
     chrome.tabs.onRemoved.addListener(this._onTabRemovedListener);
     // Seed the relay with the user-selected tab, then close out the initial
     // handshake. The relay holds Playwright-side CDP traffic until
     // `didInitialize` arrives, so it sees a fully populated tab model by the
     // time it handles `Target.setAutoAttach`.
-    this._connection.attachTab(selectedTab);
-    this._connection.didInitialize();
+    for (const tab of selectedTabs) {
+      if (!options.pickedByUser)
+        this._recordTab(tab.id!);
+      this._connection.attachTab(tab);
+    }
+    if (!this.owner) {
+      this._connection.didInitialize();
+      return;
+    }
+    chrome.webNavigation.onCreatedNavigationTarget.addListener(this._onPageOpenedTabListener);
+    this._connection.oncommand = (method, params) => this._onCommand(method, params);
+    this._connection.didInitialize([{
+      version: chrome.runtime.getManifest().version,
+      graceMs: this.owner.session.graceMs,
+      tookBack: options.tookBack ? selectedTabs.length : 0,
+    }]);
+  }
+
+  private async _onCommand(method: string, params: EndTabsParams): Promise<EndTabsReport> {
+    if (method !== 'rechrome.endTabs' || !this.owner)
+      throw new Error(`Unknown method: ${method}`);
+    const { tabs, session } = this.owner;
+    const tabIds = tabs.ofSession(session.session);
+    const yours = [...this._groupTabIds].filter(tabId => !tabs.has(tabId)).length;
+    if (params.keep) {
+      for (const tabId of tabIds)
+        tabs.keep(tabId);
+      return { total: tabIds.length, closed: 0, failed: 0, visible: 0, blanked: false, yours, kept: tabIds.length };
+    }
+    this._connection.keepOpen = true;
+    try {
+      const report = await tabs.close(tabIds, {
+        attached: tabId => this._connection.attachedTabs.has(tabId),
+        policy: params.policy,
+        skipVisible: params.skipVisible,
+      });
+      return { ...report, yours, kept: 0 };
+    } finally {
+      this._connection.keepOpen = false;
+      // rech ends the session right after this answer. If it does not, nothing is left to drive.
+      setTimeout(() => {
+        if (!this._connection.attachedTabs.size)
+          this.close('closed by command');
+      }, 2_000);
+    }
+  }
+
+  // The user disconnected on the status page: what is open is theirs to keep.
+  keepTabs(): void {
+    for (const tabId of this.owner?.tabs.ofSession(this.owner.session.session) ?? [])
+      this.owner?.tabs.keep(tabId);
   }
 
   connectedTabIds(): number[] {
@@ -106,6 +175,22 @@ export class ConnectedTabGroup {
 
   close(reason: string): void {
     this._connection.close(reason);
+  }
+
+  private _recordTab(tabId: number): void {
+    if (!this.owner)
+      return;
+    this.owner.tabs.add(tabId, this.owner.session);
+    if (this._groupTabIds.has(tabId))
+      this.owner.tabs.setGroup(tabId, this._groupId!);
+  }
+
+  // A page opened a tab: a popup, or a link with target=_blank. Chrome puts it in the page's own group,
+  // so it looks like one the user dragged in, and names the tab in front as its opener, so only this
+  // event says where it came from.
+  private _onPageOpenedTab({ sourceTabId, tabId }: { sourceTabId: number, tabId: number }): void {
+    if (this._connection.attachedTabs.has(sourceTabId) && this._connection.isActing)
+      this._recordTab(tabId);
   }
 
   private _onTabUpdated(tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab): void {
@@ -131,13 +216,23 @@ export class ConnectedTabGroup {
       return;
     if (inOurGroup) {
       this._groupTabIds.add(tabId);
+      this.owner?.tabs.setGroup(tabId, tab.groupId);
       if (!isNonDebuggableUrl(tab.url))
         this._connection.attachTab(tab);
     } else {
       this._groupTabIds.delete(tabId);
-      if (this._connection.attachedTabs.has(tabId))
-        this._connection.detachTab(tabId);
+      void this._onTabLeftGroup(tabId);
     }
+  }
+
+  // rechrome: Chrome also takes a tab out of its group when it closes it. The tab is gone by now then,
+  // and the debugger's detach event reports it.
+  private async _onTabLeftGroup(tabId: number): Promise<void> {
+    if (!await chrome.tabs.get(tabId).catch(() => undefined) || this._groupTabIds.has(tabId))
+      return;
+    this.owner?.tabs.keep(tabId);
+    if (this._connection.attachedTabs.has(tabId))
+      this._connection.detachTab(tabId);
   }
 
   private _onTabRemoved(tabId: number): void {
@@ -159,8 +254,13 @@ export class ConnectedTabGroup {
   private _onConnectionClose(): void {
     chrome.tabs.onUpdated.removeListener(this._onTabUpdatedListener);
     chrome.tabs.onRemoved.removeListener(this._onTabRemovedListener);
-    const groupTabs = [...this._groupTabIds];
+    chrome.webNavigation.onCreatedNavigationTarget.removeListener(this._onPageOpenedTabListener);
+    // The session's own tabs stay in their group while they wait for it to come back.
+    const groupTabs = [...this._groupTabIds].filter(tabId => !this.owner?.tabs.has(tabId));
+    for (const tabId of groupTabs)
+      this.owner?.tabs.keep(tabId);
     this._groupTabIds.clear();
+    void this.owner?.tabs.lost(this.owner.session.session);
     if (groupTabs.length) {
       this._retryOnDrag(() => chrome.tabs.ungroup(groupTabs)).catch(error => {
         debugLog('Error ungrouping tabs on close:', error);
@@ -198,6 +298,7 @@ export class ConnectedTabGroup {
         }
       });
       this._groupTabIds.add(tabId);
+      this.owner?.tabs.setGroup(tabId, this._groupId!);
     } catch (error: any) {
       debugLog('Error adding tab to group:', error);
     }

@@ -30,6 +30,7 @@ import { resolveExtensionOptions } from './config';
 import { connectToBrowser } from '../../client/connect';
 
 import type { CLIOptions, FullConfig } from './config';
+import type { ExtensionSession } from './cdpRelay';
 import type { ClientInfo } from '../utils/mcp/server';
 // eslint-disable-next-line no-restricted-imports
 import type { Playwright } from '../../client/playwright';
@@ -41,6 +42,7 @@ type BrowserWithInfo = {
   browserInfo: BrowserInfo,
   canBind: boolean,
   ownership: 'attached' | 'own',
+  extensionSession?: ExtensionSession,
 };
 
 export async function createBrowserWithInfo(config: FullConfig, clientInfo: ClientInfo, cliOptions: CLIOptions): Promise<BrowserWithInfo> {
@@ -50,6 +52,7 @@ export async function createBrowserWithInfo(config: FullConfig, clientInfo: Clie
   let browser: playwrightTypes.Browser;
   let canBind = false;
   let ownership: 'attached' | 'own' = 'own';
+  let extensionSession: ExtensionSession | undefined;
   if (config.browser.cdpEndpoint) {
     browser = await createCDPBrowser(config);
     canBind = true;
@@ -60,7 +63,7 @@ export async function createBrowserWithInfo(config: FullConfig, clientInfo: Clie
     ownership = 'own';
   } else if (config.extension) {
     const { channel, executablePath } = resolveExtensionOptions(cliOptions);
-    browser = await createExtensionBrowser(channel, executablePath, clientInfo.clientName);
+    ({ browser, extensionSession } = await createExtensionBrowser(channel, executablePath, clientInfo.clientName));
     ownership = 'attached';
   } else {
     browser = await createPersistentBrowser(config, clientInfo);
@@ -68,7 +71,7 @@ export async function createBrowserWithInfo(config: FullConfig, clientInfo: Clie
     ownership = 'own';
   }
 
-  return { browser, browserInfo: browserInfo(browser, config), canBind, ownership };
+  return { browser, browserInfo: browserInfo(browser, config), canBind, ownership, extensionSession };
 }
 
 export interface BrowserContextFactory {

@@ -34,6 +34,7 @@ import type { CallToolRequest, CallToolResult } from '../backend/tool';
 import type { ContextConfig } from '../backend/context';
 import type { BrowserInfo } from '../../serverRegistry';
 import type { ClientInfo as McpClientInfo } from '../utils/mcp/server';
+import type { ExtensionSession, SessionEnd } from '../mcp/cdpRelay';
 
 async function socketExists(socketPath: string): Promise<boolean> {
   try {
@@ -56,6 +57,7 @@ export async function startCliDaemonServer(
     ownership?: 'attached' | 'own',
     persistent?: boolean,
     exitOnClose?: boolean,
+    extensionSession?: ExtensionSession,
   }
 ): Promise<string> {
   const sessionConfig = createSessionConfig(clientInfo, sessionName, browserInfo, options);
@@ -76,14 +78,27 @@ export async function startCliDaemonServer(
   if (browserContext.isClosed())
     throw new Error('Browser context was closed before the daemon could start');
 
+  // rechrome: connections that asked to hear why this session ends (method `watch`). One that
+  // closes without that word means this process was killed.
+  const watchers = new Set<SocketConnection>();
+  const tellWatchers = async (end: SessionEnd) => {
+    const told = [...watchers].map(watcher => watcher.send({ method: 'ended', params: end }).catch(() => {}));
+    watchers.clear();
+    await Promise.all(told);
+  };
+
   const server = net.createServer(socket => {
     const connection = new SocketConnection(socket);
     const abortController = new AbortController();
-    connection.onclose = () => abortController.abort();
+    connection.onclose = () => {
+      watchers.delete(connection);
+      abortController.abort();
+    };
     connection.onmessage = async message => {
       const { id, method, params } = message;
       try {
         if (method === 'stop') {
+          await tellWatchers({ cause: 'command', detail: 'closed by command' });
           await deleteSessionFile(clientInfo, sessionConfig);
           const sendAck = async () => connection.send({ id, result: 'ok' }).catch(() => {});
           if (options?.exitOnClose)
@@ -95,6 +110,11 @@ export async function startCliDaemonServer(
           toolParams._meta = { cwd: params.cwd, raw: params.raw || params.json, json: !!params.json };
           const response = await backend.callTool(toolName, toolParams, abortController.signal);
           await connection.send({ id, result: formatResult(response) });
+        } else if (method === 'watch') {
+          watchers.add(connection);
+          await connection.send({ id, result: { pid: process.pid, extension: options.extensionSession?.info } });
+        } else if (method === 'endTabs' && options.extensionSession) {
+          await connection.send({ id, result: await options.extensionSession.endTabs(params) });
         } else {
           throw new Error(`Unknown method: ${method}`);
         }
@@ -107,6 +127,7 @@ export async function startCliDaemonServer(
 
   decorateServer(server);
   browserContext.on('close', () => Promise.resolve().then(async () => {
+    await tellWatchers(options.extensionSession?.end ?? { cause: 'relay-lost', detail: 'the browser was closed' });
     await deleteSessionFile(clientInfo, sessionConfig);
     if (options?.exitOnClose)
       gracefullyProcessExitDoNotHang(0);
