@@ -54,6 +54,14 @@ export class BrowserBackend implements ServerBackend {
     await this._context?.dispose().catch(e => debug('pw:tools:error')(e));
   }
 
+  // rechrome: shows the user a tab of this session, the current one if none is named.
+  async bringToFront(index?: number): Promise<{ index: number, url: string }> {
+    const context = this._context!;
+    const tab = index === undefined ? context.currentTabOrDie() : await context.selectTab(index);
+    await tab.page.bringToFront();
+    return { index: context.tabs().indexOf(tab), url: tab.page.url() };
+  }
+
   async callTool(name: string, rawArguments: mcpServer.CallToolRequest['params']['arguments'] & { _meta?: Record<string, any> } = {}, signal?: AbortSignal): Promise<mcpServer.CallToolResult & { isClose?: boolean }> {
     const json = !!rawArguments._meta?.json;
     const formatError = (message: string): mcpServer.CallToolResult => ({
