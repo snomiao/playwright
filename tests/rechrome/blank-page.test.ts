@@ -20,7 +20,10 @@ const cleared: Event = ['Runtime.executionContextsCleared', {}];
 const navigated = (loaderId: string, url: string, more = {}, id = MAIN): Event => ['Page.frameNavigated', { frame: { id, loaderId, url, ...more } }];
 const lifecycle = (loaderId: string, name: string, frameId = MAIN): Event => ['Page.lifecycleEvent', { frameId, loaderId, name }];
 const context = (page: string, origin: string, isDefault: boolean, frameId = MAIN): Event =>
-  ['Runtime.executionContextCreated', { context: { id: isDefault ? 1 : 2, uniqueId: `${isDefault ? 'page' : 'own'} ${page}`, origin, auxData: { frameId, isDefault } } }];
+  ['Runtime.executionContextCreated', { context: { id: isDefault ? 1 : 2, uniqueId: `${isDefault ? 'page' : 'own'} ${page}`, name: isDefault ? '' : '__playwright_utility_world_page@1', origin, auxData: { frameId, isDefault } } }];
+// Another extension's script in the page, or one of our own.
+const foreign = (page: string, origin = 'chrome-extension://other'): Event =>
+  ['Runtime.executionContextCreated', { context: { id: 3, uniqueId: `foreign ${page}`, name: 'Its name', origin, auxData: { frameId: MAIN, isDefault: false } } }];
 const request = (loaderId: string, url: string, requestId = loaderId): Event => ['Network.requestWillBeSent', { frameId: MAIN, loaderId, requestId, request: { url } }];
 const paused = (url: string): Event => ['Fetch.requestPaused', { frameId: MAIN, networkId: 'network', requestId: `job ${url}`, request: { url } }];
 const thrown: Event = ['Runtime.exceptionThrown', { exceptionDetails: { executionContextId: 1 } }];
@@ -47,6 +50,7 @@ class Tab {
   // The page that opened the tab, as the tab sees it, and as Chrome's main process knows it.
   opener: { seen: boolean, known: boolean } = { seen: false, known: false };
   isCrashed = false;
+  base: string | undefined;
   // Where another extension redirects the refused address.
   redirected: string | undefined;
   // Other rules than those of the Chrome that we know.
@@ -56,7 +60,7 @@ class Tab {
   private _pages = 0;
 
   constructor() {
-    this.model.connectOverCDP(({ method, params, sessionId }) => void this.heard.push(sessionId === 'pw-tab-1' ? [method!, params] : [method!, params, sessionId]));
+    this.model.connectOverCDP(({ method, params, sessionId }) => void this.heard.push(sessionId === 'pw-tab-1' ? [method!, params] : [method!, params, sessionId ?? 'browser']));
   }
 
   // A command of the relay's, as the extension passes it on.
@@ -109,6 +113,7 @@ class Tab {
       const tab = this;
       const scope = {
         name: 'its name',
+        document: { documentElement: { append: (element: any) => tab.base = element.href }, createElement: () => ({}) },
         location: { replace: (url: string) => void this._open(url, this.page.origin) },
         // One finds the tab itself by its own name.
         open(url: string, name: string) {
@@ -157,6 +162,7 @@ test('the tab goes over a page that belongs to nobody, and Playwright only hears
   // The page has the id from the answer.
   expect(tab.heard).toEqual([answered('L1'), ...passed('L1'), ...blank('L2', 'L1')]);
   expect(tab.page).toEqual({ id: 'L2', url: 'about:blank', origin: '://' });
+  expect(tab.base).toBe('about:blank');
   expect(tab.sent.map(([method]) => method)).toEqual(['Page.navigate', 'Target.getTargetInfo', 'Runtime.evaluate']);
 
   // From then on, everything is passed on again. The next time is the same, also for a script that names no frame.
@@ -200,13 +206,15 @@ test('when the tab stays at the error page for another reason, Playwright hears 
   const timers = spyOn(globalThis, 'setTimeout'); const ended = spyOn(globalThis, 'clearTimeout');
   try {
     const tab = await tabAt();
+    await tab.goto('about:blank');
+    tab.heard.length = 0;
     tab.answer = method => method === 'Runtime.evaluate' ? {} : undefined;
     await tab.goto('about:blank');
-    expect(tab.heard).toEqual([answered('L1'), ...passed('L1')]);
+    expect(tab.heard).toEqual([answered('L3'), ...passed('L3')]);
     const [giveUp, patience] = timers.mock.calls.at(-1)!;
     expect(patience).toBe(10_000);
     (giveUp as () => void)();
-    expect(tab.heard.slice(4, 6)).toEqual([navigated('L1', 'chrome-error://chromewebdata/', { unreachableUrl: REFUSED }), context('L1', '://', true)]);
+    expect(tab.heard.slice(4, 6)).toEqual([navigated('L3', 'chrome-error://chromewebdata/', { unreachableUrl: REFUSED }), context('L3', '://', true)]);
 
     // Nobody waits any more once the tab has gone on.
     tab.answer = () => undefined;
@@ -224,6 +232,11 @@ test('the extension\'s own blank page, however the tab came there, gives way to 
   // Playwright knows where the tab is, but can't run anything there.
   expect(tab.heard).toEqual([...blank('mine').filter(([method]) => method !== 'Runtime.executionContextCreated'), ...passed('L1'), ...blank('L2', 'L1')]);
   expect(tab.page.origin).toBe('://');
+  // Another extension may redirect the tab to such an address.
+  for (const url of ['about:blank?x', 'about:blank#x']) {
+    await tab.show(url, EXTENSION);
+    expect(tab.page).toMatchObject({ url: 'about:blank', origin: '://' });
+  }
 
   // Also when the session finds it, or finds the tab on its way.
   for (const [url, origin] of [['about:blank', EXTENSION], ['chrome-error://chromewebdata/', '://']] as const) {
@@ -253,12 +266,12 @@ test('the tab that a session leaves blank gets there before the session goes', a
     const extension = await connect(relay.extensionEndpoint(), async ({ id, method, params }) => {
       if (method !== 'rechrome.endTabs')
         return extension({ id, result: await tab.run(method, params) });
-      const [{ blanked, isLate }] = params;
+      const [{ blanked, isLate, isLost }] = params;
       if (isLate) {
         tab.say(context(tab.page.id, tab.page.origin, true)); // the page that it still has
         setTimeout(() => tab.show('about:blank', EXTENSION), 50);
       }
-      if (blanked && !isLate)
+      if (blanked && !isLate && !isLost)
         await tab.show('about:blank', EXTENSION).then(() => Bun.sleep(100));
       extension({ id, result: { blanked } });
     });
@@ -270,6 +283,9 @@ test('the tab that a session leaves blank gets there before the session goes', a
     for (const [id, method, sessionId] of [[1, 'Target.setAutoAttach'], [2, 'Page.getFrameTree', 'pw-tab-1']] as const)
       await new Promise<void>(done => client({ id, method, sessionId, ...(answers.set(id, done), {}) }));
 
+    // It was at one before: that doesn't count.
+    await tab.show('about:blank', '://');
+    await tab.show('https://a.test/', 'https://a.test');
     // It gets there after the answer, before it, or not at all.
     for (const how of [{ blanked: true, isLate: true }, { blanked: true }, { blanked: false }]) {
       const start = Date.now();
@@ -278,10 +294,36 @@ test('the tab that a session leaves blank gets there before the session goes', a
       expect(Date.now() - start).toBeLessThan(2_000);
       await tab.show('https://a.test/', 'https://a.test');
     }
+    // It says that it has sent the tab there, but nothing comes. Then the session doesn't wait for ever.
+    const start = Date.now();
+    expect(await relay.endTabs({ blanked: true, isLost: true })).toEqual({ blanked: true });
+    expect(Date.now() - start).toBeLessThan(4_500);
   } finally {
     relay.stop();
     server.close();
   }
+});
+
+test('the script of an extension in a page says nothing about whose the page is', async () => {
+  for (const origin of ['https://a.test', '://']) {
+    const tab = await tabAt();
+    await tab.show('about:blank', origin, 'other');
+    const scripts = [foreign('other'), foreign('other', EXTENSION)];
+    tab.say(...scripts);
+    await turns();
+    expect(tab.heard).toEqual([...shown('other', 'about:blank', origin), ...scripts]);
+    expect(tab.sent).toEqual([]);
+  }
+  // Nor does it get the tab away from a page of the extension's: only Playwright's own world does.
+  const tab = new Tab();
+  tab.page = { id: 'L0', url: 'about:blank', origin: EXTENSION };
+  await tab.attach();
+  tab.say(context('L0', EXTENSION, true), foreign('L0'));
+  await turns();
+  expect(tab).toMatchObject({ sent: [], heard: [] });
+  tab.say(context('L0', EXTENSION, false));
+  await turns();
+  expect(tab.page).toMatchObject({ url: 'about:blank', origin: '://' });
 });
 
 test('any other page stays: the blank page of a site, and what else the extension has', async () => {

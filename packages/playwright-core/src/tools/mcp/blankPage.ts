@@ -9,7 +9,7 @@
 // belong to nobody, as without an extension. Chrome also closes the extension's own pages when the extension is reloaded.
 //
 // So the tab goes to an address first that Chrome refuses by itself, without a connection. The error page belongs to nobody,
-// nor does the blank page that it goes on to. Playwright hears only of that one.
+// and so does the blank page that it goes on to. Playwright hears only of that one.
 //
 // A tab may still come to a blank page of the extension's: back to an old one, or when another extension redirects it there.
 // Playwright gets no script context of such a page, and the tab goes on in the same way.
@@ -20,6 +20,8 @@ import { logUnhandledError } from './log';
 const REFUSED = 'http://127.0.0.1:1/about:blank';
 const PATIENCE_MS = 10_000;
 const ATTEMPTS = 3;
+// The error page has an address of its own. Links in the page and relative ones would start from that.
+const KEEP_ADDRESS = `(document.documentElement ?? document).append(Object.assign(document.createElement('base'), { href: 'about:blank' }));`;
 
 // For a moment the tab is its own opener: only a change gets to Chrome's main process, and here, `opener` is null already when
 // the page that opened the tab has gone to another site.
@@ -27,8 +29,8 @@ const LET_GO_OF_OPENER = `{ const before = name; name = 'rechrome'; open('', nam
 
 type Frame = { id: string, loaderId: string, url: string, unreachableUrl?: string };
 
-// Chrome (seen in 148) crashes when an extension sends a tab to about:version, and doesn't let it at a tab any more that is at
-// about:blank#x, not even to send it elsewhere. The source of a page ends as one or the other.
+// Throws for addresses that an extension can't open. Chrome crashes when it sends a tab to about:version (seen in 148 and 159). It
+// doesn't let it at a tab any more that is at view-source:… (159) or about:blank#x (148), not even to send it elsewhere.
 export function isBlankPage(url: string): boolean {
   const address = URL.canParse(url) ? new URL(url).href : '';
   if (address !== 'about:blank' && /^(about|view-source):/.test(address))
@@ -42,6 +44,8 @@ export class BlankPages {
   // While the tab is there: what Playwright hasn't heard of it.
   private _errorPage: { loaderId: string, hidden: [method: string, params: any][], timer: NodeJS.Timeout } | undefined;
   private _isLeaving = false;
+  // The tab is at a blank page of the extension's.
+  private _isOurs = false;
   // So many times in a row, the tab has come to a blank page of the extension's.
   private _attempts = 0;
 
@@ -64,7 +68,7 @@ export class BlankPages {
     const before = this._errorPage;
     clearTimeout(before?.timer);
     this._errorPage = undefined;
-    this._isLeaving = false;
+    this._isLeaving = this._isOurs = false;
     this._url = frame.url;
     if (frame.unreachableUrl === REFUSED) {
       const timer = setTimeout(() => this._show(), PATIENCE_MS);
@@ -92,23 +96,31 @@ export class BlankPages {
         if (params.frame.id !== this._frameId || !this.arrive(params.frame))
           return false;
         break;
-      case 'Runtime.executionContextCreated':
-        if (params.context.auxData?.frameId !== this._frameId)
+      case 'Runtime.executionContextCreated': {
+        const { auxData, name, origin, uniqueId } = params.context;
+        if (auxData?.frameId !== this._frameId)
           return false;
-        if (!this._errorPage && (this._url !== 'about:blank' || !params.context.origin.startsWith('chrome-extension:'))) {
-          this._attempts = 0;
-          if (this._url === 'about:blank')
-            this._onBlank();
-          return false;
+        // Only the world of the page itself tells whose the page is. Every extension may have one of its own there.
+        if (auxData.isDefault && !this._errorPage) {
+          const isBlank = /^about:blank([?#]|$)/.test(this._url ?? '');
+          this._isOurs = isBlank && origin.startsWith('chrome-extension:');
+          if (!this._isOurs) {
+            this._attempts = 0;
+            if (isBlank)
+              this._onBlank();
+          }
         }
-        // Not in the world of the page: there, an init script may have changed what `opener` does.
-        if (!params.context.auxData.isDefault && !this._isLeaving) {
+        if (!this._errorPage && !this._isOurs)
+          return false;
+        // In Playwright's world. In that of the page, an init script may have changed what `opener` does.
+        if (name.startsWith('__playwright_utility_world') && !this._isLeaving) {
           this._isLeaving = true;
-          this._leave(params.context.uniqueId).catch(logUnhandledError);
+          this._leave(uniqueId).catch(logUnhandledError);
         }
         if (!this._errorPage)
           return true;
         break;
+      }
       case 'Runtime.exceptionThrown':
       case 'Log.entryAdded':
         break;
@@ -143,7 +155,7 @@ export class BlankPages {
       if (await hasOpener())
         return this._show();
     }
-    await run(`opener = null; location.replace('about:blank')`);
+    await run(`opener = null; ${KEEP_ADDRESS} location.replace('about:blank')`);
   }
 
   // The tab stays at the error page. Playwright hears of it after all, or the session would wait for good.
