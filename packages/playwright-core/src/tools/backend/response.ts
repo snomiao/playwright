@@ -25,7 +25,7 @@ import { scaleImageToFitMessage } from './screenshot';
 import type * as playwright from '../../..';
 import type { TabHeader } from './tab';
 import type { CallToolResult, ImageContent, TextContent } from '@modelcontextprotocol/sdk/types.js';
-import type { Context, FilenameTemplate } from './context';
+import type { Context, DownloadedFile, FilenameTemplate } from './context';
 
 export const requestDebug = debug('pw:mcp:request');
 
@@ -64,14 +64,21 @@ export class Response {
   private _raw: boolean;
   private _json: boolean;
   private _startTime = monotonicTime();
+  // rechrome: whoever asked passes the files on that pages have downloaded.
+  private _handsOver: boolean;
+  private _downloaded: DownloadedFile[] = [];
+  // rechrome: rech asks for itself, and nobody sees the answer. What is new stays for the next command.
+  private _aside: boolean;
 
-  constructor(context: Context, toolName: string, toolArgs: Record<string, any>, options?: { relativeTo?: string, raw?: boolean, json?: boolean }) {
+  constructor(context: Context, toolName: string, toolArgs: Record<string, any>, options?: { relativeTo?: string, raw?: boolean, json?: boolean, handsOver?: boolean, aside?: boolean }) {
     this._context = context;
     this.toolName = toolName;
     this.toolArgs = toolArgs;
     this._clientWorkspace = options?.relativeTo ?? context.options.cwd;
     this._json = options?.json ?? false;
     this._raw = this._json || (options?.raw ?? false);
+    this._handsOver = options?.handsOver ?? false;
+    this._aside = options?.aside ?? false;
   }
 
   private _computeRelativeTo(fileName: string): string {
@@ -185,7 +192,7 @@ export class Response {
   }
 
 
-  async serialize(): Promise<CallToolResult> {
+  async serialize(): Promise<CallToolResult & { downloaded?: DownloadedFile[] }> {
     const allSections = await this._build();
     const rawSections = ['Error', 'Result', 'Snapshot'] as const;
     const sections = this._raw ? allSections.filter(section => rawSections.includes(section.title as typeof rawSections[number])) : allSections;
@@ -246,6 +253,7 @@ export class Response {
       content,
       ...(this._isClose ? { isClose: true } : {}),
       ...(sections.some(section => section.isError) ? { isError: true } : {}),
+      ...(this._downloaded.length ? { downloaded: this._downloaded } : {}),
     };
   }
 
@@ -258,7 +266,8 @@ export class Response {
     };
 
     // rechrome: a command fails with a download that was started while it ran, not with an earlier one's.
-    this._errors.push(...this._context.takeFailures(this._startTime));
+    if (!this._aside)
+      this._errors.push(...this._context.takeFailures(this._startTime));
     if (this._errors.length)
       addSection('Error', this._errors);
 
@@ -270,6 +279,12 @@ export class Response {
       addSection('Ran Playwright code', this._code, 'js');
 
     // Render tab titles upon changes or when more than one tab.
+    if (this._aside) {
+      const modalStates = this._context.currentTab()?.modalStates() ?? [];
+      if (modalStates.length)
+        addSection('Modal state', renderModalStates(this._context.config, modalStates));
+      return sections;
+    }
     const tabSnapshot = this._context.currentTab() ? await this._context.currentTabOrDie().captureSnapshot(this._includeSnapshotRoot, this._includeSnapshotDepth, this._includeSnapshotBoxes, this._clientWorkspace, this._includeSnapshot === 'none') : undefined;
     const tabHeaders = await Promise.all(this._context.tabs().map(tab => tab.headerSnapshot()));
     if (this._includeSnapshot !== 'none' || tabHeaders.some(header => header.changed)) {
@@ -309,10 +324,13 @@ export class Response {
       for (const event of tabSnapshot.events) {
         if (event.type === 'download-start')
           text.push(`- Downloading file ${event.download.download.suggestedFilename()} ...`);
-        else if (event.type === 'download-finish')
+        else if (event.type === 'download-finish' && !this._handsOver)
           text.push(`- Downloaded file ${event.download.download.suggestedFilename()} to "${this._computeRelativeTo(event.download.outputFile)}"`);
       }
     }
+    if (this._handsOver)
+      this._downloaded = this._context.takeDownloaded();
+    text.push(...this._downloaded.map(({ name, path }) => `- Downloaded file ${name} to "${this._computeRelativeTo(path)}"`));
     if (!this._raw)
       text.push(...this._context.takeFailures().map(failure => `- ${failure}`));
     if (text.length)

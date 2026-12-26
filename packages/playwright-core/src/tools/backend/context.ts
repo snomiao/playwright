@@ -90,6 +90,8 @@ export type FilenameTemplate = {
 
 type VideoParams = { size?: { width: number; height: number } };
 
+export type DownloadedFile = { name: string, path: string };
+
 export class Context {
   readonly config: ContextConfig;
   readonly sessionLog: SessionLog | undefined;
@@ -110,6 +112,8 @@ export class Context {
   private _pendingUnhandledRejections: unknown[] = [];
   // rechrome: of downloads, and of what earlier scripts left behind. Nobody waits for them.
   private _failures: { text: string, startTime: number }[] = [];
+  // rechrome: files that are there, and that nobody has been told of.
+  private _downloaded: DownloadedFile[] = [];
   private _unhandledRejectionListeners = new Set<(reason: unknown) => void>();
   private _onUnhandledRejection = (reason: unknown) => {
     this._pendingUnhandledRejections.push(reason);
@@ -146,6 +150,14 @@ export class Context {
     const taken = this._failures.filter(failure => failure.startTime >= startedSince);
     this._failures = this._failures.filter(failure => failure.startTime < startedSince);
     return taken.map(failure => failure.text);
+  }
+
+  addDownloaded(file: DownloadedFile) {
+    this._downloaded.push(file);
+  }
+
+  takeDownloaded(): DownloadedFile[] {
+    return this._downloaded.splice(0);
   }
 
   drainPendingUnhandledRejections(): unknown[] {
