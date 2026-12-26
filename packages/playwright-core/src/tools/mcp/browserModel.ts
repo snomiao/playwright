@@ -33,7 +33,9 @@
  *     same model inputs and are translated into CDP events on the fly.
  */
 
+import { ManualPromise } from '@isomorphic/manualPromise';
 import { logUnhandledError } from './log';
+import { BlankPages, isBlankPage } from './blankPage';
 
 import type { CDPMessage, SendCommand, SendToCDPClient } from './cdpRelayHandler';
 import type { DebuggerSession, Debuggee, Tab } from './protocol';
@@ -45,6 +47,8 @@ type TabSession = {
   // Child CDP sessionIds (workers, oopifs, ...) belonging to this tab,
   // tracked via Target.attachedToTarget / Target.detachedFromTarget events.
   childSessions: Set<string>;
+  // rechrome
+  blankPages: BlankPages;
 };
 
 export class BrowserModel {
@@ -59,6 +63,8 @@ export class BrowserModel {
   private _tabSessions = new Map<number, TabSession>();
   private _autoAttach = false;
   private _nextSessionId = 1;
+  // rechrome
+  private _blankPage = new ManualPromise<void>();
 
   // rechrome: with `_background`, new tabs open behind the one the user looks at.
   constructor(sendToExtension: SendCommand, private readonly _background = false) {
@@ -107,6 +113,9 @@ export class BrowserModel {
       tabSession.childSessions.add(childSessionId);
     else if (method === 'Target.detachedFromTarget' && childSessionId)
       tabSession.childSessions.delete(childSessionId);
+    // rechrome
+    if (!source.sessionId && tabSession.blankPages.hides(method, params))
+      return;
     // Top-level CDP events for the tab use the tab's relay sessionId.
     // Child CDP sessions (workers, oopifs) keep their own sessionId.
     const sessionId = source.sessionId || tabSession.sessionId;
@@ -175,11 +184,26 @@ export class BrowserModel {
     }
     if (!tabSession)
       throw new Error(`No tab found for sessionId: ${sessionId}`);
-    return await this._sendToExtension('chrome.debugger.sendCommand', [
+    // rechrome
+    if (method === 'Page.navigate' && isBlankPage(params.url)) {
+      if (cdpSessionId || params.frameId && params.frameId !== tabSession.targetInfo?.targetId)
+        throw new Error(`An extension can't send a frame to about:blank. The page around it can, with iframe.src = 'about:blank'.`);
+      return await tabSession.blankPages.open();
+    }
+    const result = await this._sendToExtension('chrome.debugger.sendCommand', [
       { tabId: tabSession.tabId, sessionId: cdpSessionId },
       method,
       params,
     ]);
+    // rechrome
+    if (method === 'Page.getFrameTree' && !cdpSessionId)
+      tabSession.blankPages.arrive(result.frameTree.frame);
+    return result;
+  }
+
+  // rechrome: the next time that a tab gets to a blank page and stays there.
+  nextBlankPage(): Promise<void> {
+    return this._blankPage = new ManualPromise();
   }
 
   // ─── Internals ────────────────────────────────────────────────────────
@@ -195,7 +219,12 @@ export class BrowserModel {
     ]);
     const targetInfo = result?.targetInfo;
     const sessionId = `pw-tab-${this._nextSessionId++}`;
-    const tabSession: TabSession = { tabId, sessionId, targetInfo, childSessions: new Set() };
+    // rechrome
+    const blankPages = new BlankPages(targetInfo?.targetId,
+        (method, params) => this._sendToExtension('chrome.debugger.sendCommand', [{ tabId }, method, params]),
+        (method, params) => this._emit({ sessionId, method, params }),
+        () => this._blankPage.resolve());
+    const tabSession: TabSession = { tabId, sessionId, targetInfo, childSessions: new Set(), blankPages };
     this._tabSessions.set(tabId, tabSession);
     this._emit({
       method: 'Target.attachedToTarget',

@@ -329,7 +329,12 @@ export class Tab extends EventEmitter<TabEventsInterface> {
       else
         url = 'https://' + url;
     }
-    this.context.checkUrlAllowed(url);
+    try {
+      this.context.checkUrlAllowed(url);
+    } catch (e) {
+      await this._leaveStartPage();
+      throw e;
+    }
     await this.navigate(url, options);
     return url;
   }
@@ -356,10 +361,13 @@ export class Tab extends EventEmitter<TabEventsInterface> {
       const mightBeDownload =
         e.message.includes('net::ERR_ABORTED') // chromium
         || e.message.includes('Download is starting'); // firefox + webkit
-      if (!mightBeDownload)
+      if (!mightBeDownload) {
+        await this._leaveStartPage();
         throw e;
+      }
       // on chromium, the download event is fired *after* page.goto rejects, so we wait a lil bit
       const download = await downloadEvent;
+      await this._leaveStartPage();
       if (!download)
         throw e;
       // Make sure other "download" listeners are notified first.
@@ -374,6 +382,13 @@ export class Tab extends EventEmitter<TabEventsInterface> {
 
     // Cap load event to 5 seconds, the page is operational at this point.
     await this.waitForLoadState('load', { timeout: 5000 });
+  }
+
+  // rechrome: a session's tab starts at a page of the extension. It doesn't stay there when the first address is refused or
+  // doesn't answer, or when Chrome shows no page for it, as for a download.
+  private async _leaveStartPage() {
+    if (/^chrome-extension:\/\/\w+\/(connect|session)\.html\?/.test(this.page.url()))
+      await this.page.goto('about:blank', this.navigationTimeoutOptions).catch(() => {});
   }
 
   async consoleMessageCount(): Promise<{ total: number, errors: number, warnings: number }> {
