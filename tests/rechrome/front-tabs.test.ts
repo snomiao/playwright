@@ -8,7 +8,7 @@ import { expect, test } from 'bun:test';
 
 const CONNECT_PAGE = 'chrome-extension://test/connect.html';
 
-type Tab = { id: number; windowId: number; url: string; pendingUrl?: string; active: boolean };
+type Tab = { id: number; windowId: number; url: string; pendingUrl?: string; active: boolean; lastAccessed: number };
 
 class FakeWindows {
   tabs = new Map<number, Tab>();
@@ -16,14 +16,17 @@ class FakeWindows {
   private _listeners: { [name: string]: ((...args: any[]) => void)[] } = {};
 
   constructor() {
-    const event = (name: string) => ({ addListener: (l: any) => (this._listeners[name] ??= []).push(l) });
+    const event = (name: string) => ({
+      addListener: (l: any) => (this._listeners[name] ??= []).push(l),
+      removeListener: (l: any) => this._listeners[name] = this._listeners[name].filter(other => other !== l),
+    });
     (globalThis as any).chrome = {
       runtime: { getURL: (path: string) => `chrome-extension://test/${path}` },
       storage: { session: { get: async (key: string) => structuredClone({ [key]: this.stored[key] }), set: async (values: any) => { Object.assign(this.stored, structuredClone(values)); } } },
       windows: { onRemoved: event('windowRemoved') },
       tabs: {
-        onActivated: event('activated'), onReplaced: event('replaced'),
-        query: async () => [...this.tabs.values()].filter(tab => tab.active).map(tab => ({ ...tab })),
+        onActivated: event('activated'), onReplaced: event('replaced'), onCreated: event('created'),
+        query: async (q: any) => [...this.tabs.values()].filter(tab => Object.keys(q).every(key => (tab as any)[key] === q[key])).map(tab => ({ ...tab })),
         get: async (id: number) => {
           if (!this.tabs.has(id))
             throw new Error(`No tab with id: ${id}.`);
@@ -36,10 +39,23 @@ class FakeWindows {
 
   // As Chrome opens a tab: in front unless told otherwise.
   open(id: number, url = `https://page-${id}.test/`, { windowId = 1, active = true } = {}): this {
-    this.tabs.set(id, { id, windowId, url, active: false });
+    this.tabs.set(id, { id, windowId, url, active: false, lastAccessed: Date.now() });
     if (active)
       this.show(id);
+    this.fire('created', { ...this.tabs.get(id) });
     return this;
+  }
+
+  // As Chrome brings back a window from last time, in the first one that opens: all its tabs at once, none in front.
+  restore(windowId: number, lastAccessed: { [id: number]: number }) {
+    for (const id of Object.keys(lastAccessed).map(Number))
+      this.tabs.set(id, { id, windowId, url: `https://page-${id}.test/`, active: false, lastAccessed: lastAccessed[id] });
+    for (const id of Object.keys(lastAccessed).map(Number))
+      this.fire('created', { ...this.tabs.get(id) });
+  }
+
+  listens(name: string) {
+    return this._listeners[name]?.length ?? 0;
   }
 
   show(id: number) {
@@ -182,6 +198,42 @@ test('a closed tab, or one in another window by now, is not brought back: the on
   expect(await front.before(5)).toBeUndefined();
   await front.giveBack(5);
   expect(browser.front()).toBe(5);
+});
+
+for (const when of ['at once', 'later'] as const) {
+  test(`tabs from last time that Chrome adds to a session's window come to the front (${when})`, async () => {
+    const browser = new FakeWindows();
+    const front = await start();
+    const openedAt = Date.now();
+    browser.open(1, 'https://session.test/', { windowId: 7 });
+    const lastTime = { 2: openedAt - 9_000, 3: openedAt - 5_000, 4: openedAt - 7_000 };
+    if (when === 'at once')
+      browser.restore(7, lastTime);
+    front.giveWay({ id: 1, windowId: 7 }, openedAt);
+    await Bun.sleep(5);
+    if (when === 'later') {
+      // The session's own second tab isn't one of them.
+      browser.open(5, 'https://session.test/two', { windowId: 7, active: false });
+      await Bun.sleep(5);
+      expect(browser.front(7)).toBe(1);
+      browser.restore(7, lastTime);
+      await Bun.sleep(5);
+    }
+    expect(browser.front(7)).toBe(3);
+    expect(browser.listens('created')).toBe(0);
+  });
+}
+
+test('a user who is somewhere else already when their tabs from last time come back stays there', async () => {
+  const browser = new FakeWindows();
+  const front = await start();
+  const openedAt = Date.now();
+  browser.open(1, 'https://session.test/', { windowId: 7 });
+  front.giveWay({ id: 1, windowId: 7 }, openedAt);
+  browser.open(2, 'https://user.test/', { windowId: 7 });
+  browser.restore(7, { 3: openedAt - 5_000 });
+  await Bun.sleep(5);
+  expect(browser.front(7)).toBe(2);
 });
 
 test('a new worker knows what the one before it saw', async () => {

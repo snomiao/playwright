@@ -16,9 +16,9 @@ test('profile recovery retires only same-attempt unclaimed pages and never reloa
   ];
   const event = { addListener() {}, removeListener() {} };
   (globalThis as any).chrome = {
-    runtime: { id: 'test', onMessage: event, onStartup: event, getURL: (p: string) => 'chrome-extension://test' + p, reload: () => reloads++ },
+    runtime: { id: 'test', onMessage: event, onStartup: event, onInstalled: event, getURL: (p: string) => 'chrome-extension://test' + p, reload: () => reloads++ },
     action: { onClicked: event },
-    alarms: { onAlarm: event },
+    alarms: { onAlarm: event, create: async () => {}, clear: async () => {} },
     storage: { local: { get: async () => ({}) }, session: { get: async () => ({}), set: async () => {} } },
     windows: { onRemoved: event },
     tabGroups: { query: async () => [] },

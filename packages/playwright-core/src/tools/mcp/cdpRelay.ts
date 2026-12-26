@@ -52,6 +52,7 @@ import { addressToString } from '../utils/mcp/http';
 import { logUnhandledError } from './log';
 import { ExtensionProtocolV1 } from './cdpRelayV1';
 import { ExtensionProtocolV2 } from './cdpRelayV2';
+import { mayLoadWithoutWindow, mayOpenFirstWindow, offersTabs } from './chromeProfile';
 import * as protocol from './protocol';
 
 import type websocket from 'ws';
@@ -66,6 +67,9 @@ const extensionConnectionTimeout = () => {
   const configured = Number(process.env.PWMCP_TEST_CONNECTION_TIMEOUT);
   return Number.isFinite(configured) && configured > 0 ? configured : 30_000;
 };
+
+// rechrome: how long a session tries to open over the daemon's link to the extension.
+const linkTimeout = () => Number(process.env.PWMCP_TEST_LINK_TIMEOUT) || 20_000;
 
 type CDPCommand = {
   id: number;
@@ -104,6 +108,14 @@ export function sessionEnd(code: number, reason: string): SessionEnd {
   if (code === 1001)
     return { cause: 'extension-gone', detail: 'the extension was reloaded, turned off or its worker stopped' };
   return { cause: 'relay-lost', detail: `the connection to Chrome broke (code ${code}): Chrome quit or crashed` };
+}
+
+// rechrome: `opener` has the daemon open a session over its link, `link` is what the extension needs to know to make one.
+function extensionLink(): { opener?: string, ticket?: string, link?: object } | undefined {
+  try {
+    return JSON.parse(process.env.PLAYWRIGHT_MCP_EXTENSION_LINK!);
+  } catch {
+  }
 }
 
 export class CDPRelayServer implements ExtensionSession {
@@ -163,9 +175,11 @@ export class CDPRelayServer implements ExtensionSession {
 
   async establishExtensionConnection(clientName: string) {
     debugLogger('Establishing extension connection');
+    const isOpen = await this._openOverLink(clientName);
+    this._attempt.record(isOpen ? 'link' : 'launch');
     this._attemptExpires = Date.now() + extensionConnectionTimeout();
-    this._attempt.record('launch');
-    this._openConnectPageInBrowser(clientName);
+    if (!isOpen)
+      this._openConnectPageInBrowser(clientName);
     debugLogger('Waiting for incoming extension connection');
     const timeout = extensionConnectionTimeout();
     let established = false;
@@ -191,6 +205,7 @@ export class CDPRelayServer implements ExtensionSession {
       ]);
       established = true;
       this._attempt.record('initialized');
+      this._offerLink();
     } catch (error) {
       this._attempt.record('timeout');
       throw error;
@@ -200,7 +215,79 @@ export class CDPRelayServer implements ExtensionSession {
     debugLogger('Extension connection established');
   }
 
-  private _openConnectPageInBrowser(clientName: string, recoveryAttempt = false) {
+  // rechrome: the rech daemon may have a standing link to the extension. Over it, the extension connects here without
+  // the connect page. Starting Chrome with that one's address would bring Chrome to the front.
+  private async _openOverLink(clientName: string): Promise<boolean> {
+    const { opener, ticket } = extensionLink() ?? {};
+    if (!opener || this._protocolVersion < 2)
+      return false;
+    const url = this._connectPageUrl(clientName);
+    url.searchParams.delete('token');
+    const userDataDir = this._userDataDir() ?? defaultChromeUserDataDir();
+    const directory = process.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY;
+    // Where the connect page would open. The daemon uses the link only if the extension runs there.
+    const folder = directory && path.join(userDataDir, directory);
+    // If it takes longer, the connect page still has time to connect before the client gives up.
+    const signal = AbortSignal.timeout(linkTimeout());
+    const ask = async (more: { started?: boolean, firstWindow?: boolean, usersWindow?: boolean } = {}): Promise<{ opened?: boolean, closed?: boolean, windowless?: boolean, start?: boolean }> => {
+      const response = await fetch(opener, { method: 'POST', headers: { authorization: `Bearer ${ticket}` }, body: JSON.stringify({ url: url.href, folder, ...more }), signal });
+      return await response.json();
+    };
+    // The profile had a link, but may not be open. Chrome loads it without showing anything, and the extension starts with
+    // it. In a profile that is open, this does nothing.
+    const load = async () => {
+      this._attempt.record('silent-launch');
+      this._startChrome('--no-startup-window');
+      return await ask({ started: true });
+    };
+    // After a crash, Chrome offers to restore the tabs in the first window that it opens itself. That one is the user's, as
+    // from Chrome's icon: it stays when the session ends, and with it the offer. The session's tab comes behind it. Each
+    // start of this kind opens another window, so the daemon lets only one of the sessions do it that come back at once.
+    const openUsersWindow = async () => {
+      let answer = await ask({ usersWindow: true });
+      if (answer.start) {
+        this._attempt.record('plain-launch');
+        this._startChrome();
+      }
+      while (!answer.opened) {
+        // Without the extension, the connect page comes next. By then, the user's window has to be there.
+        await new Promise(resolve => setTimeout(resolve, 1_000));
+        answer = await ask({ started: true });
+        if (!answer.windowless)
+          break;
+      }
+      return answer;
+    };
+    const open = async () => {
+      try {
+        let answer = await ask();
+        if (!answer.closed && !answer.windowless)
+          return answer.opened === true;
+        if (answer.closed && mayLoadWithoutWindow(userDataDir, directory))
+          answer = await load();
+        if (answer.windowless && mayOpenFirstWindow(userDataDir, directory))
+          answer = await ask({ firstWindow: true });
+        if (!answer.opened && offersTabs(userDataDir, directory))
+          answer = await openUsersWindow();
+        return answer.opened === true;
+      } catch (error) {
+        debugLogger('No link to the extension:', error);
+        return false;
+      }
+    };
+    // On a busy computer the answer can take longer than the connection itself.
+    return await Promise.race([open(), this._extensionConnectionPromise.then(() => true)]);
+  }
+
+  // From then on the extension connects to the daemon by itself. It refuses when the user only allowed this
+  // session, and an older one doesn't know the command.
+  private _offerLink(): void {
+    const { link } = extensionLink() ?? {};
+    if (link)
+      this._extensionConnection?.send('rechrome.link', [link]).catch(error => debugLogger('The extension takes no link:', error));
+  }
+
+  private _connectPageUrl(clientName: string, recoveryAttempt = false): URL {
     const mcpRelayEndpoint = `${this._wsHost}${this._extensionPath}`;
     const url = new URL(`chrome-extension://${playwrightExtensionId}/connect.html`);
     url.searchParams.set('mcpRelayUrl', mcpRelayEndpoint);
@@ -226,10 +313,23 @@ export class CDPRelayServer implements ExtensionSession {
     // rechrome: which rech session this is, for the extension's list of tabs. JSON, not read here.
     if (process.env.PLAYWRIGHT_MCP_EXTENSION_SESSION)
       url.searchParams.set('rech', process.env.PLAYWRIGHT_MCP_EXTENSION_SESSION);
+    return url;
+  }
+
+  private _openConnectPageInBrowser(clientName: string, recoveryAttempt = false) {
     // Recovery is coordinated by the profile's worker. A stalled client must
     // never reload the extension and disconnect unrelated live clients.
-    const href = url.toString();
+    this._startChrome(this._connectPageUrl(clientName, recoveryAttempt).toString());
+  }
 
+  private _userDataDir(): string | undefined {
+    return process.env.PWTEST_EXTENSION_USER_DATA_DIR
+        || process.env.PLAYWRIGHT_MCP_USER_DATA_DIR
+        || (process.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY ? defaultChromeUserDataDir() : undefined);
+  }
+
+  // Starts Chrome in the session's profile, or tells the one that runs already.
+  private _startChrome(arg?: string) {
     // Managed profiles rely on a command-line-loaded bridge on every launch.
     // Branded Chrome rejects --load-extension, so use our Chromium distribution.
     const loadExtension = process.env.PLAYWRIGHT_MCP_LOAD_EXTENSION;
@@ -246,9 +346,7 @@ export class CDPRelayServer implements ExtensionSession {
 
     const profileDirectory = process.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY;
     const args: string[] = [];
-    const userDataDir = process.env.PWTEST_EXTENSION_USER_DATA_DIR
-        || process.env.PLAYWRIGHT_MCP_USER_DATA_DIR
-        || (profileDirectory ? defaultChromeUserDataDir() : undefined);
+    const userDataDir = this._userDataDir();
     if (userDataDir)
       args.push(`--user-data-dir=${userDataDir}`);
     if (profileDirectory)
@@ -259,7 +357,8 @@ export class CDPRelayServer implements ExtensionSession {
     }
     if (os.platform() === 'linux' && channel === 'chromium')
       args.push('--no-sandbox');
-    args.push(href);
+    if (arg)
+      args.push(arg);
     const launcher = spawn(executablePath, args, {
       windowsHide: true,
       detached: true,

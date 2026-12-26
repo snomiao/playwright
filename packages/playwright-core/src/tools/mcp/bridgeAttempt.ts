@@ -22,8 +22,8 @@ import { randomUUID } from 'crypto';
 
 import type { SessionEnd } from './cdpRelay';
 
-type Phase = 'launch' | 'recovery-page' | 'ws-accepted' | 'initialized' | 'timeout' | 'closed' | 'launch-failed';
-const phases = new Set<Phase>(['launch', 'recovery-page', 'ws-accepted', 'initialized', 'timeout', 'closed', 'launch-failed']);
+type Phase = 'link' | 'silent-launch' | 'plain-launch' | 'launch' | 'recovery-page' | 'ws-accepted' | 'initialized' | 'timeout' | 'closed' | 'launch-failed';
+const phases = new Set<Phase>(['link', 'silent-launch', 'plain-launch', 'launch', 'recovery-page', 'ws-accepted', 'initialized', 'timeout', 'closed', 'launch-failed']);
 
 // Separate from raw stderr: this format accepts no URLs, tokens, names or error text.
 export class BridgeAttempt {

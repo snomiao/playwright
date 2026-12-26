@@ -35,6 +35,10 @@ export default defineConfig({
         {
           src: '../../manifest.json',
           dest: '.'
+        },
+        {
+          src: 'session.html',
+          dest: '.'
         }
       ]
     })

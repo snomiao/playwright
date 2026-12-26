@@ -15,7 +15,8 @@
  * limitations under the License.
  */
 
-import { RelayConnection, debugLog } from './relayConnection';
+import { RelayConnection, answerInTime, debugLog } from './relayConnection';
+import { workerVersion } from './version';
 
 import type { CloseReport, OwnedTabs, RechSession, TabPolicy } from './ownedTabs';
 import type { FrontTabs } from './frontTabs';
@@ -55,13 +56,13 @@ function groupTitle(clientName: string | undefined, seedUrl: string | undefined)
 
 // Ungroups Playwright groups (identified by color) left behind by a prior service
 // worker. Note: a user's own green tab groups would also be ungrouped on SW restart.
-// rechrome: the tabs of recorded sessions stay in their groups.
-export async function cleanupStalePlaywrightGroups(ownedTabs: OwnedTabs): Promise<void> {
+// rechrome: the tabs of recorded sessions stay in their groups, and so do those that a client has.
+export async function cleanupStalePlaywrightGroups(ownedTabs: OwnedTabs, isConnected: (tabId: number) => boolean): Promise<void> {
   try {
     await ownedTabs.ready;
     const groups = await chrome.tabGroups.query({ color: PLAYWRIGHT_GROUP_COLOR });
     const tabsPerGroup = await Promise.all(groups.map(g => chrome.tabs.query({ groupId: g.id })));
-    const tabIds = tabsPerGroup.flat().map(t => t.id).filter((id): id is number => id !== undefined && !ownedTabs.has(id));
+    const tabIds = tabsPerGroup.flat().map(t => t.id).filter((id): id is number => id !== undefined && !ownedTabs.has(id) && !isConnected(id));
     if (tabIds.length)
       await chrome.tabs.ungroup(tabIds);
   } catch (error: any) {
@@ -87,6 +88,8 @@ export type GroupOptions = {
   tookBack?: boolean;
   // Set when the session works in the background: the user then keeps the tab they have in front.
   frontTabs?: FrontTabs;
+  // Set when the client may leave a link to its daemon.
+  takeLink?: (link: unknown) => Promise<void>;
 };
 export type EndTabsParams = { keep?: boolean; skipVisible?: boolean; policy?: TabPolicy };
 export type EndTabsReport = CloseReport & {
@@ -138,22 +141,27 @@ export class ConnectedTabGroup {
     }
     if (this.owner || _options.frontTabs)
       chrome.webNavigation.onCreatedNavigationTarget.addListener(this._onPageOpenedTabListener);
+    this._connection.oncommand = (method, params) => this._onCommand(method, params);
     if (!this.owner) {
       this._connection.didInitialize();
       return;
     }
-    this._connection.oncommand = (method, params) => this._onCommand(method, params);
     this._connection.didInitialize([{
-      version: chrome.runtime.getManifest().version,
+      version: workerVersion(),
       graceMs: this.owner.session.graceMs,
       tookBack: _options.tookBack ? selectedTabs.length : 0,
     }]);
   }
 
-  private async _onCommand(method: string, params: EndTabsParams): Promise<EndTabsReport> {
-    if (method !== 'rechrome.endTabs' || !this.owner)
-      throw new Error(`Unknown method: ${method}`);
-    const { tabs, session } = this.owner;
+  private async _onCommand(method: string, params: any): Promise<EndTabsReport | void> {
+    if (method === 'rechrome.link' && this._options.takeLink)
+      return await this._options.takeLink(params);
+    if (method === 'rechrome.endTabs' && this.owner)
+      return await this._endTabs(this.owner, params);
+    throw new Error(`Unknown method: ${method}`);
+  }
+
+  private async _endTabs({ tabs, session }: GroupOwner, params: EndTabsParams): Promise<EndTabsReport> {
     const tabIds = tabs.ofSession(session.session);
     const yours = [...this._groupTabIds].filter(tabId => !tabs.has(tabId)).length;
     if (params.keep) {
@@ -164,13 +172,13 @@ export class ConnectedTabGroup {
     }
     this._connection.keepOpen = true;
     try {
-      const report = await tabs.close(tabIds, {
+      const report = await answerInTime<CloseReport>(this._connection, beforeTheLast => tabs.close(tabIds, {
         attached: tabId => this._connection.attachedTabs.has(tabId),
         policy: params.policy,
         skipVisible: params.skipVisible,
         // The connection may end before this is done, and the session may open again and take back what is left.
         check: tab => this._closed && !tabs.isWaiting(tab.id!) ? 'theirs' : undefined,
-      });
+      }, beforeTheLast));
       return { ...report, yours, kept: 0 };
     } finally {
       this._connection.keepOpen = false;

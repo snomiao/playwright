@@ -26,6 +26,8 @@ export const AuthTokenSection: React.FC<{}> = ({}) => {
     const newToken = generateAuthToken();
     localStorage.setItem('auth-token', newToken);
     setAuthToken(newToken);
+    // rechrome: the old token also gave the daemon its link. An older worker doesn't know this message.
+    chrome.runtime.sendMessage({ type: 'tokenChanged' }).catch(() => {});
   }, []);
 
   return (
