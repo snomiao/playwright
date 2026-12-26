@@ -26,9 +26,9 @@ import type { DownloadStart } from './relayConnection';
 
 const PLAYWRIGHT_GROUP_TITLE = 'pw';
 const PLAYWRIGHT_GROUP_COLOR = 'green';
-// Tab group titles are space-constrained; keep them to 7 chars, no marker prefix.
+// Long enough for the name of a session, which tells it from the others. rechrome cuts at the same length.
 // Playwright groups are identified by their green color for stale-group cleanup.
-const MAX_GROUP_TITLE_LEN = 7;
+const MAX_GROUP_TITLE_LEN = 24;
 const NON_DEBUGGABLE_SCHEMES = ['chrome:', 'edge:', 'devtools:'];
 const CONNECTED_BADGE = { text: '✓', color: '#4CAF50', title: 'Connected to Playwright client' };
 
