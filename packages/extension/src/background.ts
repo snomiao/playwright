@@ -241,9 +241,11 @@ export class PlaywrightExtension {
         return;
       }
 
+      if (session?.project)
+        await this._ownedTabs.ready;
       const relayUrl = new URL(connectUrl || 'about:blank').searchParams.get('mcpRelayUrl') ?? '';
       const back = session && !pickedByUser ? await this._takeBack(session, relayUrl) : [];
-      const waitingGroup = await ConnectedTabGroup.waitingFor(back, this._ownedTabs);
+      const waitingGroup = await ConnectedTabGroup.waitingFor(back, this._ownedTabs, session);
       const first = await this._startSession(connection, { tabs: back.length ? back : [tab], tookBack: !!back.length, waitingGroup, relayUrl, clientName, session, background: inBackground, pickedByUser, takeLink })
           .catch(async error => {
             // Nobody waits for this page any more.
@@ -289,7 +291,7 @@ export class PlaywrightExtension {
       // A relay takes one connection only, and without one it goes on to open the connect page. So the tabs come
       // first: a new one may fail to open.
       const back = session ? await this._takeBack(session, relayUrl, again) : [];
-      const waitingGroup = await ConnectedTabGroup.waitingFor(back, this._ownedTabs);
+      const waitingGroup = await ConnectedTabGroup.waitingFor(back, this._ownedTabs, session);
       await Promise.all(waitingGroup?.theirs.map(tab => detachFormerWorker(tab.id!)) ?? []);
       if (!back.length) {
         if (again) {
@@ -401,6 +403,12 @@ export class PlaywrightExtension {
       if (tookBack)
         this._waitAgain(session, tabs);
       throw new Error('The client went away');
+    }
+    // Two debuggers on one tab don't work, and it wouldn't be clear whose it is.
+    if (pickedByUser && session?.project && this._ownedTabs.isTaken(tabs[0].id)) {
+      const reason = 'Another session is using this tab';
+      connection.close(reason);
+      throw new Error(reason);
     }
     // The same session may have been opened twice at once.
     if (session && !pickedByUser)

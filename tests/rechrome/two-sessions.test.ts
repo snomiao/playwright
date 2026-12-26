@@ -74,6 +74,7 @@ async function setUp() {
   const users = new Set<number>();
   const tabs: any = {
     has: (id: number) => list.has(id),
+    driverOf: (id: number) => list.get(id),
     add: (id: number, { session }: any) => { users.delete(id); list.set(id, session); },
     keep: (id: number) => { list.delete(id); users.add(id); },
     setGroup() {}, lost: async () => {},
