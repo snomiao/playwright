@@ -35,6 +35,65 @@ test('go-forward', async ({ cli, server }) => {
 - Page Title: Title`);
 });
 
+test('reload with alert during load', async ({ cli, server }) => {
+  server.setContent('/', `<title>Title</title>`, 'text/html');
+  await cli('open', server.PREFIX);
+  server.setContent('/', `<title>Title</title><script>alert('MyAlert')</script><button>Button</button>`, 'text/html');
+  const { output } = await cli('reload');
+  expect(output).toContain('["alert" dialog with message "MyAlert"]: can be handled by dialog-accept or dialog-dismiss');
+  await cli('dialog-accept');
+  const { inlineSnapshot } = await cli('snapshot');
+  expect(inlineSnapshot).toContain('button "Button"');
+});
+
+test('go-back with dialog during navigation', async ({ cli, server }) => {
+  server.setContent('/page1', `<title>Page 1</title><button>Button 1</button>`, 'text/html');
+  server.setContent('/page2', `<title>Page 2</title><button id="btn">Click me</button><script>
+    window.addEventListener('beforeunload', (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+    });
+  </script>`, 'text/html');
+
+  await cli('open', server.PREFIX + '/page1');
+  await cli('goto', server.PREFIX + '/page2');
+  await cli('click', 'e2');
+  const { output } = await cli('go-back');
+  expect(output).toMatch(/\["beforeunload" dialog.*\]: can be handled by dialog-accept or dialog-dismiss/);
+  await cli('dialog-accept');
+  const { inlineSnapshot } = await cli('snapshot');
+  expect(inlineSnapshot).toContain('button "Button 1"');
+});
+
+test('go-forward with dialog during navigation', async ({ cli, server }) => {
+  server.setContent('/page1', `<title>Page 1</title><button id="btn1" onclick="window.addEventListener('beforeunload', (e) => {
+    e.preventDefault();
+    e.returnValue = '';
+  })">Button 1</button>`, 'text/html');
+  server.setContent('/page2', `<title>Page 2</title><button id="btn2">Button 2</button>`, 'text/html');
+
+  await cli('open', server.PREFIX + '/page1');
+  await cli('goto', server.PREFIX + '/page2');
+  await cli('go-back');
+  await cli('click', 'button');
+  const { output } = await cli('go-forward');
+  expect(output).toMatch(/\["beforeunload" dialog.*\]: can be handled by dialog-accept or dialog-dismiss/);
+  await cli('dialog-accept');
+  const { inlineSnapshot } = await cli('snapshot');
+  expect(inlineSnapshot).toContain('button "Button 2"');
+});
+
+// rechrome
+for (const [what, html] of [['a file chooser', '<input type=file>'], ['a dialog', `<button onclick="alert('MyAlert')">Button</button>`]]) {
+  test(`goto leaves a page with ${what} open`, async ({ cli, server }) => {
+    server.setContent('/', html, 'text/html');
+    await cli('open', server.PREFIX);
+    expect((await cli('click', 'e2')).output).toContain('### Modal state');
+    expect((await cli('goto', server.HELLO_WORLD)).output).toContain(`- Page URL: ${server.HELLO_WORLD}`);
+    expect((await cli('tab-list')).output).toContain(server.HELLO_WORLD);
+  });
+}
+
 test('open without url opens about:blank', async ({ cli }) => {
   const { output } = await cli('open');
   expect(output).toContain('- Page URL: about:blank');

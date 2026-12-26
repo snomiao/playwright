@@ -472,6 +472,19 @@ test('a ref outlives a moment in which its element is busy', async ({ cli, serve
   expect((await cli('click', save)).output).toContain('its element is hidden or has another role now');
 });
 
+test('a busy tab holds up no command for another one', async ({ cli, server }) => {
+  server.setContent('/', '<title>Busy</title>', 'text/html');
+  await cli('open', server.PREFIX);
+  // The answer to this command has the title, too.
+  const start = Date.now();
+  await cli('eval', `() => { setTimeout(() => { for (const end = Date.now() + 20_000; Date.now() < end;); }); }`, '--wait=none');
+  await cli('tab-new', server.CROSS_PROCESS_PREFIX + '/empty.html');
+  // Its title is the one that it had before.
+  expect((await cli('tab-list')).output).toContain(`- 0: [Busy](${server.PREFIX}/)`);
+  expect((await cli('eval', '() => 1 + 1')).output).toContain('2');
+  expect(Date.now() - start).toBeLessThan(17_000);
+});
+
 test('what a field holds is not in the error about it', async ({ cli, server }) => {
   server.setContent('/', `<input type="password" aria-label="Password" value="hunter2">`, 'text/html');
   const { snapshot } = await cli('open', server.PREFIX);

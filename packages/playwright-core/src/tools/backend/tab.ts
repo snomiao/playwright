@@ -20,6 +20,7 @@ import { asLocator } from '@isomorphic/locatorGenerators';
 import { locatorOrSelectorAsSelector } from '@isomorphic/locatorParser';
 import { ManualPromise } from '@isomorphic/manualPromise';
 import { monotonicTime } from '@isomorphic/time';
+import { raceAgainstDeadline } from '@isomorphic/timeoutRunner';
 import { eventsHelper } from '@utils/eventsHelper';
 import { disposeAll } from '@isomorphic/disposable';
 import { newCommand, selectorFor } from './ariaRefs';
@@ -292,7 +293,12 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     let consoleCounts = { total: 0, errors: 0, warnings: 0 };
     if (!this.crashed) {
       await this._raceAgainstModalStates(async () => {
-        title = await this.page.title();
+        // rechrome: every answer has the titles of all tabs, and a busy page can't say its own.
+        const answer = await raceAgainstDeadline(() => this.page.title(), monotonicTime() + (this.isCurrentTab() ? 5000 : 1000));
+        if (!answer.timedOut)
+          title = answer.result;
+        else if (this._lastHeader.url === this.page.url())
+          title = this._lastHeader.title;
       });
       consoleCounts = await this.consoleMessageCount();
     }
@@ -353,8 +359,18 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     const timeoutOptions = options?.timeout !== undefined ? { timeout: options.timeout } : this.navigationTimeoutOptions;
 
     const { promise: downloadEvent, abort: abortDownloadEvent } = eventWaiter<playwright.Download>(this.page, 'download', 3000);
+    let modalStates: ModalState[];
     try {
-      await this.page.goto(url, { waitUntil, ...timeoutOptions });
+      const go = async () => {
+        await this.page.goto(url, { waitUntil, ...timeoutOptions });
+      };
+      // A dialog or file chooser that is open already keeps nobody from leaving the page.
+      if (this.modalStates().length) {
+        await go();
+        modalStates = [];
+      } else {
+        modalStates = await this._raceAgainstModalStates(go);
+      }
       abortDownloadEvent();
     } catch (_e: unknown) {
       const e = _e as Error;
@@ -375,6 +391,9 @@ export class Tab extends EventEmitter<TabEventsInterface> {
       return;
     }
 
+    if (modalStates.length)
+      return;
+
     // For the fast/no-wait modes we deliberately do NOT block on `load` — the caller
     // asked to return as soon as the navigation committed.
     if (requested === 'none' || requested === 'commit')
@@ -389,6 +408,31 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   private async _leaveStartPage() {
     if (/^chrome-extension:\/\/\w+\/(connect|session)\.html\?/.test(this.page.url()))
       await this.page.goto('about:blank', this.navigationTimeoutOptions).catch(() => {});
+  }
+
+  async reload() {
+    await this._initializedPromise;
+    await this._raceAgainstModalStates(async () => {
+      await this.page.reload(this.navigationTimeoutOptions);
+    });
+  }
+
+  async goBack() {
+    await this._goInHistory(options => this.page.goBack(options));
+  }
+
+  async goForward() {
+    await this._goInHistory(options => this.page.goForward(options));
+  }
+
+  // rechrome: with 'commit', as upstream has it, a page that Chrome has to load again would still be empty in the snapshot.
+  private async _goInHistory(go: (options: { waitUntil: 'domcontentloaded', timeout?: number }) => Promise<unknown>) {
+    await this._initializedPromise;
+    const modalStates = await this._raceAgainstModalStates(async () => {
+      await go({ waitUntil: 'domcontentloaded', ...this.navigationTimeoutOptions });
+    });
+    if (!modalStates.length)
+      await this.waitForLoadState('load', { timeout: 5000 });
   }
 
   async consoleMessageCount(): Promise<{ total: number, errors: number, warnings: number }> {
@@ -481,13 +525,11 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     const listener = (modalState: ModalState) => promise.resolve([modalState]);
     this.once(TabEvents.modalState, listener);
 
-    return await Promise.race([
-      action().then(() => {
-        this.off(TabEvents.modalState, listener);
-        return [];
-      }),
-      promise,
-    ]);
+    try {
+      return await Promise.race([action().then(() => []), promise]);
+    } finally {
+      this.off(TabEvents.modalState, listener);
+    }
   }
 
   // rechrome: with `wait: 'none'`, without waiting for what the callback set off.

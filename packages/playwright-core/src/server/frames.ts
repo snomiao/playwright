@@ -214,9 +214,11 @@ export class FrameManager {
     frame._setPendingDocument({ documentId, request });
   }
 
-  frameCommittedNewDocumentNavigation(frameId: string, url: string, name: string, documentId: string, initial: boolean) {
+  // rechrome: with `hasFrames`, its frames are there already.
+  frameCommittedNewDocumentNavigation(frameId: string, url: string, name: string, documentId: string, initial: boolean, hasFrames = false) {
     const frame = this._frames.get(frameId)!;
-    this.removeChildFramesRecursively(frame);
+    if (!hasFrames)
+      this.removeChildFramesRecursively(frame);
     this._clearWebSockets(frame);
     frame._url = url;
     frame._name = name;
