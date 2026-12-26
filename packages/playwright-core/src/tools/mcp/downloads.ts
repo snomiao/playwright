@@ -36,18 +36,35 @@ export class Downloads {
   // Where Playwright looks for them.
   folder: string | undefined;
   emit: SendToCDPClient | undefined;
+  // Those that Chrome is still loading, and those that are being copied.
+  private _loading = new Set<string>();
+  private _copying = 0;
 
   constructor(private readonly _mainFrameOf: (tabId: number) => string | undefined, private readonly _openMs = OPEN_MS) {
   }
 
   onStart({ tabId, frameId = this._mainFrameOf(tabId), guid, url, suggestedFilename }: { tabId: number, frameId?: string, guid: string, url: string, suggestedFilename: string }): void {
+    this._loading.add(guid);
     this.emit?.({ method: 'Browser.downloadWillBegin', params: { frameId, guid, url, suggestedFilename } });
   }
 
   async onEnd({ guid, path: file, error }: { guid: string, path?: string, error?: string }): Promise<void> {
-    if (file && this.folder)
-      error = await this._copy(file, path.join(this.folder, guid));
+    this._loading.delete(guid);
+    if (file && this.folder) {
+      ++this._copying;
+      error = await this._copy(file, path.join(this.folder, guid)).finally(() => --this._copying);
+    }
     this.emit?.({ method: 'Browser.downloadProgress', params: { guid, state: error ? 'canceled' : 'completed', error } });
+  }
+
+  get isBusy(): boolean {
+    return this._loading.size + this._copying > 0;
+  }
+
+  // Chrome goes on with them, but nobody says when they are there.
+  onExtensionAway(): void {
+    for (const guid of this._loading)
+      void this.onEnd({ guid, error: 'the extension was reloaded meanwhile. The file is in Chrome\'s own download folder once it is complete' });
   }
 
   private async _copy(from: string, to: string): Promise<string | undefined> {

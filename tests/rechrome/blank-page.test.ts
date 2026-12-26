@@ -251,7 +251,18 @@ test('the extension\'s own blank page, however the tab came there, gives way to 
   }
 });
 
-// `rech close` with keep-last: the extension has sent the tab there, and answers before it has arrived.
+test('a blank page keeps its name over a reload of the extension', async () => {
+  const tab = await tabAt();
+  await tab.goto('about:blank');
+  expect(tab.heard).toContainEqual(navigated('L1', 'about:blank'));
+  tab.model.onExtensionAway();
+  tab.model.onTabCreated({ id: 1 } as any);
+  await tab.model.enableAutoAttach();
+  expect(await tab.model.sendCommand('pw-tab-2', 'Page.getFrameTree', undefined)).toEqual({ frameTree: { frame: { id: MAIN, loaderId: 'L1', url: 'about:blank' } } });
+});
+
+// `rech close` with keep-last: the extension has sent the tab there, and answers before it has arrived. Or, since 0.2.8, a new
+// tab has taken its place.
 test('the tab that a session leaves blank gets there before the session goes', async () => {
   const server = http.createServer();
   await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
@@ -266,7 +277,9 @@ test('the tab that a session leaves blank gets there before the session goes', a
     const extension = await connect(relay.extensionEndpoint(), async ({ id, method, params }) => {
       if (method !== 'rechrome.endTabs')
         return extension({ id, result: await tab.run(method, params) });
-      const [{ blanked, isLate, isLost }] = params;
+      const [{ blanked, isLate, isLost, isGone }] = params;
+      if (isGone)
+        return extension({ id, result: { blanked } }), extension({ method: 'chrome.tabs.onRemoved', params: [1, {}] });
       if (isLate) {
         tab.say(context(tab.page.id, tab.page.origin, true)); // the page that it still has
         setTimeout(() => tab.show('about:blank', EXTENSION), 50);
@@ -287,10 +300,10 @@ test('the tab that a session leaves blank gets there before the session goes', a
     await tab.show('about:blank', '://');
     await tab.show('https://a.test/', 'https://a.test');
     // It gets there after the answer, before it, or not at all.
-    for (const how of [{ blanked: true, isLate: true }, { blanked: true }, { blanked: false }]) {
+    for (const how of [{ blanked: true, isLate: true }, { blanked: true }, { blanked: false }, { blanked: true, isGone: true }]) {
       const start = Date.now();
       expect(await relay.endTabs(how)).toEqual({ blanked: how.blanked });
-      expect(tab.page).toMatchObject(how.blanked ? { url: 'about:blank', origin: '://' } : {});
+      expect(tab.page).toMatchObject(how.blanked && !how.isGone ? { url: 'about:blank', origin: '://' } : {});
       expect(Date.now() - start).toBeLessThan(2_000);
       await tab.show('https://a.test/', 'https://a.test');
     }

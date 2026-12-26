@@ -18,12 +18,14 @@
 import { RelayConnection, answerInTime, debugLog } from './relayConnection';
 import { PendingConnections, openRelayConnection } from './pendingConnection';
 import { ConnectedTabGroup, cleanupStalePlaywrightGroups, isNonDebuggableUrl } from './connectedTabGroup';
-import { OwnedTabs, rechParams, startPage } from './ownedTabs';
+import { OwnedTabs, detachFormerWorker, rechParams, startPage } from './ownedTabs';
 import { Downloads } from './downloads';
 import { FrontTabs } from './frontTabs';
 import { DaemonLinks } from './daemonLink';
 import { workerVersion } from './version';
 
+import type { WaitingGroup } from './connectedTabGroup';
+import type { OpenAnswer, OpenOptions } from './daemonLink';
 import type { RechSession } from './ownedTabs';
 
 type PageMessage = {
@@ -62,6 +64,9 @@ type SessionStart = {
   // `tookBack`: the session had them before.
   tabs: TabWithId[];
   tookBack: boolean;
+  waitingGroup?: WaitingGroup;
+  // Its client was there all the time, and shows nothing new.
+  again?: boolean;
   relayUrl: string;
   clientName?: string;
   session?: RechSession;
@@ -105,7 +110,7 @@ export class PlaywrightExtension {
   // notes that there are none.
   private _lastClosed = { at: 0, pinned: false };
   // rechrome: the daemon opens sessions over these, without the connect page.
-  private _daemonLinks = new DaemonLinks((connectUrl, firstWindow) => this._openForDaemon(connectUrl, firstWindow), sessions => this._inTheWay(sessions), () => this._pendingConnections.findGone());
+  private _daemonLinks = new DaemonLinks((connectUrl, options) => this._openForDaemon(connectUrl, options), sessions => this._inTheWay(sessions), () => this._getReadyToReload());
   private _tokenChanges = 0;
   // rechrome: the connections of `rech session leftovers`.
   private _listing = new Set<RelayConnection>();
@@ -138,7 +143,8 @@ export class PlaywrightExtension {
     switch (message.type) {
       case 'connectionRequested':
         (async () => {
-          if (message.recoveryAttempt) await this._retireSupersededPages(sender);
+          if (message.recoveryAttempt)
+            await this._retireSupersededPages(sender);
           await this._pendingConnections.create(sender.tab!.id!, message.mcpRelayUrl, message.protocolVersion);
         })().finally(() => this._loading.delete(sender.tab!.id!)).then(
             () => sendResponse({ success: true }),
@@ -193,15 +199,19 @@ export class PlaywrightExtension {
     const attempt = current.searchParams.get('attempt');
     const relay = current.searchParams.get('mcpRelayUrl');
     if (current.protocol !== 'chrome-extension:' || current.host !== chrome.runtime.id || current.pathname !== '/connect.html'
-        || !/^[0-9a-f-]{36}$/.test(attempt || '') || !relay) return;
+        || !/^[0-9a-f-]{36}$/.test(attempt || '') || !relay)
+      return;
     const tabs = await chrome.tabs.query({});
     await Promise.all(tabs.map(async tab => {
-      if (tab.id === undefined || tab.id === sender.tab?.id || this._isConnected(tab.id) || !tab.url) return;
+      if (tab.id === undefined || tab.id === sender.tab?.id || this._isConnected(tab.id) || !tab.url)
+        return;
       const other = new URL(tab.url);
       if (other.protocol !== current.protocol || other.host !== current.host || other.pathname !== current.pathname
-          || other.searchParams.get('attempt') !== attempt || other.searchParams.get('mcpRelayUrl') !== relay) return;
+          || other.searchParams.get('attempt') !== attempt || other.searchParams.get('mcpRelayUrl') !== relay)
+        return;
       const latest = await chrome.tabs.get(tab.id).catch(() => undefined);
-      if (latest?.url === tab.url) await chrome.tabs.remove(tab.id).catch(() => {});
+      if (latest?.url === tab.url)
+        await chrome.tabs.remove(tab.id).catch(() => {});
     }));
   }
 
@@ -233,7 +243,8 @@ export class PlaywrightExtension {
 
       const relayUrl = new URL(connectUrl || 'about:blank').searchParams.get('mcpRelayUrl') ?? '';
       const back = session && !pickedByUser ? await this._takeBack(session, relayUrl) : [];
-      const first = await this._startSession(connection, { tabs: back.length ? back : [tab], tookBack: !!back.length, relayUrl, clientName, session, background: inBackground, pickedByUser, takeLink })
+      const waitingGroup = await ConnectedTabGroup.waitingFor(back, this._ownedTabs);
+      const first = await this._startSession(connection, { tabs: back.length ? back : [tab], tookBack: !!back.length, waitingGroup, relayUrl, clientName, session, background: inBackground, pickedByUser, takeLink })
           .catch(async error => {
             // Nobody waits for this page any more.
             if (connection.closed && session && !pickedByUser)
@@ -255,7 +266,7 @@ export class PlaywrightExtension {
   // rechrome: starts the session that the connect page with this address would start, without that page. Only a
   // daemon that got its key through the connect page can ask for this. If the session needs a window and the profile
   // has none, nothing happens, unless this may open the first one.
-  private async _openForDaemon(connectUrl: string, firstWindow: boolean): Promise<{ windowless?: boolean }> {
+  private async _openForDaemon(connectUrl: string, { firstWindow, again }: OpenOptions): Promise<OpenAnswer> {
     const params = new URL(connectUrl).searchParams;
     const { session, task, background } = rechParams(connectUrl);
     const takeLink = this._linkTaker();
@@ -277,8 +288,16 @@ export class PlaywrightExtension {
 
       // A relay takes one connection only, and without one it goes on to open the connect page. So the tabs come
       // first: a new one may fail to open.
-      const back = session ? await this._takeBack(session, relayUrl) : [];
+      const back = session ? await this._takeBack(session, relayUrl, again) : [];
+      const waitingGroup = await ConnectedTabGroup.waitingFor(back, this._ownedTabs);
+      await Promise.all(waitingGroup?.theirs.map(tab => detachFormerWorker(tab.id!)) ?? []);
       if (!back.length) {
+        if (again) {
+          // The relay may have asked before and not waited for the answer. "No tabs" would end the session.
+          if (this._ownedTabs.ofSession(session!.session).some(tabId => !this._ownedTabs.isWaiting(tabId)))
+            throw new Error('An earlier connection is just taking the tabs');
+          return { noTabs: true };
+        }
         opened = await this._openTab(!background, firstWindow);
         if (!opened)
           return { windowless: true };
@@ -288,7 +307,7 @@ export class PlaywrightExtension {
         this._waitAgain(session, back);
         throw error;
       });
-      await this._startSession(connection, { tabs: opened ? [opened] : back, tookBack: !opened, relayUrl, clientName, session, background, takeLink });
+      await this._startSession(connection, { tabs: opened ? [opened] : back, tookBack: !opened, waitingGroup, again, relayUrl, clientName, session, background, takeLink });
       return {};
     } catch (error: any) {
       debugLog('Failed to open a session for the daemon:', error.message);
@@ -335,8 +354,19 @@ export class PlaywrightExtension {
     const isLoading = [...this._loading.values()].some(openedAt => Date.now() - openedAt < 30_000);
     if (isLoading || this._connecting.size || this._comingBack.size || this._pendingConnections.isWaiting)
       return 'A session is just starting';
-    const isKnown = (group: ConnectedTabGroup) => !!group.owner && sessions.includes(group.owner.session.session);
+    const isKnown = (group: ConnectedTabGroup) => group.comesBack && sessions.includes(group.owner!.session.session);
     return [...this._activeGroups].every(isKnown) && !this._listing.size ? undefined : 'Another client is connected';
+  }
+
+  // rechrome: Chrome closes the extension's pages with it. When there is no other one, a blank tab keeps the last window open:
+  // without a window Chrome quits (not on macOS).
+  private async _getReadyToReload(): Promise<(() => Promise<void>) | undefined> {
+    await this._pendingConnections.findGone(); // looks which of the clients that wait for the user are gone
+    const tabs = await chrome.tabs.query({ windowType: 'normal' });
+    if (!tabs.length || !tabs.every(({ url }) => url?.startsWith(chrome.runtime.getURL(''))))
+      return undefined;
+    const spare = await chrome.tabs.create({ windowId: tabs[0].windowId, url: 'about:blank', active: false });
+    return () => chrome.tabs.remove(spare.id!);
   }
 
   // rechrome: takes the link that a client leaves, as long as the token is the one that let it in.
@@ -352,18 +382,20 @@ export class PlaywrightExtension {
   // Stale-group cleanup is best-effort. A Chrome tabGroups API call can remain pending
   // after a daemon/restart storm; never let it block all future connection messages.
   private async _cleanedUp(): Promise<void> {
+    const cleanUp = () => cleanupStalePlaywrightGroups(this._ownedTabs, tabId => this._isConnected(tabId));
     if (Date.now() > this._cleanUpAt) {
       this._cleanUpAt = Infinity;
-      this._cleanupPromise = undefined;
+      this._cleanupPromise = cleanUp();
     }
     await Promise.race([
-      this._cleanupPromise ??= cleanupStalePlaywrightGroups(this._ownedTabs, tabId => this._isConnected(tabId)),
+      // rechrome: an update leaves no stale groups. The user's own green ones would be all that is found.
+      this._cleanupPromise ??= this._daemonLinks.afterUpdate.then(isUpdate => isUpdate ? undefined : cleanUp()),
       new Promise<void>(resolve => setTimeout(resolve, 2_000)),
     ]);
   }
 
   // Returns the first tab of the session.
-  private async _startSession(connection: RelayConnection, { tabs, tookBack, relayUrl, clientName, session, background, pickedByUser, takeLink }: SessionStart): Promise<TabWithId> {
+  private async _startSession(connection: RelayConnection, { tabs, tookBack, waitingGroup, again, relayUrl, clientName, session, background, pickedByUser, takeLink }: SessionStart): Promise<TabWithId> {
     // Nobody was listening for the end of the connection yet.
     if (connection.closed) {
       if (tookBack)
@@ -377,6 +409,7 @@ export class PlaywrightExtension {
     const group = new ConnectedTabGroup(connection, tabs, clientName, session && { tabs: this._ownedTabs, session, relayUrl }, {
       pickedByUser,
       tookBack,
+      waitingGroup,
       frontTabs: background ? this._frontTabs : undefined,
       downloads: this._downloads,
       // Whoever has the token may open sessions anyway. A user who allows one tab doesn't allow more than that.
@@ -389,7 +422,7 @@ export class PlaywrightExtension {
     this._activeGroups.add(group);
     this._clientNames.set(group, clientName);
 
-    if (!background) {
+    if (!background && !again) {
       await Promise.all([
         chrome.tabs.update(tabs[0].id, { active: true }),
         chrome.windows.update(tabs[0].windowId, { focused: true }),
@@ -399,12 +432,12 @@ export class PlaywrightExtension {
   }
 
   // rechrome: a session that opens again gets the tabs its lost connection left waiting.
-  private async _takeBack(session: RechSession, relayUrl: string): Promise<TabWithId[]> {
+  private async _takeBack(session: RechSession, relayUrl: string, again = false): Promise<TabWithId[]> {
     try {
-      if (!this._endEarlier(session, relayUrl))
+      if (!this._endEarlier(session, relayUrl, again))
         return [];
       if (!session.fresh)
-        return await this._ownedTabs.takeBack(session.session);
+        return await this._ownedTabs.takeBack(session.session, again);
       await this._ownedTabs.letGo(session.session);
       return [];
     } finally {
@@ -413,12 +446,12 @@ export class PlaywrightExtension {
   }
 
   // rechrome: when an earlier connection of the same session is still up, it goes first. A second page for the same
-  // relay is only a retry of the first one and must not end it.
-  private _endEarlier({ session }: RechSession, relayUrl: string): boolean {
+  // relay is only a retry of the first one and must not end it. `again`: the relay says that it has none any more.
+  private _endEarlier({ session }: RechSession, relayUrl: string, again = false): boolean {
     for (const group of [...this._activeGroups]) {
       if (group.owner?.session.session !== session)
         continue;
-      if (group.owner.relayUrl === relayUrl)
+      if (group.owner.relayUrl === relayUrl && !again)
         return false;
       group.close('replaced by a new connection of the same session');
     }

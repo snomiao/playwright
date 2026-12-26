@@ -69,7 +69,7 @@ function stillOffersTabs(userDataDir: string, preferences: any, savedAt: number)
 
 const losesNothing = ({ pinned, atStart }: Settings) => !pinned || GO_ON.includes(atStart!);
 
-function isRunning(userDataDir: string): boolean {
+export function isRunning(userDataDir: string): boolean {
   if (process.platform === 'win32')
     return fs.existsSync(lockOf(userDataDir));
   try {

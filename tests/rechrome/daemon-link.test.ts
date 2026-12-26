@@ -7,7 +7,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { createHmac } from 'crypto';
 
-import type { DaemonLink, DaemonLinks } from '../../packages/extension/src/daemonLink';
+import type { DaemonLink, DaemonLinks, OpenAnswer, OpenOptions } from '../../packages/extension/src/daemonLink';
 
 const KEY = 'k'.repeat(64);
 const cleanups: (() => unknown)[] = [];
@@ -19,6 +19,7 @@ class FakeChrome {
   // The version of the running worker, and the one in the extension's folder.
   version = '0.2.6';
   inFolder = '0.2.6';
+  chromeNeeded = '116';
   reloads = 0;
   private _onAlarm: ((alarm: { name: string }) => void)[] = [];
 
@@ -33,7 +34,7 @@ class FakeChrome {
     (globalThis as any).chrome = {
       runtime: {
         onStartup: ignored, onInstalled: ignored, getManifest: () => ({ version: this.version }), reload: () => { ++this.reloads; },
-        getURL: () => `data:application/json,${JSON.stringify({ version: this.inFolder })}`,
+        getURL: () => `data:application/json,${JSON.stringify({ version: this.inFolder, minimum_chrome_version: this.chromeNeeded })}`,
       },
       storage: { local: {
         get: async (key: string) => structuredClone({ [key]: this.stored[key] }),
@@ -55,7 +56,7 @@ class FakeChrome {
 }
 
 type Seen = { method: string; id?: number; params?: any; result?: object; error?: string };
-type Opens = (connectUrl: string, firstWindow: boolean) => Promise<{ windowless?: boolean }>;
+type Opens = (connectUrl: string, options: OpenOptions) => Promise<OpenAnswer>;
 
 // `key`: what the daemon believes the key to be. `refuse`: it closes with this code instead of answering.
 function startDaemon({ key = KEY, refuse, port = 0 }: { key?: string; refuse?: number; port?: number } = {}) {
@@ -101,7 +102,7 @@ function startDaemon({ key = KEY, refuse, port = 0 }: { key?: string; refuse?: n
     seen, up, stop, port: server.port!,
     link: { id: 'profile-1', url, key: KEY } as DaemonLink,
     request, call,
-    open: (address: string, firstWindow?: boolean) => call('open', { url: address, firstWindow }),
+    open: (address: string, options: Partial<OpenOptions> = {}) => call('open', { url: address, ...options }),
   };
 }
 
@@ -122,11 +123,11 @@ async function startLinks(open: Opens = async () => ({}), inTheWay: (sessions: s
 
 test('the daemon opens a session, and hears it when that fails', async () => {
   const browser = new FakeChrome(); const daemon = startDaemon(); const opened: string[] = [];
-  const links = await startLinks(async (connectUrl, firstWindow) => {
+  const links = await startLinks(async (connectUrl, { firstWindow, again }) => {
     opened.push(connectUrl);
     if (connectUrl.includes('fails'))
       throw new Error('No tab');
-    return { windowless: !firstWindow && connectUrl.includes('windowless') };
+    return again ? { noTabs: true } : { windowless: !firstWindow && connectUrl.includes('windowless') };
   });
   expect(browser.alarms.size).toBe(0);
   await links.add(daemon.link);
@@ -138,7 +139,8 @@ test('the daemon opens a session, and hears it when that fails', async () => {
   expect(await daemon.open('connect.html?fails')).toMatchObject({ error: 'No tab' });
   expect(opened).toEqual(['connect.html?1', 'connect.html?fails']);
   expect(await daemon.open('connect.html?windowless')).toMatchObject({ result: { windowless: true } });
-  expect(await daemon.open('connect.html?windowless', true)).toMatchObject({ result: { windowless: false } });
+  expect(await daemon.open('connect.html?windowless', { firstWindow: true })).toMatchObject({ result: { windowless: false } });
+  expect(await daemon.open('connect.html?windowless', { again: true })).toMatchObject({ result: { noTabs: true } });
   // Nothing says more about where an extension runs than what it writes to its storage.
   expect(await daemon.call('prove', { proof: 'a number' })).toMatchObject({ result: {} });
   expect(browser.stored.rechProof).toBe('a number');
@@ -159,14 +161,25 @@ test('it reloads for the version in its folder, once, and not while something is
   });
   await links.add(daemon.link);
   await until(() => !!daemon.up.length);
-  const reload = (version: string, sessions?: string[]) => daemon.call('reload', { version, sessions });
+  const reload = (version: string, sessions?: string[], until?: number) => daemon.call('reload', { version, sessions, until });
   expect(await reload('0.2.6')).toMatchObject({ error: 'Version 0.2.6 is running' });
   expect(await reload('0.2.7')).toMatchObject({ error: 'Version 0.2.6 is in the folder' });
   browser.inFolder = '0.2.7';
   expect(await reload('0.2.7')).toMatchObject({ error: 'A session is just starting' });
   problem = undefined;
+  // The sessions don't wait for it any more.
+  expect(await reload('0.2.7', [], Date.now() - 1)).toMatchObject({ error: 'It took too long' });
+  // Chrome would not load it, and this one would be gone.
+  const { userAgent } = navigator;
+  const runIn = (value: string) => Object.defineProperty(navigator, 'userAgent', { value, configurable: true });
+  cleanups.push(() => runIn(userAgent));
+  runIn('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36');
+  browser.chromeNeeded = '149';
+  expect(await reload('0.2.7')).toMatchObject({ error: 'Version 0.2.7 needs Chrome 149' });
+  browser.chromeNeeded = '148';
   expect(browser.reloads).toBe(0);
-  expect(await reload('0.2.7', ['session-a'])).toMatchObject({ result: {} });
+  expect(browser.stored.rechReloadedFor).toBeUndefined();
+  expect(await reload('0.2.7', ['session-a'], Date.now() + 5_000)).toMatchObject({ result: {} });
   expect(comeBack).toEqual([[], ['session-a']]);
   await until(() => browser.reloads === 1);
 
@@ -175,6 +188,7 @@ test('it reloads for the version in its folder, once, and not while something is
   await until(() => !daemon.up.length);
   browser.startWorker();
   const old = await startLinks();
+  expect(await old.afterUpdate).toBe(false);
   await until(() => !!daemon.up.length);
   expect(await reload('0.2.7')).toMatchObject({ error: 'After a reload for 0.2.7, 0.2.6 was still running' });
   await old.clear();
@@ -182,8 +196,10 @@ test('it reloads for the version in its folder, once, and not while something is
   // The new one is ready for the next.
   browser.version = '0.2.7';
   browser.startWorker();
-  await startLinks();
+  expect(await (await startLinks()).afterUpdate).toBe(true);
   await until(() => !browser.stored.rechReloadedFor);
+  browser.startWorker(); // Chrome had stopped it
+  expect(await (await startLinks()).afterUpdate).toBe(false);
 });
 
 test('whoever listens at the address without the key can open nothing', async () => {

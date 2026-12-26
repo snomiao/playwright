@@ -16,6 +16,7 @@
  */
 
 import { RelayConnection, answerInTime, debugLog } from './relayConnection';
+import { isClosingGroup } from './ownedTabs';
 import { workerVersion } from './version';
 
 import type { CloseReport, OwnedTabs, RechSession, TabPolicy } from './ownedTabs';
@@ -58,13 +59,14 @@ function groupTitle(clientName: string | undefined, seedUrl: string | undefined)
 
 // Ungroups Playwright groups (identified by color) left behind by a prior service
 // worker. Note: a user's own green tab groups would also be ungrouped on SW restart.
-// rechrome: the tabs of recorded sessions stay in their groups, and so do those that a client has.
+// rechrome: groups with tabs of a recorded session are the business of OwnedTabs, and tabs that a client has stay.
 export async function cleanupStalePlaywrightGroups(ownedTabs: OwnedTabs, isConnected: (tabId: number) => boolean): Promise<void> {
   try {
     await ownedTabs.ready;
     const groups = await chrome.tabGroups.query({ color: PLAYWRIGHT_GROUP_COLOR });
     const tabsPerGroup = await Promise.all(groups.map(g => chrome.tabs.query({ groupId: g.id })));
-    const tabIds = tabsPerGroup.flat().map(t => t.id).filter((id): id is number => id !== undefined && !ownedTabs.has(id) && !isConnected(id));
+    const stale = tabsPerGroup.filter(tabs => !tabs.some(tab => ownedTabs.has(tab.id!)));
+    const tabIds = stale.flat().map(t => t.id).filter((id): id is number => id !== undefined && !isConnected(id));
     if (tabIds.length)
       await chrome.tabs.ungroup(tabIds);
   } catch (error: any) {
@@ -85,9 +87,13 @@ export async function cleanupStalePlaywrightGroups(ownedTabs: OwnedTabs, isConne
 // recorded in `owner.tabs`, which closes them if the session gets lost. Every other tab in the group
 // is the user's: picked in the connect page, dragged in, or opened by a click of theirs.
 export type GroupOwner = { tabs: OwnedTabs; session: RechSession; relayUrl: string };
+// The group that tabs of a lost session have waited in, and the user's tabs in there.
+export type WaitingGroup = { id: number, theirs: chrome.tabs.Tab[] };
 export type GroupOptions = {
   pickedByUser?: boolean;
   tookBack?: boolean;
+  // Set when the session goes on in that group. A new one would be in the window that the user is working in, and take the tabs there.
+  waitingGroup?: WaitingGroup;
   // Set when the session works in the background: the user then keeps the tab they have in front.
   frontTabs?: FrontTabs;
   downloads?: Downloads;
@@ -119,10 +125,24 @@ export class ConnectedTabGroup {
 
   onclose?: () => void;
 
+  static async waitingFor(tabs: chrome.tabs.Tab[], ownedTabs: OwnedTabs): Promise<WaitingGroup | undefined> {
+    const id = tabs.find(tab => tab.groupId > -1)?.groupId;
+    if (id === undefined)
+      return undefined;
+    // Another one of the session's isn't theirs: takeBack() has refused it, as one that hangs.
+    return { id, theirs: (await chrome.tabs.query({ groupId: id })).filter(tab => !ownedTabs.has(tab.id!)) };
+  }
+
   constructor(connection: RelayConnection, selectedTabs: chrome.tabs.Tab[], clientName?: string, readonly owner?: GroupOwner, private _options: GroupOptions = {}) {
+    const { waitingGroup } = _options;
     this._connection = connection;
     this._groupTitle = groupTitle(clientName, selectedTabs[0].url);
     this._selectedTabIds = new Set(selectedTabs.map(tab => tab.id!));
+    if (waitingGroup) {
+      this._groupId = waitingGroup.id;
+      this._groupTabIds = new Set([...selectedTabs.filter(tab => tab.groupId === waitingGroup.id), ...waitingGroup.theirs].map(tab => tab.id!));
+      void this._retryOnDrag(() => this._endWaiting(waitingGroup.id)).catch(error => debugLog('Error updating the group:', error));
+    }
     this._connection.onclose = () => this._onConnectionClose();
     this._connection.isOurGroup = groupId => groupId === this._groupId;
     this._connection.ontabcreated = (tabId: number) => this._recordTab(tabId);
@@ -142,6 +162,10 @@ export class ConnectedTabGroup {
       if (!_options.pickedByUser)
         this._recordTab(tab.id!);
       this._connection.attachTab(tab);
+    }
+    for (const tab of waitingGroup?.theirs ?? []) {
+      if (!isNonDebuggableUrl(tab.url))
+        this._connection.attachTab(tab);
     }
     if (this.owner || _options.frontTabs)
       chrome.webNavigation.onCreatedNavigationTarget.addListener(this._onPageOpenedTabListener);
@@ -203,6 +227,11 @@ export class ConnectedTabGroup {
 
   connectedTabIds(): number[] {
     return [...this._groupTabIds];
+  }
+
+  // Whether the session gets its tabs back after a reload of the extension. One that the user picked isn't on the list.
+  get comesBack(): boolean {
+    return !this._options.pickedByUser && !!this._recorded.size;
   }
 
   // Whether this client has the tab. Unlike connectedTabIds(), from the start: attaching and grouping take a moment.
@@ -314,6 +343,7 @@ export class ConnectedTabGroup {
   }
 
   private _onTabRemoved(tabId: number): void {
+    this._recorded.delete(tabId);
     this._groupTabIds.delete(tabId);
   }
 
@@ -348,6 +378,11 @@ export class ConnectedTabGroup {
     this.onclose?.();
   }
 
+  private async _endWaiting(groupId: number): Promise<void> {
+    if (isClosingGroup(await chrome.tabGroups.get(groupId)))
+      await chrome.tabGroups.update(groupId, { color: PLAYWRIGHT_GROUP_COLOR, title: this._groupTitle });
+  }
+
   private async _updateBadge(tabId: number, { text, color, title }: { text: string; color?: string, title?: string }): Promise<void> {
     try {
       await Promise.all([
@@ -371,7 +406,8 @@ export class ConnectedTabGroup {
       const isNew = this._groupId === null;
       await this._retryOnDrag(async () => {
         if (this._groupId === null) {
-          this._groupId = await chrome.tabs.group({ tabIds: [tabId] });
+          const { windowId } = await chrome.tabs.get(tabId);
+          this._groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId } });
           await chrome.tabGroups.update(this._groupId, { color: PLAYWRIGHT_GROUP_COLOR, title: this._groupTitle });
         } else {
           await chrome.tabs.group({ groupId: this._groupId, tabIds: [tabId] });

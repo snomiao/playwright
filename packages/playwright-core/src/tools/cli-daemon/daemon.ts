@@ -73,7 +73,7 @@ export async function startCliDaemonServer(
     }
   }
 
-  const backend = new BrowserBackend(contextConfig, browserContext, browserTools);
+  const backend = new BrowserBackend(contextConfig, browserContext, browserTools, options.extensionSession);
   await backend.initialize(mcpClientInfo);
 
   if (browserContext.isClosed())
@@ -87,6 +87,14 @@ export async function startCliDaemonServer(
     watchers.clear();
     await Promise.all(told);
   };
+
+  // They also hear when the extension is away, and when the session goes on.
+  if (options.extensionSession) {
+    options.extensionSession.onchange = isAway => {
+      for (const watcher of watchers)
+        void watcher.send({ method: isAway ? 'away' : 'back', params: {} }).catch(() => {});
+    };
+  }
 
   // rechrome: what rech's daemon wants the next one to have. We don't get the key.
   let sealed: string | undefined;
@@ -131,7 +139,13 @@ export async function startCliDaemonServer(
           await connection.send({ id, result: { sealed } });
         } else if (method === 'watch') {
           watchers.add(connection);
-          await connection.send({ id, result: { pid: process.pid, extension: options.extensionSession?.info, keepsSealed: true } });
+          const { info, comesBack } = options.extensionSession ?? {};
+          await connection.send({ id, result: { pid: process.pid, extension: info, keepsSealed: true, comesBack } });
+        } else if (method === 'holdForReload') {
+          await connection.send({ id, result: await backend.holdForReload(params.ms, params.evenIfLost) });
+        } else if (method === 'release') {
+          backend.release();
+          await connection.send({ id, result: 'ok' });
         } else if (method === 'focus') {
           const bringToFront = () => backend.bringToFront(params?.index);
           await connection.send({ id, result: await (options.extensionSession?.inFront(bringToFront) ?? bringToFront()) });

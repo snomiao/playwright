@@ -47,4 +47,10 @@ export interface ExtensionProtocolHandler {
   onExtensionDisconnect(reason: string): void;
   // rechrome: the next time that a tab gets to a blank page and stays there.
   nextBlankPage?(): Promise<void>;
+  // rechrome: the extension was reloaded, and connects again soon. Until then no tab is there.
+  onExtensionAway?(): void;
+  // rechrome: it is ready again. Returns the targets that are back.
+  onExtensionBack?(): Promise<string[]>;
+  // rechrome: a download is under way, whose end would be missed while the extension is away.
+  readonly isBusy?: boolean;
 }

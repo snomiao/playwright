@@ -17,6 +17,7 @@
 import debug from 'debug';
 import { withoutCommand } from './ariaRefs';
 import { Context } from './context';
+import { ExtensionAway } from './extensionAway';
 import { Response } from './response';
 import { SessionLog } from './sessionLog';
 import type { ContextConfig, DownloadedFile } from './context';
@@ -24,6 +25,8 @@ import type * as playwright from '../../..';
 import type { Tool } from './tool';
 import type * as mcpServer from '../utils/mcp/server';
 import type { ClientInfo, ServerBackend } from '../utils/mcp/server';
+import type { ExtensionSession } from '../mcp/cdpRelay';
+import type { Hold } from './extensionAway';
 
 export class BrowserBackend implements ServerBackend {
   private _tools: Tool[];
@@ -31,9 +34,11 @@ export class BrowserBackend implements ServerBackend {
   private _sessionLog: SessionLog | undefined;
   private _config: ContextConfig;
   private _disconnected = false;
+  // rechrome: for a session that outlives a reload of the extension.
+  private _extensionAway: ExtensionAway | undefined;
   readonly browserContext: playwright.BrowserContext;
 
-  constructor(config: ContextConfig, browserContext: playwright.BrowserContext, tools: Tool[]) {
+  constructor(config: ContextConfig, browserContext: playwright.BrowserContext, tools: Tool[], private readonly _extensionSession?: ExtensionSession) {
     this._config = config;
     this._tools = tools;
     this.browserContext = browserContext;
@@ -49,6 +54,8 @@ export class BrowserBackend implements ServerBackend {
       sessionLog: this._sessionLog,
       cwd: clientInfo.cwd,
     });
+    if (this._extensionSession)
+      this._extensionAway = new ExtensionAway(this._context, this._extensionSession);
   }
 
   async dispose() {
@@ -61,6 +68,15 @@ export class BrowserBackend implements ServerBackend {
     const tab = index === undefined ? context.currentTabOrDie() : await context.selectTab(index);
     await tab.page.bringToFront();
     return { index: context.tabs().indexOf(tab), url: tab.page.url() };
+  }
+
+  // rechrome: rech is about to reload the extension.
+  async holdForReload(ms: number, evenIfLost?: boolean): Promise<Hold | undefined> {
+    return await this._extensionAway?.holdForReload(ms, evenIfLost);
+  }
+
+  release() {
+    this._extensionAway?.release();
   }
 
   // rechrome: the files that pages have downloaded and that no answer has handed over yet.
@@ -88,6 +104,10 @@ export class BrowserBackend implements ServerBackend {
     const raw = !!rawArguments._meta?.raw;
     const context = this._context!;
     const { handsOver, aside } = rawArguments._meta ?? {};
+    const refusal = await this._extensionAway?.beforeCommand(signal, !!aside);
+    if (refusal)
+      return formatError(refusal);
+    const timesAway = this._extensionAway?.count ?? 0;
     const response = new Response(context, name, parsedArguments, { relativeTo: cwd, raw, json, handsOver, aside });
     // rechrome: a promise that an earlier script didn't wait for, or a route handler that it set. Not a failure of this command.
     const keepFailures = () => {
@@ -107,7 +127,8 @@ export class BrowserBackend implements ServerBackend {
       this._sessionLog?.logResponse(name, parsedArguments, responseObject);
     } catch (error: any) {
       const messages = [String(error), ...context.drainPendingUnhandledRejections().map(formatRejectionReason)];
-      responseObject = formatError(messages.join('\n\n'));
+      const message = messages.join('\n\n');
+      responseObject = formatError(this._extensionAway?.explain(message, timesAway) ?? message);
     } finally {
       context.setRunningTool(undefined);
     }

@@ -5,11 +5,23 @@
 
 // Closing the tabs rech left behind (rechrome #184), against a stand-in for Chrome where a test can do something at
 // any step of the search or of the closing: a session comes back, the user pins a tab, and so on.
-import { afterEach, beforeAll, expect, setSystemTime, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, expect, setSystemTime, test } from 'bun:test';
 
 // `chrome` is the one of the test that runs, so no client may still be attaching when the next test starts.
 const attaching: Promise<void>[] = [];
-afterEach(async () => { await Promise.all(attaching.splice(0)); });
+// The worker of a test ends with it, and its timers with that.
+const timers: ReturnType<typeof setTimeout>[] = [];
+const { setTimeout: realSetTimeout } = globalThis;
+globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+  const timer = realSetTimeout(...args);
+  timers.push(timer);
+  return timer;
+}) as typeof setTimeout;
+afterEach(async () => {
+  await Promise.all(attaching.splice(0));
+  timers.splice(0).forEach(timer => clearTimeout(timer));
+});
+afterAll(() => { globalThis.setTimeout = realSetTimeout; });
 
 const EXTENSION = 'chrome-extension://test';
 const TOKEN = 'synthetic-extension-token';
@@ -69,7 +81,7 @@ class FakeChrome {
         onRemoved: event('removed'), onReplaced: event('replaced'), onUpdated: event('updated'), onActivated: event('activated'), onCreated: event('created'),
         query: async (q: any = {}) => [...this.tabs.values()].filter(t => ['groupId', 'windowId', 'active'].every(key => q[key] === undefined || (t as any)[key] === q[key])).map(t => ({ ...t })),
         get: async (id: number) => { await this.step('get', id); return tab(id); },
-        create: async ({ url, active }: any) => { this.add(NEW, url, { active }); return tab(NEW); },
+        create: async ({ url, ...o }: any) => { this.add(NEW, url, o); return tab(NEW); },
         update: async (id: number, o: any) => this.change(id, o),
         group: async ({ tabIds }: { tabIds: number[] }) => { await this.step('group', tabIds[0]); tabIds.forEach(id => this.change(id, { groupId: CLIENT })); return CLIENT; },
         ungroup: async (ids: number[]) => [ids].flat().forEach(id => this.change(id, { groupId: NO_GROUP })),
@@ -542,7 +554,7 @@ for (const [who, relay] of [['its client', 'ws://127.0.0.1:12345/other'], ['a se
 // The daemon asks for a session over its link, and the session's relay is a real one. With `isGone`, it isn't there any
 // more. What `during` does, it does before the relay ends.
 type Relay = { ws: any; heard: any[] };
-async function openOverLink(profile: any, { isGone = false, fresh = false, firstWindow = false, name = session.session, task = undefined as string | undefined, onConnection = () => {}, during = async (_relay: Relay) => {} } = {}): Promise<{ windowless?: boolean }> {
+async function openOverLink(profile: any, { isGone = false, fresh = false, firstWindow = false, again = false, inFront = false, name = session.session, task = undefined as string | undefined, onConnection = () => {}, during = async (_relay: Relay) => {} } = {}): Promise<{ windowless?: boolean, noTabs?: boolean }> {
   const heard: any[] = [];
   let ws: any;
   const relay = Bun.serve({
@@ -562,13 +574,17 @@ async function openOverLink(profile: any, { isGone = false, fresh = false, first
     await relay.stop(true);
   if (!task)
     profile._cleanupPromise = Promise.resolve();
-  const params = { mcpRelayUrl: url, client: '{"name":"client"}', rech: JSON.stringify({ ...session, session: name, background: true, fresh, task }) };
+  const params = { mcpRelayUrl: url, client: '{"name":"client"}', rech: JSON.stringify({ ...session, session: name, background: !inFront, fresh, task }) };
   try {
-    const answer = await profile._openForDaemon(`${EXTENSION}/connect.html?${new URLSearchParams(params)}`, firstWindow);
+    const answer = await profile._openForDaemon(`${EXTENSION}/connect.html?${new URLSearchParams(params)}`, { firstWindow, again });
     await during({ ws, heard });
     return answer;
   } finally {
+    const groups = [...profile._activeGroups].filter(group => group.owner?.relayUrl === url);
     void relay.stop(true);
+    // What the extension does with the tabs then must not reach the Chrome of the next test.
+    await until(() => !groups.some(group => profile._activeGroups.has(group)));
+    await Bun.sleep(5);
   }
 }
 
@@ -621,9 +637,146 @@ test('a worker that is slow to find the old tabs of a session opens none that st
   const { PlaywrightExtension } = await import('../../packages/extension/src/background');
   const profile: any = new PlaywrightExtension();
   profile._ownedTabs._wake = () => {};
-  await openOverLink(profile, { during: async () => expect([...profile._activeGroups][0].connectedTabIds()).toEqual([]) });
+  await openOverLink(profile, { during: async () => expect([...profile._activeGroups][0].connectedTabIds()).toEqual([71]) });
   expect([...browser.tabs.keys()]).toEqual([71]);
   expect(profile._ownedTabs.ofSession('session-a')).toEqual([71]);
+});
+
+// What a worker finds that starts after a reload: the sessions' tabs in their groups, one of the user's among them.
+const connected = (tabId: number, graceMs = 600_000) => ({ session: 'session-a', graceMs, policy: 'all', tabId, groupId: CLIENT, openedAt: 1 });
+function afterReload(...records: Record[]) {
+  const browser = new FakeChrome(records);
+  records.forEach(({ tabId }) => browser.add(tabId, `https://a.test/${tabId}`, { groupId: CLIENT, windowId: 3 }));
+  const groups = new Map([[CLIENT, { color: 'green', title: 'client' }], [CLOSING, { color: 'grey', title: 'closing' }]]);
+  Object.assign(browser.api.tabGroups, {
+    get: async (id: number) => ({ id, ...groups.get(id)! }),
+    query: async ({ color }: any = {}) => [...groups].filter(([, group]) => group.color === color).map(([id]) => ({ id })),
+    update: async (id: number, look: any) => void groups.set(id, look),
+  });
+  return { browser, groups };
+}
+
+test('after a reload, a session goes on in its group, with all its tabs and those the user put there', async () => {
+  const { browser, groups } = afterReload(connected(121), connected(122));
+  browser.add(123, 'https://user.test/', { groupId: CLIENT, windowId: 3 }).add(124, 'chrome://settings/', { groupId: CLIENT, windowId: 3 }).add(125, 'https://user.test/');
+  browser.debugged.add(123); // Chrome had only stopped the worker
+  browser.typedAt.set(121, Date.now() + 60_000); // between the two, the user typed in it
+  browser.api.scripting.executeScript = async () => { throw new Error('Cannot access contents of the page'); }; // an error page
+  const { profile } = await start(browser);
+  const moved: string[] = [];
+  browser.step = name => void (['group', 'remove'].includes(name) && moved.push(name));
+  await openOverLink(profile, { again: true, during: async ({ heard }) => {
+    await until(() => heard.some(message => message.method === 'extension.initialized'));
+    const [ready] = heard.splice(-1);
+    expect(ready).toMatchObject({ method: 'extension.initialized', params: [{ tookBack: 2, graceMs: 600_000 }] });
+    expect(heard.map(message => [message.method, message.params[0].id]).sort()).toEqual([121, 122, 123].map(id => ['chrome.tabs.onCreated', id]));
+    expect(browser.debugged.size).toBe(0);
+    const [group] = profile._activeGroups;
+    expect(group.connectedTabIds().sort()).toEqual([121, 122, 123, 124]);
+    expect(profile._ownedTabs.ofSession('session-a')).toEqual([121, 122]);
+    expect([121, 122].map(id => profile._ownedTabs.isWaiting(id))).toEqual([false, false]);
+    // It never said that it closes.
+    expect(groups.get(CLIENT)).toEqual({ color: 'green', title: 'client' });
+    expect(moved).toEqual([]);
+    expect([...browser.tabs.values()].filter(tab => tab.windowId === 3).map(tab => tab.groupId)).toEqual([CLIENT, CLIENT, CLIENT, CLIENT]);
+  } });
+});
+
+test('a group that says "closing" gets its name back, and a session that was opened to be seen comes back quietly, too', async () => {
+  const { browser, groups } = afterReload(connected(121));
+  groups.set(CLIENT, { color: 'grey', title: 'closing' });
+  const { profile } = await start(browser);
+  const shown: number[] = [];
+  browser.api.tabs.update = async (id: number) => { shown.push(id); };
+  await openOverLink(profile, { again: true, inFront: true, during: async () => {
+    await until(() => groups.get(CLIENT)!.color === 'green');
+    expect(groups.get(CLIENT)).toEqual({ color: 'green', title: 'client' });
+  } });
+  expect(shown).toEqual([]);
+});
+
+for (const again of [false, true]) {
+  test(`a session goes on without its tab that is asleep or hangs (${again ? 'after a reload' : 'opened again'})`, async () => {
+    const { browser } = afterReload(...[121, 122, 124].map(id => ({ ...connected(id), ...again ? {} : { lostAt: Date.now() } })));
+    browser.change(122, { discarded: true });
+    browser.add(123, 'https://user.test/', { groupId: CLIENT });
+    // After a reload nobody asks: the page may just be busy.
+    browser.step = (name, id) => name === 'ask' && id === 124 && !again ? new Promise(() => {}) : undefined;
+    const { profile } = await start(browser);
+    const attached: number[] = [];
+    browser.api.debugger.attach = async ({ tabId }: any) => void attached.push(tabId);
+    await openOverLink(profile, { again, during: async ({ heard }) => {
+      await until(() => heard.some(message => message.method === 'extension.initialized'));
+      const [group] = profile._activeGroups;
+      expect(group.connectedTabIds().sort()).toEqual(again ? [121, 123, 124] : [121]);
+      expect(heard.filter(message => message.method === 'chrome.tabs.onCreated').map(message => message.params[0].id).sort()).toEqual(again ? [121, 123, 124] : [121]);
+      await until(() => browser.removed.includes(122));
+      await Bun.sleep(10);
+      // Closing that one leaves the others in the group.
+      expect(browser.tabs.get(121)!.groupId).toBe(CLIENT);
+      expect(browser.tabs.get(123)!.groupId).toBe(again ? CLIENT : NO_GROUP);
+    } });
+  }, 30_000);
+}
+
+test('a relay that asks again before a slow worker has answered is not told that the tabs are gone', async () => {
+  const { browser } = afterReload(connected(121));
+  const { get } = browser.api.storage.local;
+  browser.api.storage.local.get = async (key: string) => { await Bun.sleep(100); return await get(key); };
+  const { PlaywrightExtension } = await import('../../packages/extension/src/background');
+  const profile: any = new PlaywrightExtension();
+  profile._ownedTabs._wake = () => {};
+  const answers = await Promise.allSettled([1, 2].map(() => openOverLink(profile, { again: true, during: async () => { await Bun.sleep(50); } })));
+  expect(answers.map(answer => answer.status === 'fulfilled' ? answer.value : answer.reason.message).sort()).toEqual(['An earlier connection is just taking the tabs', {}]);
+});
+
+test('a session that has no tab left after a reload gets no new one', async () => {
+  const { browser } = afterReload();
+  const { profile } = await start(browser);
+  let connections = 0;
+  expect(await openOverLink(profile, { again: true, onConnection: () => { connections++; } })).toEqual({ noTabs: true });
+  expect([connections, browser.tabs.has(NEW), profile._activeGroups.size, profile._comingBack.size, profile._connecting.size]).toEqual([0, false, 0, 0, 0]);
+});
+
+test('a relay that asks once more has lost the connection, even if this side did not notice', async () => {
+  const { browser } = afterReload(connected(121));
+  const { profile } = await start(browser);
+  await openOverLink(profile, { again: true, during: async () => {
+    const [group] = profile._activeGroups;
+    const params = { mcpRelayUrl: group.owner.relayUrl, rech: JSON.stringify({ ...session, background: true }) };
+    expect(await profile._openForDaemon(`${EXTENSION}/connect.html?${new URLSearchParams(params)}`, { firstWindow: false, again: true })).toEqual({});
+    expect(profile._activeGroups.size).toBe(1);
+    expect(profile._activeGroups.has(group)).toBe(false);
+  } });
+});
+
+test('after a reload, a group says that it closes only when its session is not back in time, and lets the user\'s tabs go then', async () => {
+  const { browser, groups } = afterReload(connected(121, 2_000), { ...connected(131), session: 'session-b', groupId: 9 });
+  browser.change(131, { groupId: 9 });
+  groups.set(9, { color: 'green', title: 'other' });
+  browser.add(123, 'https://user.test/', { groupId: CLIENT }).add(133, 'https://user.test/', { groupId: 9 });
+  const { profile } = await start(browser);
+  await openOverLink(profile, { again: true, name: 'session-b', during: async () => {
+    expect([...groups.values()].map(group => group.title)).toEqual(['client', 'closing', 'other']);
+    expect([123, 133].map(id => browser.tabs.get(id)!.groupId)).toEqual([CLIENT, 9]);
+    await until(() => groups.get(CLIENT)!.title === 'closing');
+    await until(() => browser.tabs.get(123)!.groupId === NO_GROUP);
+    expect([...groups.values()].map(group => group.title)).toEqual(['closing', 'closing', 'other']);
+    expect([123, 133].map(id => browser.tabs.get(id)!.groupId)).toEqual([NO_GROUP, 9]);
+  } });
+});
+
+test('the green groups that nobody has are dissolved, but not those of sessions that still come back, and none after an update', async () => {
+  for (const reloadedFor of [undefined, '0']) {
+    const { browser, groups } = afterReload(connected(121));
+    groups.set(9, { color: 'green', title: 'mine' });
+    browser.add(123, 'https://user.test/', { groupId: CLIENT }).add(133, 'https://user.test/', { groupId: 9 });
+    const { get } = browser.api.storage.local;
+    browser.api.storage.local.get = async (key: string) => key === 'rechReloadedFor' ? { [key]: reloadedFor } : await get(key);
+    const { profile } = await start(browser);
+    await profile._cleanedUp();
+    expect([121, 123, 133].map(id => browser.tabs.get(id)!.groupId)).toEqual([CLIENT, CLIENT, reloadedFor ? 9 : NO_GROUP]);
+  }
 });
 
 test('a session that opens twice at once over the link goes on in one of them, and the tab of the other one waits', async () => {
@@ -707,6 +860,75 @@ for (const protocol of [1, 2]) {
     } finally {
       setSystemTime();
     }
+  });
+}
+
+test('when Chrome would close every tab with the extension, a blank one keeps the last window open', async () => {
+  const own = `${EXTENSION}/status.html`;
+  for (const [others, isSpared] of [[[], true], [[own], true], [['https://user.test/'], false], [['about:blank'], false]] as const) {
+    const browser = new FakeChrome().add(1, own, { windowId: 3 });
+    others.forEach((url, i) => browser.add(2 + i, url));
+    const { profile } = await start(browser);
+    browser.tabs.delete(ASKING);
+    const cutOff = withNewVersion(browser, profile);
+    await profile._daemonLinks._reload('9.9.9', []);
+    await until(() => !!cutOff.length);
+    expect(cutOff).toEqual([undefined]);
+    expect(browser.tabs.get(NEW)).toEqual(isSpared ? expect.objectContaining({ url: 'about:blank', windowId: 3, active: false }) : undefined);
+    expect(browser.removed).toEqual([]);
+  }
+
+  // It doesn't stay when the extension can't reload after all.
+  const browser = new FakeChrome().add(1, own);
+  const { profile, connect } = await start(browser);
+  browser.tabs.delete(ASKING);
+  const cutOff = withNewVersion(browser, profile);
+  browser.api.storage.local.set = async () => void await connect([1], undefined);
+  await expect(profile._daemonLinks._reload('9.9.9', [])).rejects.toThrow('Another client is connected');
+  expect(browser.removed).toEqual([NEW]);
+  expect(cutOff).toEqual([]);
+});
+
+// If the extension sent the last tab to about:blank, Chrome would close it when the extension is reloaded.
+for (const policy of ['keep-last', 'auto']) {
+  test(`a tab that has to stay makes room for a new blank one (${policy})`, async () => {
+    const setUp = async () => {
+      const browser = new FakeChrome([1, 2].map(id => ({ ...lostRecord(id), policy }))).add(1, 'https://a.test/', { groupId: CLOSING }).add(2, 'https://b.test/', { groupId: CLOSING, windowId: 3, index: 4, active: true });
+      browser.api.runtime.getPlatformInfo = async () => ({ os: 'linux' });
+      const { profile } = await start(browser);
+      browser.tabs.delete(ASKING);
+      const close = async () => (await profile._ownedTabs.close([1, 2], { attached: () => false }));
+      return { browser, tabs: profile._ownedTabs, close };
+    };
+    const { browser, tabs, close } = await setUp();
+    let made = 0;
+    const { create } = browser.api.tabs;
+    browser.api.tabs.create = (o: any) => { made++; return create(o); };
+    let stored: any;
+    browser.api.storage.local.set = async ({ rechTabs }: any) => { stored = JSON.parse(JSON.stringify(rechTabs ?? stored)); };
+    expect(await close()).toEqual({ total: 2, closed: 1, failed: 0, visible: 0, blanked: true });
+    expect(browser.removed).toEqual([1, 2]);
+    expect([...browser.tabs.values()]).toEqual([expect.objectContaining({ id: NEW, url: 'about:blank', windowId: 3, index: 4, active: true })]);
+    // The next worker has to know it.
+    await until(() => stored?.tabs.length + stored?.kept.length === 1);
+    expect(stored).toMatchObject(policy === 'auto' ? { tabs: [{ tabId: NEW, blank: true }] } : { kept: [NEW] });
+
+    // It stays as long as it is the only one. The one that `keep-last` keeps stays after that, too.
+    await tabs._sweep();
+    browser.change(NEW, { active: false });
+    await tabs._sweep();
+    expect([made, browser.removed]).toEqual([1, [1, 2]]);
+    browser.add(50, 'https://user.test/');
+    await tabs._sweep();
+    expect(browser.removed).toEqual(policy === 'auto' ? [1, 2, NEW] : [1, 2]);
+
+    // The tab doesn't close: the new one goes again.
+    const other = await setUp();
+    const { remove } = other.browser.api.tabs;
+    other.browser.api.tabs.remove = async (id: number) => id === 2 ? undefined : remove(id);
+    expect(await other.close()).toEqual({ total: 2, closed: 1, failed: 1, visible: 0, blanked: false });
+    expect(other.browser.removed).toEqual([1, NEW]);
+    expect(other.tabs.has(2)).toBe(true);
   });
 }
 

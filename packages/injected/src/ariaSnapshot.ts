@@ -43,6 +43,8 @@ const ariaRefsOf = new WeakMap<Element, AriaRef[]>();
 export type AriaTreeOptions = {
   mode: 'ai' | 'default' | 'codegen' | 'autoexpect';
   refPrefix?: string;
+  // rechrome: refs up to this number were given out before, by a script that is gone. They must not name other elements now.
+  refsAfter?: number;
   doNotRenderActive?: boolean;
   depth?: number;
   boxes?: boolean;
@@ -85,8 +87,11 @@ function toInternalOptions(options: AriaTreeOptions): InternalOptions {
   return { visibility: 'aria', refs: 'none', renderBoxes };
 }
 
+export const lastAriaRef = () => lastRef;
+
 export function generateAriaTree(rootElement: Element, publicOptions: AriaTreeOptions): AriaSnapshot {
   const options = toInternalOptions(publicOptions);
+  lastRef = Math.max(lastRef, publicOptions.refsAfter ?? 0);
   const visited = new Set<Node>();
 
   const snapshot: AriaSnapshot = {

@@ -54,7 +54,9 @@ export class BlankPages {
     private readonly _send: (method: string, params?: any) => Promise<any>,
     private readonly _emit: (method: string, params: any) => void,
     // The tab is at a blank page and stays there.
-    private readonly _onBlank: () => void) {}
+    private readonly _onBlank: () => void,
+    // By the loader of a blank page, the one that Playwright knows it by. It asks again when the extension was reloaded.
+    private readonly _loaders: Map<string, string>) {}
 
   // Instead of Page.navigate, and answers like it.
   async open() {
@@ -78,7 +80,8 @@ export class BlankPages {
     }
     // Playwright waits for the page that Page.navigate has named, and takes any other one for an interruption.
     if (before && frame.url === 'about:blank')
-      frame.loaderId = before.loaderId;
+      this._loaders.set(frame.loaderId, before.loaderId);
+    frame.loaderId = this._loaders.get(frame.loaderId) ?? frame.loaderId;
     return false;
   }
 
