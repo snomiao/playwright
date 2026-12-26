@@ -494,9 +494,6 @@ export class CDPRelayServer implements ExtensionSession {
           userAgent: 'CDP-Bridge-Server/1.0.0',
         };
       }
-      case 'Browser.setDownloadBehavior': {
-        return { };
-      }
       case 'Page.bringToFront': {
         if (this._background && !this._inFront)
           return { };

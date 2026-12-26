@@ -150,6 +150,11 @@ export class BrowserModel {
     return this._findTabSession(() => true)?.sessionId;
   }
 
+  // rechrome: also the id of the page's main frame.
+  targetIdOf(tabId: number): string | undefined {
+    return this._tabSessions.get(tabId)?.targetInfo?.targetId;
+  }
+
   getTargetInfo(sessionId: string | undefined): any {
     if (!sessionId)
       return undefined;

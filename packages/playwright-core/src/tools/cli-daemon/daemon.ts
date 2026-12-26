@@ -111,15 +111,21 @@ export async function startCliDaemonServer(
             await sendAck();
         } else if (method === 'run') {
           const { toolName, toolParams } = parseCliCommand(params.args);
-          toolParams._meta = { cwd: params.cwd, raw: params.raw || params.json, json: !!params.json };
+          toolParams._meta = { cwd: params.cwd, raw: params.raw || params.json, json: !!params.json, handsOver: params.handsOver, aside: params.aside };
           // rechrome: rech's own scripts wait for nothing. As an option in `args`, a session from before it would refuse them.
           if (params.wait)
             toolParams.wait = params.wait;
           const response = await backend.callTool(toolName, toolParams, abortController.signal);
+          // rechrome: whoever asked has given up waiting. The next one gets the files.
+          if (abortController.signal.aborted)
+            backend.keepDownloaded(response.downloaded);
           await connection.send({ id, result: formatResult(response) });
         } else if (method === 'wrote') {
           // rechrome: which of these files are from this session alone?
           await connection.send({ id, result: params.files.filter((file: string) => ownFiles.has(file)) });
+        } else if (method === 'takeDownloaded') {
+          // rechrome: before it closes the session.
+          await connection.send({ id, result: backend.takeDownloaded() });
         } else if (method === 'keepSealed') {
           sealed = params.sealed ?? sealed;
           await connection.send({ id, result: { sealed } });
@@ -175,7 +181,7 @@ async function deleteSessionFile(clientInfo: ClientInfo, sessionConfig: SessionC
 function formatResult(result: CallToolResult) {
   const isError = result.isError;
   const text = result.content[0].type === 'text' ? result.content[0].text : undefined;
-  return { isError, text };
+  return { isError, text, downloaded: result.downloaded };
 }
 
 function parseCliCommand(args: Record<string, string> & { _: string[] }): { toolName: string, toolParams: NonNullable<CallToolRequest['params']['arguments']> } {

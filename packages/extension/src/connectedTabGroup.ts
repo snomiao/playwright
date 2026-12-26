@@ -19,7 +19,9 @@ import { RelayConnection, answerInTime, debugLog } from './relayConnection';
 import { workerVersion } from './version';
 
 import type { CloseReport, OwnedTabs, RechSession, TabPolicy } from './ownedTabs';
+import type { Downloads } from './downloads';
 import type { FrontTabs } from './frontTabs';
+import type { DownloadStart } from './relayConnection';
 
 const PLAYWRIGHT_GROUP_TITLE = 'pw';
 const PLAYWRIGHT_GROUP_COLOR = 'green';
@@ -88,6 +90,7 @@ export type GroupOptions = {
   tookBack?: boolean;
   // Set when the session works in the background: the user then keeps the tab they have in front.
   frontTabs?: FrontTabs;
+  downloads?: Downloads;
   // Set when the client may leave a link to its daemon.
   takeLink?: (link: unknown) => Promise<void>;
 };
@@ -105,7 +108,7 @@ export class ConnectedTabGroup {
   private _groupTabIds: Set<number> = new Set();
   private _onTabUpdatedListener: (tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void;
   private _onTabRemovedListener: (tabId: number) => void;
-  private _onPageOpenedTabListener: (details: { sourceTabId: number, tabId: number }) => void;
+  private _onPageOpenedTabListener: (details: { sourceTabId: number, tabId: number, url: string }) => void;
   private _groupTitle: string;
   private _selectedTabIds: Set<number>;
   // The tabs this connection put on the list. Another connection of the same session has its own.
@@ -125,6 +128,7 @@ export class ConnectedTabGroup {
     this._connection.ontabcreated = (tabId: number) => this._recordTab(tabId);
     this._connection.ontabattached = (tabId: number) => this._onTabAttached(tabId);
     this._connection.ontabdetached = (tabId: number) => this._onTabDetached(tabId);
+    this._connection.ondownload = (tabId, download) => this._onDownload(tabId, download);
     this._onTabUpdatedListener = this._onTabUpdated.bind(this);
     this._onTabRemovedListener = this._onTabRemoved.bind(this);
     this._onPageOpenedTabListener = this._onPageOpenedTab.bind(this);
@@ -225,13 +229,38 @@ export class ConnectedTabGroup {
   // A page opened a tab: a popup, or a link with target=_blank. Chrome puts it in the page's own group,
   // so it looks like one the user dragged in, and names the tab in front as its opener, so only this
   // event says where it came from.
-  private _onPageOpenedTab({ sourceTabId, tabId }: { sourceTabId: number, tabId: number }): void {
+  private _onPageOpenedTab({ sourceTabId, tabId, url }: { sourceTabId: number, tabId: number, url: string }): void {
     if (!this._connection.attachedTabs.has(sourceTabId) || !this._connection.isActing)
       return;
+    void this._onTabForDownload(sourceTabId, tabId, url);
     this._recordTab(tabId);
     void this._noticeGroup(tabId);
     // Chrome opens it in front. Whoever is watching the page that opened it goes along.
     void this._options.frontTabs?.giveBack(tabId, sourceTabId);
+  }
+
+  // Playwright gets a file from the browser itself, which an extension can't have. So the client is told where Chrome puts it.
+  private _onDownload(tabId: number, download: DownloadStart): void {
+    const { downloads } = this._options;
+    if (!downloads)
+      return;
+    void this._tellDownload(tabId, download, downloads.ofTab(tabId, download.url).then(id => downloads.fileOf(id, () => this._closed)));
+  }
+
+  private async _onTabForDownload(sourceTabId: number, tabId: number, url: string): Promise<void> {
+    const { downloads } = this._options;
+    const id = await downloads?.ofNewTab(tabId, url);
+    if (!downloads || id === undefined)
+      return;
+    // Its name is there a moment later, unless Chrome asks for one.
+    const suggestedFilename = await downloads.nameOf(id, () => this._closed).catch(() => 'download');
+    await this._tellDownload(sourceTabId, { guid: crypto.randomUUID(), url, suggestedFilename }, downloads.fileOf(id, () => this._closed));
+  }
+
+  private async _tellDownload(tabId: number, download: DownloadStart, file: Promise<string>): Promise<void> {
+    this._connection.notify('rechrome.downloadStarted', { tabId, ...download });
+    const end = await file.then(path => ({ path }), error => ({ error: error.message as string }));
+    this._connection.notify('rechrome.downloadEnded', { guid: download.guid, ...end });
   }
 
   // A tab that Chrome creates right in the group need not get an event about it, or got it before it was recorded.

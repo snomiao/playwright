@@ -380,16 +380,7 @@ test('a session gives each snapshot a file of its own, and knows which files are
   // A name that somebody chose may be anybody's file.
   await cli('-s=a', 'snapshot', '--filename=chosen.yml');
   const chosen = await fs.promises.realpath(testInfo.outputPath('chosen.yml'));
-  const { socketPath } = JSON.parse(await fs.promises.readFile(path.join(await daemonFolder(), 'a.session'), 'utf8'));
-  const ask = (method: string, params: any) => new Promise<any>((resolve, reject) => {
-    const socket = net.connect(socketPath, () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'));
-    let text = '';
-    socket.on('error', reject).on('data', data => {
-      text += data;
-      if (text.endsWith('\n'))
-        socket.end(() => resolve(JSON.parse(text)));
-    });
-  });
+  const ask = await connectTo('a');
   expect((await ask('wrote', { files: [...files.b, ...files.a, chosen, '/etc/hosts'] })).result).toEqual(files.a);
 
   // What rech's daemon leaves here for the next one.
@@ -406,6 +397,74 @@ test('a session gives each snapshot a file of its own, and knows which files are
   late.resolve();
   expect(result.isError).toBeFalsy();
   expect(result.text).toContain('42');
+});
+
+// As rech's daemon talks to a session, without the CLI in between.
+async function connectTo(session: string) {
+  const { socketPath } = JSON.parse(await fs.promises.readFile(path.join(await daemonFolder(), `${session}.session`), 'utf8'));
+  return (method: string, params: any) => new Promise<any>((resolve, reject) => {
+    const socket = net.connect(socketPath, () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'));
+    let text = '';
+    socket.on('error', reject).on('data', data => {
+      text += data;
+      if (text.endsWith('\n'))
+        socket.end(() => resolve(JSON.parse(text)));
+    });
+  });
+}
+
+test('a file that arrives late waits for an answer that hands it over', async ({ cli, server }, testInfo) => {
+  let send = () => {};
+  server.setContent('/', '<title>Reports</title><a href="/report.csv" download>Export</a>', 'text/html');
+  server.setRoute('/report.csv', (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/csv', 'Content-Disposition': 'attachment; filename=report.csv' });
+    res.write('a,b\n');
+    send = () => res.end('1,2\n');
+  });
+  await cli('open', server.PREFIX);
+  const ask = await connectTo('default');
+  const run = async (command: string[], more = {}) => (await ask('run', { args: { _: command }, cwd: testInfo.outputPath(), ...more })).result;
+  const arrive = async () => {
+    expect((await cli('click', 'a')).output).toContain('- Downloading file report.csv ...');
+    send();
+    await expect(async () => expect(await fs.promises.readFile(testInfo.outputPath('.playwright-cli', 'report.csv'), 'utf8')).toBe('a,b\n1,2\n')).toPass();
+    await new Promise(f => setTimeout(f, 200));
+  };
+
+  await arrive();
+  await cli('eval', '() => console.log("something new")', '--wait=none');
+  // rech asks for itself, and nobody sees that answer.
+  const own = await run(['run-code', 'async page => await page.title()'], { json: true, aside: true });
+  expect(JSON.parse(own.text)).toEqual({ result: '"Reports"' });
+  expect(own.downloaded).toBe(undefined);
+  // Only the value is wanted here, but the file comes along.
+  const file = { name: 'report.csv', path: expect.stringMatching(/report\.csv$/) };
+  expect(await run(['eval', '() => 1 + 1'], { raw: true, handsOver: true })).toEqual({ text: '2', downloaded: [file] });
+  // Once.
+  expect((await run(['snapshot'], { handsOver: true })).downloaded).toBe(undefined);
+
+  // The page is another one by then.
+  await arrive();
+  const { text, downloaded } = await run(['goto', server.EMPTY_PAGE], { handsOver: true });
+  expect(text).toContain('- Downloaded file report.csv to "');
+  expect(downloaded).toEqual([file]);
+
+  // The CLI's own client only gets to read it.
+  await cli('goto', server.PREFIX);
+  await arrive();
+  expect((await cli('tab-list')).output).toContain('- Downloaded file report.csv to "');
+});
+
+test('what is new is told to the next command, not to rech when it asks for itself', async ({ cli, server }, testInfo) => {
+  server.setContent('/', '<title>Before</title>', 'text/html');
+  await cli('open', server.PREFIX);
+  const ask = await connectTo('default');
+  await cli('eval', '() => void setTimeout(() => { console.log("something new"); document.title = "After"; }, 300)', '--wait=none');
+  await new Promise(f => setTimeout(f, 1000));
+  await ask('run', { args: { _: ['run-code', 'async page => 1'] }, cwd: testInfo.outputPath(), json: true, aside: true });
+  const { output } = await cli('press', 'a');
+  expect(output).toContain('- New console entries: ');
+  expect(output).toContain('Page Title: After');
 });
 
 const version = 'v' + require('../../packages/playwright-core/package.json').version;

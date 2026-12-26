@@ -106,6 +106,14 @@ export type ExtensionEventsV2 = {
   'chrome.tabs.onRemoved': {
     params: [tabId: number, removeInfo: TabRemoveInfo];
   };
+  // rechrome: a page of the session downloads a file. Without `frameId`, it opened a new tab for that, and this is the tab it is in.
+  'rechrome.downloadStarted': {
+    params: [download: { tabId: number, frameId?: string, guid: string, url: string, suggestedFilename: string }];
+  };
+  // rechrome: the file is complete, there. Or why it never will be.
+  'rechrome.downloadEnded': {
+    params: [end: { guid: string, path?: string, error?: string }];
+  };
   // Playwright-specific: signals end of the initial tab handshake. The relay
   // withholds Playwright-side CDP messages until this event arrives, so that
   // `Target.setAutoAttach` can be answered from a fully-populated tab model

@@ -19,7 +19,7 @@ import { withoutCommand } from './ariaRefs';
 import { Context } from './context';
 import { Response } from './response';
 import { SessionLog } from './sessionLog';
-import type { ContextConfig } from './context';
+import type { ContextConfig, DownloadedFile } from './context';
 import type * as playwright from '../../..';
 import type { Tool } from './tool';
 import type * as mcpServer from '../utils/mcp/server';
@@ -63,7 +63,17 @@ export class BrowserBackend implements ServerBackend {
     return { index: context.tabs().indexOf(tab), url: tab.page.url() };
   }
 
-  async callTool(name: string, rawArguments: mcpServer.CallToolRequest['params']['arguments'] & { _meta?: Record<string, any> } = {}, signal?: AbortSignal): Promise<mcpServer.CallToolResult & { isClose?: boolean }> {
+  // rechrome: the files that pages have downloaded and that no answer has handed over yet.
+  takeDownloaded(): DownloadedFile[] {
+    return this._context!.takeDownloaded();
+  }
+
+  // rechrome: what an answer that nobody got wanted to hand over.
+  keepDownloaded(files: DownloadedFile[] = []) {
+    files.forEach(file => this._context!.addDownloaded(file));
+  }
+
+  async callTool(name: string, rawArguments: mcpServer.CallToolRequest['params']['arguments'] & { _meta?: Record<string, any> } = {}, signal?: AbortSignal): Promise<mcpServer.CallToolResult & { isClose?: boolean, downloaded?: DownloadedFile[] }> {
     const json = !!rawArguments._meta?.json;
     const formatError = (message: string): mcpServer.CallToolResult => ({
       content: [{ type: 'text' as const, text: json ? JSON.stringify({ isError: true, error: message }, null, 2) : `### Error\n${message}` }],
@@ -77,7 +87,8 @@ export class BrowserBackend implements ServerBackend {
     const cwd = rawArguments._meta?.cwd;
     const raw = !!rawArguments._meta?.raw;
     const context = this._context!;
-    const response = new Response(context, name, parsedArguments, { relativeTo: cwd, raw, json });
+    const { handsOver, aside } = rawArguments._meta ?? {};
+    const response = new Response(context, name, parsedArguments, { relativeTo: cwd, raw, json, handsOver, aside });
     // rechrome: a promise that an earlier script didn't wait for, or a route handler that it set. Not a failure of this command.
     const keepFailures = () => {
       for (const reason of context.drainPendingUnhandledRejections().slice(-5))
@@ -85,7 +96,7 @@ export class BrowserBackend implements ServerBackend {
     };
     keepFailures();
     context.setRunningTool(name);
-    let responseObject: mcpServer.CallToolResult & { isClose?: boolean };
+    let responseObject: mcpServer.CallToolResult & { isClose?: boolean, downloaded?: DownloadedFile[] };
     try {
       await tool.handle(context, parsedArguments, response, signal);
       if (name !== 'browser_run_code_unsafe')

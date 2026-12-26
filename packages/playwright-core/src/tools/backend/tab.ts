@@ -229,6 +229,7 @@ export class Tab extends EventEmitter<TabEventsInterface> {
       return;
     }
     entry.finished = true;
+    this.context.addDownloaded({ name: download.suggestedFilename(), path: entry.outputFile });
     this._addLogEntry({ type: 'download-finish', wallTime: Date.now(), download: entry });
   }
 
