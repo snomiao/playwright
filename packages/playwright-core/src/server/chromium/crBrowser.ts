@@ -237,6 +237,10 @@ export class CRBrowser extends Browser {
   }
 
   private _findOwningPage(frameId: string) {
+    // rechrome: an extension can't hold a new tab until its frames are known. The main one has the tab's id.
+    const tab = this._crPages.get(frameId);
+    if (tab)
+      return tab;
     for (const crPage of this._crPages.values()) {
       const frame = crPage._page.frameManager.frame(frameId);
       if (frame)
