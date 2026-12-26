@@ -34,6 +34,7 @@
  */
 
 import { ManualPromise } from '@isomorphic/manualPromise';
+import { playwrightExtensionId } from '../utils/extension';
 import { logUnhandledError } from './log';
 import { BlankPages, isBlankPage } from './blankPage';
 
@@ -50,6 +51,12 @@ type TabSession = {
   // rechrome
   blankPages: BlankPages;
 };
+
+// rechrome: a session's tab comes from a page of the extension, which is nothing to go back to.
+function withoutStartPage({ currentIndex, entries }: { currentIndex: number, entries: { url: string }[] }) {
+  const start = entries.findIndex(({ url }, index) => index === currentIndex || !url.startsWith(`chrome-extension://${playwrightExtensionId}/`));
+  return { currentIndex: currentIndex - start, entries: entries.slice(start) };
+}
 
 export class BrowserModel {
   private _sendToExtension: SendCommand;
@@ -198,7 +205,7 @@ export class BrowserModel {
     // rechrome
     if (method === 'Page.getFrameTree' && !cdpSessionId)
       tabSession.blankPages.arrive(result.frameTree.frame);
-    return result;
+    return method === 'Page.getNavigationHistory' ? withoutStartPage(result) : result;
   }
 
   // rechrome: the next time that a tab gets to a blank page and stays there.

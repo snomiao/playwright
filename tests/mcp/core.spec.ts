@@ -89,7 +89,7 @@ test('browser_navigate can navigate to file:// URLs allowUnrestrictedFileAccess 
 test('browser_navigate_back does not time out when load never fires', async ({ client, server }) => {
   // https://github.com/microsoft/playwright-mcp/issues/1635
   // Page A never fires the `load` event because the image request hangs forever.
-  // Going back to it should still succeed because we wait for `commit`, not `load`.
+  // Going back to it should still succeed because we wait only up to 5 seconds for `load`.
   server.setRoute('/hang', () => {});
   server.setContent('/page-a', `<title>Page A</title><body>Page A<img src="/hang"></body>`, 'text/html');
   server.setContent('/page-b', `<title>Page B</title><body>Page B</body>`, 'text/html');

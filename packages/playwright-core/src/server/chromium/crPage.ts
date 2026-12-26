@@ -17,6 +17,8 @@
 
 import { assert } from '@isomorphic/assert';
 import { rewriteErrorMessage } from '@isomorphic/stackTrace';
+import { monotonicTime } from '@isomorphic/time';
+import { raceAgainstDeadline } from '@isomorphic/timeoutRunner';
 import { eventsHelper } from '@utils/eventsHelper';
 import * as dialog from '../dialog';
 import * as dom from '../dom';
@@ -386,6 +388,13 @@ class FrameSession {
   private _workerSessions = new Map<string, CRSession>();
   private _initScriptIds = new Map<InitScript, string>();
   private _bufferedAttachedToTargetEvents: Protocol.Target.attachedToTargetPayload[] | undefined;
+  // rechrome: see _onRestored().
+  private _isAttached = false;
+  private _earlyTargets: Protocol.Target.attachedToTargetPayload[] = [];
+  private _earlyContexts = new Map<number, Protocol.Runtime.ExecutionContextDescription>();
+  private _framesBefore: frames.Frame[] = [];
+  private _restoring: { targets: Protocol.Target.attachedToTargetPayload[] } | undefined;
+  private _initialized: Promise<void> | undefined;
 
   constructor(crPage: CRPage, client: CRSession, targetId: string, parentSession: FrameSession | null) {
     this._client = client;
@@ -414,7 +423,7 @@ class FrameSession {
       eventsHelper.addEventListener(this._client, 'Page.fileChooserOpened', event => this._onFileChooserOpened(event)),
       eventsHelper.addEventListener(this._client, 'Page.frameAttached', event => this._onFrameAttached(event.frameId, event.parentFrameId)),
       eventsHelper.addEventListener(this._client, 'Page.frameDetached', event => this._onFrameDetached(event.frameId, event.reason)),
-      eventsHelper.addEventListener(this._client, 'Page.frameNavigated', event => this._onFrameNavigated(event.frame, false)),
+      eventsHelper.addEventListener(this._client, 'Page.frameNavigated', event => event.type === 'BackForwardCacheRestore' ? void this._onRestored() : this._onFrameNavigated(event.frame, false)),
       eventsHelper.addEventListener(this._client, 'Page.frameRequestedNavigation', event => this._onFrameRequestedNavigation(event)),
       eventsHelper.addEventListener(this._client, 'Page.javascriptDialogOpening', event => this._onDialog(event)),
       eventsHelper.addEventListener(this._client, 'Page.navigatedWithinDocument', event => this._onFrameNavigatedWithinDocument(event.frameId, event.url)),
@@ -437,7 +446,8 @@ class FrameSession {
     ]);
   }
 
-  async _initialize(hasUIWindow: boolean) {
+  // rechrome: `hasDocument` says that a frame of another site has been there before its session.
+  async _initialize(hasUIWindow: boolean, hasDocument = false) {
     if (!this._page.isStorageStatePage && hasUIWindow &&
       !this._crPage._browserContext._browser.isClank() &&
       !this._crPage._browserContext._options.noDefaultViewport) {
@@ -470,6 +480,8 @@ class FrameSession {
         if (this._isMainFrame()) {
           this._handleFrameTree(frameTree);
           this._addRendererListeners();
+        } else if (hasDocument) {
+          this._handleDocument(frameTree, true);
         }
 
         // Now that we have the frame tree, it is possible to insert oopif targets at the right place.
@@ -478,18 +490,9 @@ class FrameSession {
         for (const event of attachedToTargetEvents)
           this._onAttachedToTarget(event);
 
-        const localFrames = this._isMainFrame() ? this._page.frames() : [this._page.frameManager.frame(this._targetId)!];
-        for (const frame of localFrames) {
-          // Note: frames might be removed before we send these.
-          this._client._sendMayFail('Page.createIsolatedWorld', {
-            frameId: frame._id,
-            grantUniveralAccess: true,
-            worldName: this._crPage.utilityWorldName,
-          });
-        }
+        this._createUtilityWorlds(frameTree);
 
-        // In r1651606 Chromium changed the URL it reports for the initial empty document from the ":" to "".
-        const isInitialEmptyPage = this._isMainFrame() && (this._page.mainFrame().url() === ':' || this._page.mainFrame().url() === '');
+        const isInitialEmptyPage = this._isMainFrame() && this._isInitialEmptyPage();
         if (isInitialEmptyPage) {
           // Ignore lifecycle events, worlds and bindings for the initial empty page. It is never the final page
           // hence we are going to get more lifecycle updates after the actual navigation has
@@ -510,7 +513,7 @@ class FrameSession {
         worldName: this._crPage.utilityWorldName,
       }),
       this._crPage._networkManager.addSession(this._client, undefined, this._isMainFrame()),
-      this._client.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
+      this._client.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }).then(() => { this._isAttached = true; }),
     ];
     if (!this._page.isStorageStatePage) {
       const skipDefaultOverrides = this._crPage._browserContext._browser.options.noDefaults &&
@@ -558,7 +561,9 @@ class FrameSession {
       this._parentSession._childSessions.delete(this);
     eventsHelper.removeEventListeners(this._eventListeners);
     this._crPage._networkManager.removeSession(this._client);
-    this._crPage._sessions.delete(this._targetId);
+    // rechrome: a frame that comes back has another session by now.
+    if (this._crPage._sessions.get(this._targetId) === this)
+      this._crPage._sessions.delete(this._targetId);
     this._client.dispose();
   }
 
@@ -588,6 +593,71 @@ class FrameSession {
 
     for (const child of frameTree.childFrames)
       this._handleFrameTree(child);
+  }
+
+  // rechrome: a page or frame that is there already, with the frames in it.
+  private _handleDocument({ frame, childFrames = [] }: Protocol.Page.FrameTree, initial: boolean) {
+    this._onFrameNavigated(frame, initial, true);
+    for (const child of childFrames) {
+      // A page that comes back may have put it there since.
+      if (!this._page.frameManager.frame(child.frame.id))
+        this._handleFrameTree(child);
+    }
+  }
+
+  private _createUtilityWorlds({ frame, childFrames = [] }: Protocol.Page.FrameTree) {
+    // Note: frames might be removed before we send these.
+    this._client._sendMayFail('Page.createIsolatedWorld', {
+      frameId: frame.id,
+      grantUniveralAccess: true,
+      worldName: this._crPage.utilityWorldName,
+    });
+    for (const child of childFrames)
+      this._createUtilityWorlds(child);
+  }
+
+  // rechrome: Chrome brings a page back from its back/forward cache as it was, all at once. (Playwright's own browsers run
+  // without that cache.) It tells of the frames of other sites first, then of all scripts, then of what the page changes in
+  // this moment, and only then that it is there. It never tells of the other frames, of workers, nor that the page has loaded.
+  private async _onRestored() {
+    const restoring = this._restoring = { targets: this._earlyTargets.splice(0) };
+    const answer = await this._client._sendMayFail('Page.getFrameTree');
+    // Another page may have come meanwhile.
+    if (!answer || this._restoring !== restoring)
+      return;
+    this._takeOver(answer.frameTree);
+    // It may have been left before this session began.
+    this._createUtilityWorlds(answer.frameTree);
+    for (const target of restoring.targets)
+      this._onAttachedToTarget(target, true);
+    // As after loading it, the page has loaded when its frames are there. Except for one that hangs.
+    await raceAgainstDeadline(() => Promise.all([...this._childSessions].map(session => session._initialized)), monotonicTime() + 1000);
+    // Chrome answers with what each frame has got to.
+    await this._client._sendMayFail('Page.setLifecycleEventsEnabled', { enabled: true });
+  }
+
+  // What Chrome has told of the page so far came before the page itself.
+  private _takeOver(frameTree: Protocol.Page.FrameTree) {
+    for (const frame of this._framesBefore)
+      this._page.frameManager.frameDetached(frame._id);
+    this._handleDocument(frameTree, false);
+    for (const context of this._earlyContexts.values())
+      this._onExecutionContextCreated(context);
+  }
+
+  // Whether it has to wait for the page that comes back.
+  private _comesEarly(event: Protocol.Target.attachedToTargetPayload): boolean {
+    const { type, targetId, parentFrameId = '' } = event.targetInfo;
+    if (type !== 'iframe' || !this._isMainFrame() || !this._isAttached)
+      return false;
+    const { frameManager } = this._page;
+    if (!event.waitingForDebugger) // It has loaded already, so it comes with the next one.
+      this._earlyTargets.push(event);
+    else if (!frameManager.frame(targetId) && !frameManager.frame(parentFrameId)) // It is in a frame that we don't know yet.
+      (this._restoring?.targets ?? this._earlyTargets).push(event);
+    else
+      return false;
+    return true;
   }
 
   private _eventBelongsToStaleFrame(frameId: string)  {
@@ -624,11 +694,14 @@ class FrameSession {
     this._page.frameManager.frameAttached(frameId, parentFrameId);
   }
 
-  _onFrameNavigated(framePayload: Protocol.Page.Frame, initial: boolean) {
+  _onFrameNavigated(framePayload: Protocol.Page.Frame, initial: boolean, hasFrames = false) {
+    if (!framePayload.parentId)
+      this._restoring = undefined;
     if (this._eventBelongsToStaleFrame(framePayload.id))
       return;
-    this._page.frameManager.frameCommittedNewDocumentNavigation(framePayload.id, framePayload.url + (framePayload.urlFragment || ''), framePayload.name || '', framePayload.loaderId, initial);
-    if (!initial)
+    this._page.frameManager.frameCommittedNewDocumentNavigation(framePayload.id, framePayload.url + (framePayload.urlFragment || ''), framePayload.name || '', framePayload.loaderId, initial, hasFrames);
+    // rechrome: a frame may be there before we know the page that it is in, see _findFirstPage().
+    if (!initial && !(this._isMainFrame() && this._isInitialEmptyPage()))
       this._firstNonInitialNavigationCommittedFulfill();
   }
 
@@ -667,6 +740,10 @@ class FrameSession {
 
   _onExecutionContextCreated(contextPayload: Protocol.Runtime.ExecutionContextDescription) {
     const frame = contextPayload.auxData ? this._page.frameManager.frame(contextPayload.auxData.frameId) : null;
+    if (frame)
+      this._earlyContexts.delete(contextPayload.id);
+    else
+      this._earlyContexts.set(contextPayload.id, contextPayload);
     if (!frame || this._eventBelongsToStaleFrame(frame._id))
       return;
     const delegate = new CRExecutionContext(this._client, contextPayload);
@@ -682,6 +759,7 @@ class FrameSession {
   }
 
   _onExecutionContextDestroyed(executionContextId: number) {
+    this._earlyContexts.delete(executionContextId);
     const context = this._contextIdToContext.get(executionContextId);
     if (!context)
       return;
@@ -690,15 +768,43 @@ class FrameSession {
   }
 
   _onExecutionContextsCleared() {
+    // rechrome: what Chrome tells of from here on belongs to the next page.
+    this._earlyContexts.clear();
+    if (this._isMainFrame()) {
+      // The page that was coming back is gone already, and the frames that we know are of the one before. The next page may
+      // be that one again, with the same frames.
+      if (this._restoring)
+        this._page.frameManager.removeChildFramesRecursively(this._page.mainFrame());
+      this._framesBefore = this._page.mainFrame()._getChildFrames();
+    }
     for (const contextId of Array.from(this._contextIdToContext.keys()))
       this._onExecutionContextDestroyed(contextId);
+    if (this._isMainFrame() && this._isInitialEmptyPage())
+      void this._findFirstPage();
   }
 
-  _onAttachedToTarget(event: Protocol.Target.attachedToTargetPayload) {
+  private _isInitialEmptyPage() {
+    // In r1651606 Chromium changed the URL it reports for the initial empty document from the ":" to "".
+    return [':', ''].includes(this._page.mainFrame().url());
+  }
+
+  // rechrome: when the first page of a tab comes just as the session begins, Chrome may not say so (seen in 148 and 159).
+  private async _findFirstPage() {
+    const answer = await this._client._sendMayFail('Page.getFrameTree');
+    if (!answer?.frameTree.frame.url || answer.frameTree.frame.url === ':' || !this._isInitialEmptyPage())
+      return;
+    this._takeOver(answer.frameTree);
+    // It may have loaded meanwhile. Chrome answers with what it has got to.
+    await this._client._sendMayFail('Page.setLifecycleEventsEnabled', { enabled: true });
+  }
+
+  _onAttachedToTarget(event: Protocol.Target.attachedToTargetPayload, isRestored = false) {
     if (this._bufferedAttachedToTargetEvents) {
       this._bufferedAttachedToTargetEvents.push(event);
       return;
     }
+    if (!isRestored && this._comesEarly(event))
+      return;
 
     const session = this._client.createChildSession(event.sessionId);
 
@@ -706,7 +812,8 @@ class FrameSession {
       // Frame id equals target id.
       const targetId = event.targetInfo.targetId;
       let frame = this._page.frameManager.frame(targetId);
-      if (!frame && event.targetInfo.parentFrameId) {
+      // rechrome: with a parent that isn't known, it would become the main frame.
+      if (!frame && event.targetInfo.parentFrameId && this._page.frameManager.frame(event.targetInfo.parentFrameId)) {
         // When connecting to an existing page with an iframe, there is an "iframe" target,
         // but no local frame is reported in getFrameTree. We can create a remote frame here.
         frame = this._page.frameManager.frameAttached(targetId, event.targetInfo.parentFrameId);
@@ -720,7 +827,7 @@ class FrameSession {
       }
       const frameSession = new FrameSession(this._crPage, session, targetId, this);
       this._crPage._sessions.set(targetId, frameSession);
-      frameSession._initialize(false).catch(e => e);
+      frameSession._initialized = frameSession._initialize(false, !event.waitingForDebugger).catch(e => e);
       return;
     }
 
@@ -756,6 +863,14 @@ class FrameSession {
   }
 
   _onDetachedFromTarget(event: Protocol.Target.detachedFromTargetPayload) {
+    // rechrome
+    for (const targets of [this._earlyTargets, this._restoring?.targets ?? []]) {
+      const index = targets.findIndex(({ sessionId }) => sessionId === event.sessionId);
+      if (index !== -1) {
+        targets.splice(index, 1);
+        return;
+      }
+    }
     // This might be a worker...
     const workerSession = this._workerSessions.get(event.sessionId);
     if (workerSession) {
@@ -782,7 +897,8 @@ class FrameSession {
     this._client.send('Page.enable').catch(e => null).then(() => {
       // Child was not swapped in - that means frameAttached did not happen and
       // this is remote detach rather than remote -> local swap.
-      if (!childFrameSession._swappedIn)
+      // rechrome: and it hasn't come back meanwhile.
+      if (!childFrameSession._swappedIn && this._crPage._sessions.get(event.targetId!) === childFrameSession)
         this._page.frameManager.frameDetached(event.targetId!);
       childFrameSession.dispose();
     });

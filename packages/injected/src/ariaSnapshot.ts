@@ -36,6 +36,9 @@ type AriaRef = {
 };
 
 let lastRef = 0;
+// rechrome: not on the elements. A page that comes back from the back/forward cache gets a new injected script, which counts from
+// the start again, and its frames another prefix.
+const ariaRefsOf = new WeakMap<Element, AriaRef[]>();
 
 export type AriaTreeOptions = {
   mode: 'ai' | 'default' | 'codegen' | 'autoexpect';
@@ -214,7 +217,9 @@ function computeAriaRef(ariaNode: aria.AriaNode, options: InternalOptions) {
 
   // rechrome: an element that is only busy for a moment, as a button that says "Saving…", gets its ref back afterwards.
   const element = ariaNodeElement(ariaNode);
-  const ariaRefs: AriaRef[] = (element as any)._ariaRefs ??= [];
+  let ariaRefs = ariaRefsOf.get(element);
+  if (!ariaRefs)
+    ariaRefsOf.set(element, ariaRefs = []);
   let ariaRef = ariaRefs.find(({ role, name }) => role === ariaNode.role && name === ariaNode.name);
   if (!ariaRef) {
     ariaRef = { role: ariaNode.role, name: ariaNode.name, ref: (options.refPrefix ?? '') + 'e' + (++lastRef) };
@@ -227,7 +232,7 @@ function computeAriaRef(ariaNode: aria.AriaNode, options: InternalOptions) {
 // rechrome: for a command that hasn't used it yet (see ariaRefs.ts), an element whose role or name has changed is not the one that
 // `ref` was given for.
 export function hasAriaRef(element: Element, ref: string, command: string | undefined): boolean {
-  const ariaRef = ((element as any)._ariaRefs as AriaRef[] | undefined)?.find(ariaRef => ariaRef.ref === ref);
+  const ariaRef = ariaRefsOf.get(element)?.find(ariaRef => ariaRef.ref === ref);
   if (!ariaRef)
     return false;
   if (command === undefined || ariaRef.usedBy?.has(command))

@@ -83,6 +83,17 @@ test('go-forward with dialog during navigation', async ({ cli, server }) => {
   expect(inlineSnapshot).toContain('button "Button 2"');
 });
 
+// rechrome
+for (const [what, html] of [['a file chooser', '<input type=file>'], ['a dialog', `<button onclick="alert('MyAlert')">Button</button>`]]) {
+  test(`goto leaves a page with ${what} open`, async ({ cli, server }) => {
+    server.setContent('/', html, 'text/html');
+    await cli('open', server.PREFIX);
+    expect((await cli('click', 'e2')).output).toContain('### Modal state');
+    expect((await cli('goto', server.HELLO_WORLD)).output).toContain(`- Page URL: ${server.HELLO_WORLD}`);
+    expect((await cli('tab-list')).output).toContain(server.HELLO_WORLD);
+  });
+}
+
 test('open without url opens about:blank', async ({ cli }) => {
   const { output } = await cli('open');
   expect(output).toContain('- Page URL: about:blank');
