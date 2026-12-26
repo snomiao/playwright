@@ -30,7 +30,7 @@ import { CRPage } from './crPage';
 import { saveProtocolStream } from './crProtocolHelper';
 import { CRServiceWorker } from './crServiceWorker';
 
-import type { InitScript, Worker } from '../page';
+import type { FormerPage, InitScript, Worker } from '../page';
 import type { ConnectionTransport } from '../transport';
 import type * as types from '../types';
 import type { CDPSession, CRSession } from './crConnection';
@@ -367,6 +367,29 @@ export class CRBrowserContext extends BrowserContext<CREventsMap> {
 
   private _crPages() {
     return [...this._browser._crPages.values()].filter(crPage => crPage._browserContext === this);
+  }
+
+  // rechrome: rech's extension is reloaded, and the debugger leaves the tabs. Chrome keeps them, but the pages close here.
+  // The same tabs come back as new pages, under the ids that they had, and those go on where these ended.
+  private _formerPages = new Map<string, FormerPage>();
+  private _refsAfter = 0;
+
+  tabsGoAway() {
+    const before = this._formerPages;
+    this._formerPages = new Map();
+    for (const { _targetId, _page: page } of this._crPages()) {
+      // One that hasn't answered since the last time has nothing of its own yet.
+      const former = page.initializedOrUndefined() ? { page, documents: new Map(page.frames().map(frame => [frame._id, frame._currentDocument.documentId])) } : before.get(_targetId);
+      if (former)
+        this._formerPages.set(_targetId, former);
+      this._refsAfter = Math.max(this._refsAfter, page.lastRef);
+    }
+  }
+
+  goOnFromFormer(crPage: CRPage) {
+    const former = this._formerPages.get(crPage._targetId);
+    if (former)
+      crPage._page.goOnFrom(former, this._refsAfter);
   }
 
   override possiblyUninitializedPages(): Page[] {

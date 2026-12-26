@@ -44,6 +44,10 @@ const UNKNOWN_KEY = 4401;
 
 // `id` names the daemon and the profile. The key is only ever used to sign.
 export type DaemonLink = { id: string; url: string; key: string };
+// `firstWindow`: it may open one if there is none. `again`: the session is still there and wants its tabs back after a reload of
+// this extension. If it has none left, no new one is opened.
+export type OpenOptions = { firstWindow: boolean; again: boolean };
+export type OpenAnswer = { windowless?: boolean; noTabs?: boolean };
 type StoredLink = DaemonLink & { lostAt?: number };
 
 const isLink = (link: any): link is DaemonLink => /^[\w-]{8,64}$/.test(link?.id) && /^[\w-]{32,128}$/.test(link?.key)
@@ -64,13 +68,15 @@ export class DaemonLinks {
   private _sockets = new Map<string, WebSocket>();
   private _retries = new Map<string, number>();
   private _ready: Promise<void>;
+  // Whether this worker runs because the daemon had the extension reloaded: every client is one of rech's then.
+  readonly afterUpdate: Promise<boolean>;
 
   // `_open` starts the session that a connect page with this address would start. If it needs a window for that and
   // there is none, it says so, unless it may open the first one. `_inTheWay`: why the extension can't reload now. That
-  // ends every connection, and only these sessions open again after it. `_findGone`: looks which of the clients
-  // that wait for the user are gone.
+  // ends every connection, and only these sessions come back after it. `_getReady`: what has to be done before
+  // that. It returns how to undo it, if the extension doesn't reload after all.
   // Listeners must be added while the worker's script runs, or the event that woke it is lost.
-  constructor(private _open: (connectUrl: string, firstWindow: boolean) => Promise<{ windowless?: boolean }>, private _inTheWay: (sessions: string[]) => string | undefined, private _findGone: () => Promise<void> = async () => {}) {
+  constructor(private _open: (connectUrl: string, options: OpenOptions) => Promise<OpenAnswer>, private _inTheWay: (sessions: string[]) => string | undefined, private _getReady: () => Promise<(() => Promise<void>) | void> = async () => {}) {
     chrome.alarms.onAlarm.addListener(alarm => {
       if (alarm.name === ALARM)
         void this._ready.then(() => this._links.forEach(link => this._connect(link)));
@@ -78,6 +84,7 @@ export class DaemonLinks {
     // Chrome starts the worker for these; starting it is all they are for.
     chrome.runtime.onStartup.addListener(() => {});
     chrome.runtime.onInstalled.addListener(() => {});
+    this.afterUpdate = this._reloadedFor().then(version => version === workerVersion()).catch(() => false);
     this._ready = this._load().catch(error => debugLog('Error reading the links:', error));
   }
 
@@ -86,8 +93,7 @@ export class DaemonLinks {
     this._links = (Array.isArray(stored) ? stored : []).filter(isLink);
     this._links.forEach(link => this._connect(link));
     this._setAlarm();
-    const reloadedFor = await this._reloadedFor();
-    if (reloadedFor && reloadedFor === workerVersion())
+    if (await this.afterUpdate)
       await chrome.storage.local.remove(RELOAD_KEY);
   }
 
@@ -208,11 +214,11 @@ export class DaemonLinks {
 
   private async _do(method: string, params: any): Promise<object> {
     if (method === 'open')
-      return await this._open(params.url, params.firstWindow === true);
+      return await this._open(params.url, { firstWindow: params.firstWindow === true, again: params.again === true });
     if (method === 'prove')
       await chrome.storage.local.set({ [PROOF_KEY]: params.proof });
     else if (method === 'reload')
-      await this._reload(params.version, params.sessions ?? []);
+      await this._reload(params.version, params.sessions ?? [], params.until);
     else
       throw new Error(`Unknown method: ${method}`);
     return {};
@@ -222,23 +228,27 @@ export class DaemonLinks {
     return (await chrome.storage.local.get(RELOAD_KEY))[RELOAD_KEY];
   }
 
-  private async _reload(version: string, sessions: string[]): Promise<void> {
+  // Until `until`, the sessions have their commands wait for it.
+  private async _reload(version: string, sessions: string[], until = Infinity): Promise<void> {
     if (version === workerVersion())
       throw new Error(`Version ${version} is running`);
     // The daemon copies the manifest last. When that one is new, the other files are, too.
-    const inFolder = (await (await fetch(chrome.runtime.getURL('manifest.json'))).json()).version;
+    const { version: inFolder, minimum_chrome_version: chromeNeeded } = await (await fetch(chrome.runtime.getURL('manifest.json'))).json();
     if (inFolder !== version)
       throw new Error(`Version ${inFolder} is in the folder`);
+    // An older Chrome doesn't load it, and this one would be gone.
+    if (parseInt(chromeNeeded, 10) > Number(navigator.userAgent.match(/Chrome\/(\d+)/)?.[1]))
+      throw new Error(`Version ${version} needs Chrome ${chromeNeeded}`);
     // Chrome turns an extension off that reloads itself again and again.
     if (await this._reloadedFor() === version)
       throw new Error(`After a reload for ${version}, ${workerVersion()} was still running`);
-    await this._findGone();
+    const undo = await this._getReady();
     await chrome.storage.local.set({ [RELOAD_KEY]: version });
     // Nobody can connect between the two. The daemon may hear of it only by the end of this connection.
-    const problem = this._inTheWay(sessions);
+    const problem = Date.now() > until ? 'It took too long' : this._inTheWay(sessions);
     if (!problem)
       return chrome.runtime.reload();
-    await chrome.storage.local.remove(RELOAD_KEY);
+    await Promise.all([chrome.storage.local.remove(RELOAD_KEY), undo?.()]);
     throw new Error(problem);
   }
 

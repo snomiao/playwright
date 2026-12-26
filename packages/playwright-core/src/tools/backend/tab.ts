@@ -28,6 +28,7 @@ import { waitForCompletion, eventWaiter } from './utils';
 import { LogFile } from './logFile';
 import { ModalState } from './tool';
 import { handleDialog } from './dialogs';
+import { extras, targetIdOf, toServer, traitsOf } from './extensionAway';
 import { uploadFile } from './files';
 
 import type { Disposable } from '@isomorphic/disposable';
@@ -98,7 +99,8 @@ type TabSnapshot = {
 
 export class Tab extends EventEmitter<TabEventsInterface> {
   readonly context: Context;
-  readonly page: playwright.Page;
+  // rechrome: another one after a reload of the extension, see goOnWith().
+  page: playwright.Page;
   private _lastHeader: TabHeader = { title: 'about:blank', url: 'about:blank', current: false, crashed: false, console: { total: 0, warnings: 0, errors: 0 } };
   private _downloads: Download[] = [];
   private _requests: playwright.Request[] = [];
@@ -108,7 +110,12 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   private _initializedPromise: Promise<void>;
   private _recentEventEntries: EventEntry[] = [];
   private _consoleLog: LogFile;
-  private _disposables: Disposable[];
+  private _disposables: Disposable[] = [];
+  // rechrome: which of Chrome's tabs this is.
+  readonly targetId: string | undefined;
+  // rechrome: the extension is being reloaded. The page is closed, but the tab isn't.
+  isAway = false;
+  private _pageTraits!: ReturnType<typeof traitsOf>;
   readonly actionTimeoutOptions: { timeout?: number; };
   readonly navigationTimeoutOptions: { timeout?: number; };
   readonly expectTimeoutOptions: { timeout?: number; };
@@ -118,7 +125,18 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     this.context = context;
     this.page = page;
     this._onPageClose = onPageClose;
-    const p = page;
+    this.targetId = targetIdOf(page);
+    this._listen();
+    const wallTime = Date.now();
+    this._consoleLog = new LogFile(this.context, wallTime, 'console', 'Console');
+    this._initializedPromise = this._initialize();
+    this.actionTimeoutOptions = { timeout: context.config.timeouts?.action };
+    this.navigationTimeoutOptions = { timeout: context.config.timeouts?.navigation };
+    this.expectTimeoutOptions = { timeout: context.config.timeouts?.expect };
+  }
+
+  private _listen() {
+    const p = this.page;
     this._disposables = [
       eventsHelper.addEventListener(p, 'console', event => this._handleConsoleMessage(messageToConsoleMessage(event))),
       eventsHelper.addEventListener(p, 'pageerror', error => this._handleConsoleMessage(pageErrorToConsoleMessage(error))),
@@ -141,13 +159,43 @@ export class Tab extends EventEmitter<TabEventsInterface> {
       }),
     ];
     // eslint-disable-next-line no-restricted-syntax
-    (page as any)[tabSymbol] = this;
-    const wallTime = Date.now();
-    this._consoleLog = new LogFile(this.context, wallTime, 'console', 'Console');
-    this._initializedPromise = this._initialize();
-    this.actionTimeoutOptions = { timeout: context.config.timeouts?.action };
-    this.navigationTimeoutOptions = { timeout: context.config.timeouts?.navigation };
-    this.expectTimeoutOptions = { timeout: context.config.timeouts?.expect };
+    (p as any)[tabSymbol] = this;
+    this._pageTraits = traitsOf(p);
+  }
+
+  // rechrome: the extension was reloaded, and the debugger is on Chrome's tab again. For Playwright that's a new page. What it
+  // was told to be and has said is there already (Page.goOnFrom in the server).
+  goOnWith(page: playwright.Page) {
+    void disposeAll(this._disposables);
+    // eslint-disable-next-line no-restricted-syntax -- there is no API to read these.
+    const { _timeoutSettings } = this.page as any;
+    page.setDefaultTimeout(_timeoutSettings.defaultTimeout());
+    page.setDefaultNavigationTimeout(_timeoutSettings.defaultNavigationTimeout());
+    this.page = page;
+    this._listen();
+    this._initializedPromise = this._hearWhatWasSaid();
+    this.crashed = false;
+    this.isAway = false;
+  }
+
+  // What the page has said after the extension went away.
+  private async _hearWhatWasSaid() {
+    // By then the listeners are in place.
+    await this.page.requests().catch(() => []);
+    const { messages, errors } = toServer(this.page)?.saidSince() ?? { messages: [], errors: [] };
+    for (const message of messages) {
+      // The server's have the same methods.
+      this._handleConsoleMessage(messageToConsoleMessage(message as unknown as playwright.ConsoleMessage));
+    }
+    for (const { error } of errors)
+      this._handleConsoleMessage(pageErrorToConsoleMessage(error));
+  }
+
+  // rechrome: what is on this page only because a command put it there, and what a new page doesn't have.
+  leftOnPage(): string[] {
+    const page = toServer(this.page);
+    const isHeld = page?.keyboard.isHeld() || page?.mouse.isHeld();
+    return [...extras('page', this.page, this._pageTraits), ...(isHeld ? ['a key or mouse button that is held down'] : [])];
   }
 
   async dispose() {
@@ -284,6 +332,12 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   }
 
   private _onClose() {
+    if (!this.isAway)
+      this.drop();
+  }
+
+  // rechrome: the tab is gone in Chrome, too.
+  drop() {
     this._clearCollectedArtifacts();
     this._onPageClose(this);
   }
@@ -338,7 +392,7 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     try {
       this.context.checkUrlAllowed(url);
     } catch (e) {
-      await this._leaveStartPage();
+      await this.leaveStartPage();
       throw e;
     }
     await this.navigate(url, options);
@@ -378,12 +432,13 @@ export class Tab extends EventEmitter<TabEventsInterface> {
         e.message.includes('net::ERR_ABORTED') // chromium
         || e.message.includes('Download is starting'); // firefox + webkit
       if (!mightBeDownload) {
-        await this._leaveStartPage();
+        abortDownloadEvent();
+        await this.leaveStartPage();
         throw e;
       }
       // on chromium, the download event is fired *after* page.goto rejects, so we wait a lil bit
       const download = await downloadEvent;
-      await this._leaveStartPage();
+      await this.leaveStartPage();
       if (!download)
         throw e;
       // Make sure other "download" listeners are notified first.
@@ -405,7 +460,7 @@ export class Tab extends EventEmitter<TabEventsInterface> {
 
   // rechrome: a session's tab starts at a page of the extension. It doesn't stay there when the first address is refused or
   // doesn't answer, or when Chrome shows no page for it, as for a download.
-  private async _leaveStartPage() {
+  async leaveStartPage() {
     if (/^chrome-extension:\/\/\w+\/(connect|session)\.html\?/.test(this.page.url()))
       await this.page.goto('about:blank', this.navigationTimeoutOptions).catch(() => {});
   }

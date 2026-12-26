@@ -54,7 +54,8 @@ import { BridgeAttempt } from './bridgeAttempt';
 import { logUnhandledError } from './log';
 import { ExtensionProtocolV1 } from './cdpRelayV1';
 import { ExtensionProtocolV2 } from './cdpRelayV2';
-import { mayLoadWithoutWindow, mayOpenFirstWindow, offersTabs } from './chromeProfile';
+import { isRunning, mayLoadWithoutWindow, mayOpenFirstWindow, offersTabs } from './chromeProfile';
+import { extensionLink, rechSession, sealFor } from './extensionLink';
 import * as protocol from './protocol';
 
 import type websocket from 'ws';
@@ -76,6 +77,14 @@ const BLANK_PAGE_MS = 3_000;
 // rechrome: how long a session tries to open over the daemon's link to the extension.
 const linkTimeout = () => Number(process.env.PWMCP_TEST_LINK_TIMEOUT) || 20_000;
 
+// rechrome: how long a session waits for an extension that was reloaded. It is back after 1 to 3 seconds, or later on a
+// busy computer. Commands wait as long, and rech gives up on them after a minute.
+const awayTimeout = () => Number(process.env.PWMCP_TEST_AWAY_TIMEOUT) || 40_000;
+const AWAY_TRY_MS = 15_000;
+const AWAY_RETRY_MS = 300;
+// Tabs that wait shorter than this may be closed by then.
+const MIN_GRACE_MS = 20_000;
+
 type CDPCommand = {
   id: number;
   sessionId?: string;
@@ -96,6 +105,25 @@ export interface ExtensionSession {
   endTabs(params: any): Promise<any>;
   // A session in the background may bring a tab to the front only while `action` runs.
   inFront<T>(action: () => Promise<T>): Promise<T>;
+  guest?: ExtensionGuest;
+  // Set when the session outlives a reload of the extension: over which link it comes back, and as whom.
+  readonly comesBack: { link: string, session: string, opener: string } | undefined;
+  // The extension has to stay for now, or a download would be lost.
+  readonly isBusy: boolean;
+  readonly isAway: boolean;
+  // Resolves once the extension is there again, or the session has ended.
+  whenBack(): Promise<void>;
+  // Called when it goes away, and when the session goes on after that.
+  onchange?: (isAway: boolean) => void;
+}
+
+// rechrome: who works with the session's pages. While the extension is reloaded, Chrome keeps the tabs, but the debugger
+// leaves them: Playwright's pages close, and the same tabs come back as new ones.
+export interface ExtensionGuest {
+  // Before the pages close. They can still say what they know. Called again if the extension goes away once more.
+  onAway(): Promise<void>;
+  // Resolves when the pages of these targets are there.
+  onBack(targetIds: string[], isGoneAgain: AbortSignal): Promise<void>;
 }
 
 // The extension closes the connection itself with code 1000 and a reason. Chrome sends 1001 when the
@@ -113,14 +141,6 @@ export function sessionEnd(code: number, reason: string): SessionEnd {
   if (code === 1001)
     return { cause: 'extension-gone', detail: 'the extension was reloaded, turned off or its worker stopped' };
   return { cause: 'relay-lost', detail: `the connection to Chrome broke (code ${code}): Chrome quit or crashed` };
-}
-
-// rechrome: `opener` has the daemon open a session over its link, `link` is what the extension needs to know to make one.
-function extensionLink(): { opener?: string, ticket?: string, link?: object } | undefined {
-  try {
-    return JSON.parse(process.env.PLAYWRIGHT_MCP_EXTENSION_LINK!);
-  } catch {
-  }
 }
 
 export class CDPRelayServer implements ExtensionSession {
@@ -143,6 +163,11 @@ export class CDPRelayServer implements ExtensionSession {
   private _inFront = 0;
   info: ExtensionInfo | undefined;
   end: SessionEnd | undefined;
+  guest: ExtensionGuest | undefined;
+  onchange: ((isAway: boolean) => void) | undefined;
+  private _clientName = '';
+  private _away: ManualPromise<void> | undefined;
+  private _isStopped = false;
 
   constructor(server: http.Server, browserChannel: string, executablePath?: string) {
     this._wsHost = addressToString(server.address(), { protocol: 'ws' });
@@ -180,6 +205,7 @@ export class CDPRelayServer implements ExtensionSession {
 
   async establishExtensionConnection(clientName: string) {
     debugLogger('Establishing extension connection');
+    this._clientName = clientName;
     const isOpen = await this._openOverLink(clientName);
     this._attempt.record(isOpen ? 'link' : 'launch');
     this._attemptExpires = Date.now() + extensionConnectionTimeout();
@@ -230,8 +256,7 @@ export class CDPRelayServer implements ExtensionSession {
     url.searchParams.delete('token');
     const userDataDir = this._userDataDir() ?? defaultChromeUserDataDir();
     const directory = process.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY;
-    // Where the connect page would open. The daemon uses the link only if the extension runs there.
-    const folder = directory && path.join(userDataDir, directory);
+    const folder = this._profileFolder();
     // If it takes longer, the connect page still has time to connect before the client gives up.
     const signal = AbortSignal.timeout(linkTimeout());
     const ask = async (more: { started?: boolean, firstWindow?: boolean, usersWindow?: boolean } = {}): Promise<{ opened?: boolean, closed?: boolean, windowless?: boolean, start?: boolean }> => {
@@ -282,6 +307,12 @@ export class CDPRelayServer implements ExtensionSession {
     };
     // On a busy computer the answer can take longer than the connection itself.
     return await Promise.race([open(), this._extensionConnectionPromise.then(() => true)]);
+  }
+
+  // Where the connect page would open. The daemon uses the link only if the extension runs there.
+  private _profileFolder(): string | undefined {
+    const directory = process.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY;
+    return directory && path.join(this._userDataDir() ?? defaultChromeUserDataDir(), directory);
   }
 
   // From then on the extension connects to the daemon by itself. It refuses when the user only allowed this
@@ -374,24 +405,136 @@ export class CDPRelayServer implements ExtensionSession {
   }
 
   async endTabs(params: any): Promise<any> {
+    await this.whenBack();
     if (!this.info?.version)
       throw new Error('This extension does not close tabs itself');
+    if (!this._extensionConnection)
+      throw new Error('Extension not connected');
     const blankPage = this._handler.nextBlankPage?.();
-    const report = await this._extensionConnection!.send('rechrome.endTabs', [params]);
-    // The extension has sent the last tab to about:blank. Only as long as the session is there does it get to a page that
-    // belongs to nobody, over one with an error (blankPage.ts).
+    const report = await this._extensionConnection.send('rechrome.endTabs', [params]);
+    // The extension leaves a blank tab in place of the last one. Before 0.2.8, it sends that one to about:blank, and only as long
+    // as the session is there does it get to a page that belongs to nobody (blankPage.ts).
     if (report.blanked)
       await raceAgainstDeadline(async () => blankPage, monotonicTime() + BLANK_PAGE_MS);
     return report;
   }
 
   async inFront<T>(action: () => Promise<T>): Promise<T> {
+    await this.whenBack();
     ++this._inFront;
     try {
       return await action();
     } finally {
       --this._inFront;
     }
+  }
+
+  get isBusy(): boolean {
+    return !!this._handler.isBusy;
+  }
+
+  // The extension keeps the tabs of a session that it knows by name, and can be asked for them only over the link.
+  get comesBack(): { link: string, session: string, opener: string } | undefined {
+    const { opener, link } = extensionLink() ?? {};
+    const { session, graceMs = 0 } = rechSession();
+    if (!this.guest || !this.info?.version || !opener || !link || !session || graceMs < MIN_GRACE_MS || !this._handler.onExtensionBack)
+      return undefined;
+    return { link: link.id, session, opener };
+  }
+
+  get isAway(): boolean {
+    return !!this._away;
+  }
+
+  async whenBack(): Promise<void> {
+    await this._away;
+  }
+
+  // Chrome says "going away" when the extension is reloaded or its worker stops, and nothing if the worker crashed. It says
+  // nothing either when it quits itself, and then the tabs are gone.
+  private _mayComeBack(code: number): boolean {
+    return !this._isStopped && this._cdpConnection?.readyState === ws.OPEN && !!this.comesBack
+      && (code === 1001 || code === 1006 && this._isChromeRunning());
+  }
+
+  private _isChromeRunning(): boolean {
+    return isRunning(this._userDataDir() ?? defaultChromeUserDataDir());
+  }
+
+  // Never starts Chrome, and opens no connect page: the user has just reloaded the extension, or nobody is there at all.
+  private async _comeBack(code: number, end: SessionEnd): Promise<void> {
+    const away = this._away = new ManualPromise<void>();
+    const deadline = Date.now() + Math.min(awayTimeout(), rechSession().graceMs!);
+    this._attempt.record('away', end.cause);
+    this.onchange?.(true);
+    let isBack: boolean | undefined;
+    while (isBack === undefined && !this._isStopped && Date.now() < deadline && (code === 1001 || this._isChromeRunning())) {
+      try {
+        isBack = await this._tryToComeBack(AbortSignal.timeout(Math.max(1, Math.min(AWAY_TRY_MS, deadline - Date.now()))));
+      } catch (error) {
+        debugLogger('The extension is not back yet:', error);
+      }
+      if (isBack)
+        break;
+      this._dropExtensionConnection();
+      await new Promise(resolve => setTimeout(resolve, AWAY_RETRY_MS));
+    }
+    this._away = undefined;
+    if (isBack) {
+      this._attempt.record('back');
+      this.onchange?.(false);
+    } else {
+      this._endSession(isBack === false ? { cause: 'tab-closed', detail: 'its tabs were gone when the extension came back' } : end);
+    }
+    away.resolve();
+  }
+
+  // Undefined when the extension can't be asked yet, or went away once more. False when it has none of the tabs any more.
+  private async _tryToComeBack(signal: AbortSignal): Promise<boolean | undefined> {
+    await this.guest!.onAway();
+    this._handler.onExtensionAway!();
+    this._extensionConnectionPromise = new ManualPromise<void>();
+    void this._extensionConnectionPromise.catch(logUnhandledError);
+    const hasTabs = await this._askForTabs(signal);
+    if (!hasTabs)
+      return hasTabs;
+    await raceAgainst([signal], this._extensionConnectionPromise);
+    const connection = this._extensionConnection;
+    if (!connection)
+      return undefined;
+    const signals = [signal, connection.closed];
+    await raceAgainst(signals, this._handler.ready());
+    // An extension that doesn't know the question opens a new tab.
+    if (!this.info?.tookBack)
+      return false;
+    const targetIds = await raceAgainst(signals, this._handler.onExtensionBack!());
+    await raceAgainst(signals, this.guest!.onBack(targetIds, connection.closed));
+    return true;
+  }
+
+  private _dropExtensionConnection(): void {
+    const connection = this._extensionConnection;
+    this._extensionConnection = null;
+    if (!connection)
+      return;
+    connection.onclose = undefined;
+    connection.onmessage = undefined;
+    connection.close('trying again');
+  }
+
+  private async _askForTabs(signal: AbortSignal): Promise<boolean | undefined> {
+    const { opener, link } = extensionLink()!;
+    this._attemptExpires = Date.now() + extensionConnectionTimeout();
+    const url = this._connectPageUrl(this._clientName);
+    url.searchParams.delete('token');
+    // That was about the tabs that an earlier session of this name had.
+    url.searchParams.set('rech', JSON.stringify({ ...rechSession(), fresh: undefined }));
+    const ask = async () => {
+      const response = await fetch(opener!, { method: 'POST', headers: { authorization: `Link ${link!.id}` }, body: sealFor(link!, { url: url.href, folder: this._profileFolder() }), signal });
+      const { opened, noTabs } = await response.json();
+      return opened ? true : noTabs ? false : undefined;
+    };
+    return await Promise.race([ask(), this._extensionConnectionPromise.then(() => true)]);
   }
 
   stop(): void {
@@ -448,6 +591,7 @@ export class CDPRelayServer implements ExtensionSession {
   }
 
   private _closeExtensionConnection(reason: string) {
+    this._isStopped = true;
     this._extensionConnection?.close(reason);
     if (!this._extensionConnectionPromise.isDone())
       this._extensionConnectionPromise.reject(new Error(reason));
@@ -467,10 +611,16 @@ export class CDPRelayServer implements ExtensionSession {
     this._extensionConnection = new ExtensionConnection(ws);
     this._extensionConnection.onclose = (code, reason) => {
       debugLogger('Extension WebSocket closed:', code, reason);
-      this.end = sessionEnd(code, reason);
-      this._attempt.record('closed', this.end.cause);
-      this._handler.onExtensionDisconnect(reason || this.end.detail);
-      this._closeCDPConnection(`Extension disconnected: ${reason || code}`);
+      const end = sessionEnd(code, reason);
+      if (!this._away && !this._mayComeBack(code)) {
+        this._endSession(end, reason || end.detail, reason || String(code));
+        return;
+      }
+      this._extensionConnection = null;
+      this._handler.onExtensionDisconnect(end.detail);
+      // If it went away once more, _comeBack() is on it.
+      if (!this._away)
+        void this._comeBack(code, end);
     };
     this._extensionConnection.onmessage = (method, params) => {
       if (method === 'extension.initialized')
@@ -478,6 +628,13 @@ export class CDPRelayServer implements ExtensionSession {
       this._handler.handleExtensionEvent(method, params);
     };
     this._extensionConnectionPromise.resolve();
+  }
+
+  private _endSession(end: SessionEnd, reason = end.detail, closeReason = reason) {
+    this.end = end;
+    this._attempt.record('closed', end.cause);
+    this._handler.onExtensionDisconnect(reason);
+    this._closeCDPConnection(`Extension disconnected: ${closeReason}`);
   }
 
   private async _handlePlaywrightMessage(message: CDPCommand): Promise<void> {
@@ -523,6 +680,16 @@ export class CDPRelayServer implements ExtensionSession {
   }
 }
 
+async function raceAgainst<T>(signals: AbortSignal[], promise: Promise<T>): Promise<T> {
+  return await Promise.race([
+    promise,
+    ...signals.map(signal => new Promise<never>((_, reject) => {
+      const onAbort = () => reject(signal.reason);
+      signal.aborted ? onAbort() : signal.addEventListener('abort', onAbort, { once: true });
+    })),
+  ]);
+}
+
 type ExtensionResponse = {
   id?: number;
   method?: string;
@@ -533,6 +700,9 @@ type ExtensionResponse = {
 
 class ExtensionConnection {
   private readonly _ws: WebSocket;
+  private readonly _closed = new AbortController();
+  // rechrome
+  readonly closed = this._closed.signal;
   private readonly _callbacks = new Map<number, { resolve: (o: any) => void, reject: (e: Error) => void, error: Error }>();
   private _lastId = 0;
 
@@ -564,6 +734,7 @@ class ExtensionConnection {
 
   close(message: string) {
     debugLogger('closing extension connection:', message);
+    this._closed.abort(new Error(message));
     if (this._ws.readyState === ws.OPEN)
       this._ws.close(1000, message);
   }
@@ -608,6 +779,7 @@ class ExtensionConnection {
   private _onClose(code: number, reason: Buffer) {
     debugLogger(`<ws closed> code=${code} reason=${reason}`);
     this._dispose();
+    this._closed.abort(new Error('The extension is gone again'));
     this.onclose?.(code, reason.toString());
   }
 

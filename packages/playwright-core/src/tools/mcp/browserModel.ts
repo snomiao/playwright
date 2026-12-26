@@ -70,8 +70,9 @@ export class BrowserModel {
   private _tabSessions = new Map<number, TabSession>();
   private _autoAttach = false;
   private _nextSessionId = 1;
-  // rechrome
+  // rechrome: see blankPage.ts
   private _blankPage = new ManualPromise<void>();
+  private _blankLoaders = new Map<string, string>();
 
   // rechrome: with `_background`, new tabs open behind the one the user looks at.
   constructor(sendToExtension: SendCommand, private readonly _background = false) {
@@ -134,6 +135,14 @@ export class BrowserModel {
       this._detachTab(source.tabId);
   }
 
+  // rechrome: the extension is away, and the debugger with it. Its tabs come back as targets with the same ids.
+  onExtensionAway(): void {
+    this._autoAttach = false;
+    this._knownTabs.clear();
+    for (const tabId of [...this._tabSessions.keys()])
+      this._detachTab(tabId);
+  }
+
   // ─── Playwright → model commands ──────────────────────────────────────
 
   // Turn auto-attach on and attach to every tab we already know about.
@@ -169,6 +178,11 @@ export class BrowserModel {
   // rechrome: also the id of the page's main frame.
   targetIdOf(tabId: number): string | undefined {
     return this._tabSessions.get(tabId)?.targetInfo?.targetId;
+  }
+
+  // rechrome
+  targetIds(): string[] {
+    return [...this._tabSessions.values()].map(session => session.targetInfo?.targetId);
   }
 
   getTargetInfo(sessionId: string | undefined): any {
@@ -208,7 +222,7 @@ export class BrowserModel {
     return method === 'Page.getNavigationHistory' ? withoutStartPage(result) : result;
   }
 
-  // rechrome: the next time that a tab gets to a blank page and stays there.
+  // rechrome: the next time that a tab gets to a blank page and stays there, or that the last tab goes.
   nextBlankPage(): Promise<void> {
     return this._blankPage = new ManualPromise();
   }
@@ -230,7 +244,7 @@ export class BrowserModel {
     const blankPages = new BlankPages(targetInfo?.targetId,
         (method, params) => this._sendToExtension('chrome.debugger.sendCommand', [{ tabId }, method, params]),
         (method, params) => this._emit({ sessionId, method, params }),
-        () => this._blankPage.resolve());
+        () => this._blankPage.resolve(), this._blankLoaders);
     const tabSession: TabSession = { tabId, sessionId, targetInfo, childSessions: new Set(), blankPages };
     this._tabSessions.set(tabId, tabSession);
     this._emit({
@@ -249,6 +263,8 @@ export class BrowserModel {
     if (!tabSession)
       return;
     this._tabSessions.delete(tabId);
+    if (!this._tabSessions.size)
+      this._blankPage.resolve(); // rechrome
     this._emit({
       method: 'Target.detachedFromTarget',
       params: {

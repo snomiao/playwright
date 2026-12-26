@@ -53,6 +53,11 @@ export class Keyboard {
     this._page = page;
   }
 
+  // rechrome
+  isHeld(): boolean {
+    return this._pressedKeys.size > 0;
+  }
+
   async apiDown(progress: Progress, key: string) {
     await progress.race(this._page.instrumentation.onBeforeInputAction(this._page, progress.metadata));
     await this.down(progress, key);
@@ -211,6 +216,17 @@ export class Mouse {
 
   private _currentPoint() {
     return { x: this._x, y: this._y };
+  }
+
+  // rechrome: see Page.goOnFrom().
+  goOnFrom(former: Mouse) {
+    this._x = former._x;
+    this._y = former._y;
+  }
+
+  // rechrome
+  isHeld(): boolean {
+    return this._buttons.size > 0;
   }
 
   async apiMove(progress: Progress, x: number, y: number, options: { steps?: number, forClick?: boolean } = {}) {

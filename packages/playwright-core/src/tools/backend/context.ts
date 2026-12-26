@@ -25,12 +25,13 @@ import { eventsHelper } from '@utils/eventsHelper';
 import { isPathInside, isSystemDirectory, isWritable } from '@utils/fileUtils';
 import { playwright } from '../../inprocess';
 
+import { extras, targetIdOf, toServer, traitsOf } from './extensionAway';
 import { Tab } from './tab';
 
 import type * as playwrightTypes from '../../..';
 import type { SessionLog } from './sessionLog';
 import type { Disposable } from '@isomorphic/disposable';
-import type { ToolCapability } from './tool';
+import type { ModalState, ToolCapability } from './tool';
 
 const testDebug = debug('pw:mcp:test');
 
@@ -100,6 +101,7 @@ export class Context {
   private _browserContextPromise: Promise<playwrightTypes.BrowserContext> | undefined;
   private _tabs: Tab[] = [];
   private _currentTab: Tab | undefined;
+  private _browserContextTraits: ReturnType<typeof traitsOf> | undefined;
   private _routes: RouteEntry[] = [];
   private _video: {
     params: VideoParams;
@@ -270,11 +272,57 @@ export class Context {
   }
 
   private _onPageCreated(page: playwrightTypes.Page) {
-    const tab = new Tab(this, page, tab => this._onPageClosed(tab));
-    this._tabs.push(tab);
-    if (!this._currentTab)
-      this._currentTab = tab;
+    // rechrome: a tab that was away is back.
+    const former = this._tabs.find(tab => tab.isAway && tab.targetId === targetIdOf(page));
+    if (former) {
+      former.goOnWith(page);
+    } else {
+      const tab = new Tab(this, page, tab => this._onPageClosed(tab));
+      this._tabs.push(tab);
+      if (!this._currentTab)
+        this._currentTab = tab;
+    }
     this._startPageVideo(page).catch(() => {});
+  }
+
+  // rechrome: the extension is being reloaded, see extensionAway.ts. The first time for `isNew`: it may go away again before it is back.
+  tabsGoAway(isNew: boolean) {
+    for (const tab of this._tabs)
+      tab.isAway = true;
+    if (isNew)
+      toServer(this._rawBrowserContext)?.tabsGoAway();
+  }
+
+  // rechrome: what a reload of the extension would break off.
+  underWay(): string[] {
+    // eslint-disable-next-line no-restricted-syntax -- there is no API to ask for this.
+    const { _isTracing } = this._rawBrowserContext.tracing as any;
+    return [
+      ...(this._runningToolName ? ['a command'] : []),
+      ...(this.debugger().pausedDetails() ? ['a paused script'] : []),
+      ...(this._video ? ['a video recording'] : []),
+      ...(_isTracing ? ['a trace recording'] : []),
+    ];
+  }
+
+  // rechrome: what would be gone after it, or not work as long as it takes: a page is online then, and no route catches its
+  // requests.
+  wouldLose(): string[] {
+    const { _options: options } = toServer(this._rawBrowserContext) ?? {};
+    return [
+      ...(options?.offline ? ['being offline'] : []),
+      ...(this._browserContextTraits ? extras('context', this._rawBrowserContext, this._browserContextTraits) : []),
+      ...this._tabs.flatMap(tab => tab.modalStates().map(nameOf)),
+      ...(this._tabs.some(tab => tab.crashed) ? ['a tab that has crashed'] : []),
+    ];
+  }
+
+  // rechrome: Chrome closes dialogs when the debugger leaves.
+  takeModalStates(): string[] {
+    return this._tabs.flatMap(tab => tab.modalStates().map(state => {
+      tab.clearModalState(state);
+      return nameOf(state);
+    }));
   }
 
   private _onPageClosed(tab: Tab) {
@@ -371,6 +419,7 @@ export class Context {
     for (const page of browserContext.pages())
       this._onPageCreated(page);
     this._disposables.push(eventsHelper.addEventListener(browserContext, 'page', page => this._onPageCreated(page)));
+    this._browserContextTraits = traitsOf(browserContext);
 
     return browserContext;
   }
@@ -393,6 +442,8 @@ export class Context {
     };
   }
 }
+
+const nameOf = (state: ModalState) => state.type === 'dialog' ? 'an open dialog' : 'an open file chooser';
 
 function originOrHostGlob(originOrHost: string) {
   // Support wildcard port patterns like "http://localhost:*" or "https://example.com:*"

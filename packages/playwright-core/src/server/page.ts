@@ -184,6 +184,13 @@ export class Page extends SdkObject<PageEventMap> {
   private _fileChooserInterceptedBy = new Set<any>();
   private readonly _pageBindings = new Map<string, PageBinding>();
   initScripts: InitScript[] = [];
+  // rechrome: the last number that a ref of this page has, and the one after which its refs begin.
+  lastRef = 0;
+  refsAfter = 0;
+  // rechrome: set for the page of a tab that was away and has come back.
+  former: FormerPage | undefined;
+  private _saidBefore = new Set<ConsoleMessage | PageError>();
+  private _lastMessageAt = 0;
   readonly screenshotter: Screenshotter;
   readonly frameManager: frames.FrameManager;
   private _workers = new Map<string, Worker>();
@@ -240,9 +247,10 @@ export class Page extends SdkObject<PageEventMap> {
     this._initialized = error || this;
     this.emitOnContext(BrowserContext.Events.Page, this);
 
-    for (const pageError of this._pageErrors)
+    const { errors, messages } = this.saidSince();
+    for (const pageError of errors)
       this.emitOnContext(BrowserContext.Events.PageError, pageError, this);
-    for (const message of this._consoleMessages)
+    for (const message of messages)
       this.emitOnContext(BrowserContext.Events.Console, message);
 
     // It may happen that page initialization finishes after Close event has already been sent,
@@ -398,7 +406,19 @@ export class Page extends SdkObject<PageEventMap> {
     await PageBinding.dispatch(this, payload, context);
   }
 
+  // rechrome: the browser tells whoever attaches to a page what it has said before. A page that goes on knows that.
+  private _isKnown(timestamp: number): boolean {
+    if (this.former && timestamp <= this.former.page._lastMessageAt)
+      return true;
+    this._lastMessageAt = Math.max(this._lastMessageAt, timestamp);
+    return false;
+  }
+
   addConsoleMessage(worker: Worker | null, type: string, args: js.JSHandle[], location: types.ConsoleMessageLocation, text: string | undefined, timestamp: number) {
+    if (this._isKnown(timestamp)) {
+      args.forEach(arg => arg.dispose());
+      return;
+    }
     const message = new ConsoleMessage(this, worker, type, text, args, location, timestamp);
     const intercepted = this.frameManager.interceptConsoleMessage(message);
     if (intercepted) {
@@ -427,7 +447,9 @@ export class Page extends SdkObject<PageEventMap> {
     return marked === -1 ? this._consoleMessages : this._consoleMessages.slice(marked + 1);
   }
 
-  addPageError(error: Error, location: types.ConsoleMessageLocation) {
+  addPageError(error: Error, location: types.ConsoleMessageLocation, timestamp = 0) {
+    if (timestamp && this._isKnown(timestamp))
+      return;
     const pageError: PageError = { error, location };
     this._pageErrors.push(pageError);
     ensureArrayLimit(this._pageErrors, 200); // Avoid unbounded memory growth.
@@ -638,6 +660,41 @@ export class Page extends SdkObject<PageEventMap> {
       this.delegate.updateEmulatedViewportSize().catch(() => {});
       throw error;
     }
+  }
+
+  // rechrome: this is the tab that `former` was (see CRBrowserContext.tabsGoAway). What that page was told to be goes for this
+  // one, too, and what it has said is still true. Called before the page talks to the browser, which then hears it all.
+  goOnFrom(former: FormerPage, refsAfter: number) {
+    this.former = former;
+    this.refsAfter = this.lastRef = refsAfter;
+    const { page } = former;
+    page.former = undefined;
+    this._consoleMessages = page._consoleMessages.map(message => {
+      // Without its arguments: they were in the former page.
+      const copy = new ConsoleMessage(this, null, message.type(), message.text(), [], message.location(), message.timestamp());
+      (copy as any)[navigationMarkSymbol] = (message as any)[navigationMarkSymbol];
+      return copy;
+    });
+    this._pageErrors = [...page._pageErrors];
+    this._saidBefore = new Set([...this._consoleMessages, ...this._pageErrors]);
+    this._lastMessageAt = page._lastMessageAt;
+    this._extraHTTPHeaders = page._extraHTTPHeaders;
+    this._emulatedMedia = { ...page._emulatedMedia };
+    this._emulatedSize = page._emulatedSize;
+    this.initScripts = page.initScripts.map(script => new InitScript(this, script.source));
+    this.mouse.goOnFrom(page.mouse);
+  }
+
+  // rechrome: without what the former page has said.
+  saidSince(): { messages: ConsoleMessage[], errors: PageError[] } {
+    const isNew = (said: ConsoleMessage | PageError) => !this._saidBefore.has(said);
+    return { messages: this._consoleMessages.filter(isNew), errors: this._pageErrors.filter(isNew) };
+  }
+
+  // rechrome: whether the frame has loaded since the page went away. Its init scripts haven't run in there.
+  hasLoadedSince(frameId: string): boolean {
+    const documentId = this.frameManager.frame(frameId)?._currentDocument.documentId;
+    return this.former?.documents.get(frameId) !== documentId;
   }
 
   setEmulatedSizeFromWindowOpen(emulatedSize: EmulatedSize) {
@@ -1056,6 +1113,9 @@ export class PageBinding extends DisposableObject {
   }
 }
 
+// rechrome: a page of the browser's that went away without closing there, and the documents that it had then, by frame.
+export type FormerPage = { page: Page, documents: Map<string, string | undefined> };
+
 export class InitScript extends DisposableObject {
   readonly source: string;
 
@@ -1091,6 +1151,7 @@ export async function ariaSnapshotForFrame(progress: Progress, frame: frames.Fra
       }, {
         mode: options.mode ?? 'default',
         refPrefix: frame.seq ? 'f' + frame.seq : '',
+        refsAfter: frame._page.refsAfter,
         track: options.track,
         doNotRenderActive: options.doNotRenderActive,
         info: options.info,
@@ -1101,6 +1162,7 @@ export async function ariaSnapshotForFrame(progress: Progress, frame: frames.Fra
         return continuePolling;
       if (snapshotOrRetry === false)
         throw new NonRecoverableDOMError(`Selector "${stringifySelector(options.info!.parsed)}" does not match any element`);
+      frame._page.lastRef = Math.max(frame._page.lastRef, snapshotOrRetry.lastRef);
       return snapshotOrRetry;
     } catch (e) {
       if (frame.isNonRetriableError(e))

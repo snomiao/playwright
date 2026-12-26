@@ -67,6 +67,22 @@ export class ExtensionProtocolV2 implements ExtensionProtocolHandler {
     return this._model.nextBlankPage();
   }
 
+  onExtensionAway(): void {
+    this._ready = new ManualPromise<void>();
+    void this._ready.catch(logUnhandledError);
+    this._downloads.onExtensionAway();
+    this._model.onExtensionAway();
+  }
+
+  async onExtensionBack(): Promise<string[]> {
+    await this._model.enableAutoAttach();
+    return this._model.targetIds();
+  }
+
+  get isBusy(): boolean {
+    return this._downloads.isBusy;
+  }
+
   handleExtensionEvent(method: string, params: any): void {
     switch (method) {
       case 'chrome.debugger.onEvent': {

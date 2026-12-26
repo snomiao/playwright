@@ -92,6 +92,8 @@ export class CRPage implements PageDelegate {
     // Create a unique utility world for this Playwright instance, just in case there
     // are multiple instances of Playwright connected to the same browser page.
     this.utilityWorldName = `__playwright_utility_world_${this._page.guid}`;
+    // rechrome
+    browserContext.goOnFromFormer(this);
     this._networkManager = new CRNetworkManager(this._page, null);
     // Sync any browser context state to the network manager. This does not talk over CDP because
     // we have not connected any sessions to the network manager yet.
@@ -429,7 +431,7 @@ class FrameSession {
       eventsHelper.addEventListener(this._client, 'Page.navigatedWithinDocument', event => this._onFrameNavigatedWithinDocument(event.frameId, event.url)),
       eventsHelper.addEventListener(this._client, 'Runtime.bindingCalled', event => this._onBindingCalled(event)),
       eventsHelper.addEventListener(this._client, 'Runtime.consoleAPICalled', event => this._onConsoleAPI(event)),
-      eventsHelper.addEventListener(this._client, 'Runtime.exceptionThrown', exception => this._handleException(exception.exceptionDetails)),
+      eventsHelper.addEventListener(this._client, 'Runtime.exceptionThrown', exception => this._handleException(exception.exceptionDetails, exception.timestamp)),
       eventsHelper.addEventListener(this._client, 'Runtime.executionContextCreated', event => this._onExecutionContextCreated(event.context)),
       eventsHelper.addEventListener(this._client, 'Runtime.executionContextDestroyed', event => this._onExecutionContextDestroyed(event.executionContextId)),
       eventsHelper.addEventListener(this._client, 'Runtime.executionContextsCleared', event => this._onExecutionContextsCleared()),
@@ -474,9 +476,10 @@ class FrameSession {
     // so we have to buffer events instead.
     this._bufferedAttachedToTargetEvents = [];
 
+    let gotFrameTree: Promise<any>;
     const promises: Promise<any>[] = [
       this._client.send('Page.enable'),
-      this._client.send('Page.getFrameTree').then(({ frameTree }) => {
+      gotFrameTree = this._client.send('Page.getFrameTree').then(({ frameTree }) => {
         if (this._isMainFrame()) {
           this._handleFrameTree(frameTree);
           this._addRendererListeners();
@@ -545,8 +548,9 @@ class FrameSession {
       if (!skipDefaultOverrides)
         promises.push(this._updateEmulateMedia());
       promises.push(this._updateFileChooserInterception(true));
-      for (const initScript of this._crPage._page.allInitScripts())
-        promises.push(this._evaluateOnNewDocument(initScript, 'main', true /* runImmediately */));
+      const addInitScripts = (runImmediately: boolean) => Promise.all(this._crPage._page.allInitScripts().map(initScript => this._evaluateOnNewDocument(initScript, 'main', runImmediately)));
+      // rechrome: in a page that goes on they have run already, unless it has loaded anew meanwhile.
+      promises.push(this._page.former ? gotFrameTree.then(() => addInitScripts(this._page.hasLoadedSince(this._targetId))) : addInitScripts(true));
     }
     promises.push(this._client.send('Runtime.runIfWaitingForDebugger'));
     promises.push(this._firstNonInitialNavigationCommittedPromise);
@@ -859,7 +863,7 @@ class FrameSession {
       const args = event.args.map(o => createHandle(worker.existingExecutionContext!, o));
       this._page.addConsoleMessage(worker, event.type, args, stackTraceToLocation(event.stackTrace), undefined, event.timestamp);
     });
-    session.on('Runtime.exceptionThrown', exception => this._page.addPageError(exceptionToError(exception.exceptionDetails), stackTraceToLocation(exception.exceptionDetails.stackTrace)));
+    session.on('Runtime.exceptionThrown', exception => this._page.addPageError(exceptionToError(exception.exceptionDetails), stackTraceToLocation(exception.exceptionDetails.stackTrace), exception.timestamp));
   }
 
   _onDetachedFromTarget(event: Protocol.Target.detachedFromTargetPayload) {
@@ -957,8 +961,8 @@ class FrameSession {
         event.defaultPrompt));
   }
 
-  _handleException(exceptionDetails: Protocol.Runtime.ExceptionDetails) {
-    this._page.addPageError(exceptionToError(exceptionDetails), stackTraceToLocation(exceptionDetails.stackTrace));
+  _handleException(exceptionDetails: Protocol.Runtime.ExceptionDetails, timestamp: number) {
+    this._page.addPageError(exceptionToError(exceptionDetails), stackTraceToLocation(exceptionDetails.stackTrace), timestamp);
   }
 
   async _onTargetCrashed() {
