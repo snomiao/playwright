@@ -30,6 +30,7 @@ import { ManualPromise } from '@isomorphic/manualPromise';
 
 import { logUnhandledError } from './log';
 import { BrowserModel } from './browserModel';
+import { Downloads } from './downloads';
 
 import type { ExtensionProtocolHandler, SendCommand, SendToCDPClient } from './cdpRelayHandler';
 import type { ExtensionEventsV2 } from './protocol';
@@ -39,9 +40,12 @@ export class ExtensionProtocolV2 implements ExtensionProtocolHandler {
   // Resolved by `extension.initialized`. Purely a handshake signal for the
   // relay — the model itself is oblivious to this phase.
   private _ready = new ManualPromise<void>();
+  // rechrome
+  private _downloads: Downloads;
 
   constructor(sendCommand: SendCommand, background = false) {
     this._model = new BrowserModel(sendCommand, background);
+    this._downloads = new Downloads(tabId => this._model.targetIdOf(tabId));
     void this._ready.catch(logUnhandledError);
   }
 
@@ -51,6 +55,7 @@ export class ExtensionProtocolV2 implements ExtensionProtocolHandler {
 
   connectOverCDP(sendToCDPClient: SendToCDPClient): void {
     this._model.connectOverCDP(sendToCDPClient);
+    this._downloads.emit = sendToCDPClient;
   }
 
   onExtensionDisconnect(reason: string): void {
@@ -80,6 +85,16 @@ export class ExtensionProtocolV2 implements ExtensionProtocolHandler {
         this._model.onTabRemoved(tabId);
         break;
       }
+      case 'rechrome.downloadStarted': {
+        const [download] = params as ExtensionEventsV2['rechrome.downloadStarted']['params'];
+        this._downloads.onStart(download);
+        break;
+      }
+      case 'rechrome.downloadEnded': {
+        const [end] = params as ExtensionEventsV2['rechrome.downloadEnded']['params'];
+        void this._downloads.onEnd(end);
+        break;
+      }
       case 'extension.initialized': {
         this._ready.resolve();
         break;
@@ -93,6 +108,10 @@ export class ExtensionProtocolV2 implements ExtensionProtocolHandler {
         if (sessionId)
           return undefined;
         await this._model.enableAutoAttach();
+        return { result: {} };
+      }
+      case 'Browser.setDownloadBehavior': {
+        this._downloads.folder = params?.downloadPath;
         return { result: {} };
       }
       case 'Target.createTarget':

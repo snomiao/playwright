@@ -268,7 +268,7 @@ export class CRBrowser extends Browser {
     if (payload.state === 'completed')
       this.downloadFinished(payload.guid, '');
     if (payload.state === 'canceled')
-      this.downloadFinished(payload.guid, this._closeReason || 'canceled');
+      this.downloadFinished(payload.guid, this._closeReason || payload.error || 'canceled');
   }
 
   async _closePage(crPage: CRPage) {

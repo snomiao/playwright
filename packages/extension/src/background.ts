@@ -19,6 +19,7 @@ import { RelayConnection, answerInTime, debugLog } from './relayConnection';
 import { PendingConnections, openRelayConnection } from './pendingConnection';
 import { ConnectedTabGroup, cleanupStalePlaywrightGroups, isNonDebuggableUrl } from './connectedTabGroup';
 import { OwnedTabs, rechParams, startPage } from './ownedTabs';
+import { Downloads } from './downloads';
 import { FrontTabs } from './frontTabs';
 import { DaemonLinks } from './daemonLink';
 import { workerVersion } from './version';
@@ -96,6 +97,8 @@ export class PlaywrightExtension {
   private _ownedTabs = new OwnedTabs(tabId => this._isConnected(tabId), session => [...this._comingBack].some(s => s.session === session));
   // rechrome: what the user looks at, for the sessions that work in the background.
   private _frontTabs = new FrontTabs();
+  // rechrome: where the files go that the sessions' pages download. Chrome has no such list without the permission.
+  private _downloads = chrome.downloads ? new Downloads() : undefined;
   // rechrome: while the first window of the profile opens: other sessions that start meanwhile go there.
   private _firstWindow: Promise<chrome.windows.Window> | undefined;
   // rechrome: when the last window closed, and whether it may have had pinned tabs. If only its last tab closed, Chrome
@@ -375,6 +378,7 @@ export class PlaywrightExtension {
       pickedByUser,
       tookBack,
       frontTabs: background ? this._frontTabs : undefined,
+      downloads: this._downloads,
       // Whoever has the token may open sessions anyway. A user who allows one tab doesn't allow more than that.
       takeLink: pickedByUser ? undefined : takeLink,
     });

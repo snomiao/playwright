@@ -28,6 +28,8 @@ import {
   RelayContext, resolveChromeMember,
 } from './protocolHandlers';
 
+export type DownloadStart = { guid: string, url: string, suggestedFilename: string, frameId?: string };
+
 type ProtocolResponse = {
   id?: number;
   method?: string;
@@ -90,6 +92,8 @@ export class RelayConnection {
   ontabcreated?: (tabId: number) => void;
   // rechrome: whether this is the client's own tab group.
   isOurGroup?: (groupId: number) => boolean;
+  // rechrome: a tab has started a download, with what the debugger says about it.
+  ondownload?: (tabId: number, download: DownloadStart) => void;
   // rechrome: commands of our own, `rechrome.*`.
   oncommand?: (method: string, params: any) => Promise<any>;
 
@@ -222,6 +226,8 @@ export class RelayConnection {
     if (tabId === undefined || !this._attachedTabs.has(tabId))
       return;
     this._handler.forwardChromeEvent(fullMethod, args);
+    if (fullMethod === 'chrome.debugger.onEvent' && args[1] === 'Page.downloadWillBegin')
+      this.ondownload?.(tabId, args[2]);
     // chrome.debugger.onDetach is the single source of truth for detach bookkeeping.
     if (fullMethod === 'chrome.debugger.onDetach') {
       this._notifyTabDetached(tabId);
@@ -296,6 +302,11 @@ export class RelayConnection {
       }
     }
     this._sendMessage(response);
+  }
+
+  // rechrome: an event of our own. A client that doesn't know it takes no notice.
+  notify(method: string, ...params: any[]): void {
+    this._sendMessage({ method, params });
   }
 
   private _sendError(code: number, message: string): void {
