@@ -20,7 +20,7 @@ afterAll(() => runningChrome.stop());
 const cleanups: (() => unknown)[] = [];
 afterEach(() => cleanups.splice(0).reverse().forEach(cleanup => cleanup()));
 
-type Answer = { opened?: boolean, noTabs?: boolean } | Response;
+type Answer = { opened?: boolean, noTabs?: boolean, busy?: boolean } | Response;
 
 // As rech's daemon does it.
 function openSealed(sealed: string): any {
@@ -288,6 +288,22 @@ test('a daemon that never answers does not keep a session longer than that', asy
   session.extension.leave();
   await session.closed;
   expect(session.asked).toHaveLength(1);
+}, 30_000);
+
+test('a session waits longer for an extension that is there and only slow, but not for ever', async () => {
+  process.env.PWMCP_TEST_SLOW_TIMEOUT = '3000';
+  cleanups.push(() => delete process.env.PWMCP_TEST_SLOW_TIMEOUT);
+  let isBusy = true;
+  const session = await startSession({ answer: () => isBusy ? { busy: true } : { opened: true }, awayMs: 500 });
+  setTimeout(() => isBusy = false, 1_500);
+  await session.leave();
+  expect(session.relay.end).toBeUndefined();
+
+  isBusy = true;
+  const since = Date.now();
+  session.extension.leave();
+  await session.closed;
+  expect(Date.now() - since).toBeGreaterThan(2_500);
 }, 30_000);
 
 test('a session does not wait for an extension that has ended it, nor for a Chrome that is gone', async () => {
