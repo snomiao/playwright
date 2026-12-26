@@ -63,6 +63,10 @@ export class ExtensionProtocolV2 implements ExtensionProtocolHandler {
       this._ready.reject(new Error(`Extension disconnected before initialization: ${reason}`));
   }
 
+  nextBlankPage(): Promise<void> {
+    return this._model.nextBlankPage();
+  }
+
   handleExtensionEvent(method: string, params: any): void {
     switch (method) {
       case 'chrome.debugger.onEvent': {

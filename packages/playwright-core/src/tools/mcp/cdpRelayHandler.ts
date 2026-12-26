@@ -45,4 +45,6 @@ export interface ExtensionProtocolHandler {
   // pending `ready()` promise so a blocked `establishExtensionConnection`
   // bails out instead of hanging forever.
   onExtensionDisconnect(reason: string): void;
+  // rechrome: the next time that a tab gets to a blank page and stays there.
+  nextBlankPage?(): Promise<void>;
 }

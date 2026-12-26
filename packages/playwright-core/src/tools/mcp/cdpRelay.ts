@@ -27,7 +27,6 @@
  */
 
 import { spawn } from 'child_process';
-import { BridgeAttempt } from './bridgeAttempt';
 import http from 'http';
 import os from 'os';
 import path from 'path';
@@ -44,11 +43,14 @@ function defaultChromeUserDataDir(): string {
 import debug from 'debug';
 import ws, { WebSocketServer as wsServer } from 'ws';
 import { ManualPromise } from '@isomorphic/manualPromise';
+import { monotonicTime } from '@isomorphic/time';
+import { raceAgainstDeadline } from '@isomorphic/timeoutRunner';
 import { makeWaitForNextTask } from '@utils/task';
 import { registry } from '../../server/registry/index';
 
 import { playwrightExtensionId } from '../utils/extension';
 import { addressToString } from '../utils/mcp/http';
+import { BridgeAttempt } from './bridgeAttempt';
 import { logUnhandledError } from './log';
 import { ExtensionProtocolV1 } from './cdpRelayV1';
 import { ExtensionProtocolV2 } from './cdpRelayV2';
@@ -67,6 +69,9 @@ const extensionConnectionTimeout = () => {
   const configured = Number(process.env.PWMCP_TEST_CONNECTION_TIMEOUT);
   return Number.isFinite(configured) && configured > 0 ? configured : 30_000;
 };
+
+// rechrome
+const BLANK_PAGE_MS = 3_000;
 
 // rechrome: how long a session tries to open over the daemon's link to the extension.
 const linkTimeout = () => Number(process.env.PWMCP_TEST_LINK_TIMEOUT) || 20_000;
@@ -371,7 +376,13 @@ export class CDPRelayServer implements ExtensionSession {
   async endTabs(params: any): Promise<any> {
     if (!this.info?.version)
       throw new Error('This extension does not close tabs itself');
-    return await this._extensionConnection!.send('rechrome.endTabs', [params]);
+    const blankPage = this._handler.nextBlankPage?.();
+    const report = await this._extensionConnection!.send('rechrome.endTabs', [params]);
+    // The extension has sent the last tab to about:blank. Only as long as the session is there does it get to a page that
+    // belongs to nobody, over one with an error (blankPage.ts).
+    if (report.blanked)
+      await raceAgainstDeadline(async () => blankPage, monotonicTime() + BLANK_PAGE_MS);
+    return report;
   }
 
   async inFront<T>(action: () => Promise<T>): Promise<T> {
