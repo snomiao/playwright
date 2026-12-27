@@ -39,6 +39,10 @@ export default defineConfig({
         {
           src: 'session.html',
           dest: '.'
+        },
+        {
+          src: 'offscreen.html',
+          dest: '.'
         }
       ]
     })

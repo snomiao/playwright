@@ -86,6 +86,10 @@ export class RelayConnection {
   // tabs" still gets through.
   keepOpen = false;
 
+  // rechrome: whether the client hears of tabs that Chrome says its tabs opened. Chrome names the tab in front as the opener,
+  // which may be another session's in the same group.
+  forwardsCreated = true;
+
   onclose?: () => void;
   ontabattached?: (tabId: number) => void;
   ontabdetached?: (tabId: number) => void;
@@ -244,6 +248,8 @@ export class RelayConnection {
       case 'chrome.debugger.onDetach':
         return (args[0] as chrome.debugger.Debuggee | undefined)?.tabId;
       case 'chrome.tabs.onCreated': {
+        if (!this.forwardsCreated)
+          return undefined;
         const tab = args[0] as chrome.tabs.Tab;
         // Forward only popups opened by an attached tab; report the opener so cdpRelay
         // can filter / decide. We use the openerTabId for the attached-tab check.

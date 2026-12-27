@@ -312,3 +312,29 @@ test('it forgets a link that the daemon no longer knows, and all of them with a 
   await Bun.sleep(700);
   expect(daemon.up).toHaveLength(0);
 });
+
+test('with a link, the extension has a page that keeps its priority, and only one', async () => {
+  const browser = new FakeChrome(); const daemon = startDaemon();
+  const pages: string[] = [];
+  let isRefused = true;
+  const offscreen = {
+    hasDocument: async () => !!pages.length,
+    createDocument: async ({ url }: { url: string }) => { if (isRefused) throw new Error('Not now'); pages.push(url); },
+  };
+  (globalThis as any).chrome.offscreen = offscreen;
+  const links = await startLinks(async () => ({}));
+  expect(pages).toEqual([]);
+  await links.add(daemon.link);
+  await until(() => !!daemon.up.length);
+  // Without the page the link works all the same, and it is tried again with the next one.
+  expect(await daemon.call('prove', { proof: 'a number' })).toMatchObject({ result: {} });
+  expect(pages).toEqual([]);
+  isRefused = false;
+  const connections = daemon.seen.filter(({ method }) => method === 'hello').length;
+  daemon.up[0].close();
+  await until(() => daemon.seen.filter(({ method }) => method === 'hello').length > connections && !!pages.length);
+  daemon.up.at(-1)!.close();
+  await new Promise(f => setTimeout(f, 1_500));
+  expect(pages).toEqual(['offscreen.html']);
+  expect(browser.stored.rechLinks).toHaveLength(1);
+}, 20_000);

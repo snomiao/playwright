@@ -80,7 +80,10 @@ const linkTimeout = () => Number(process.env.PWMCP_TEST_LINK_TIMEOUT) || 20_000;
 // rechrome: how long a session waits for an extension that was reloaded. It is back after 1 to 3 seconds, or later on a
 // busy computer. Commands wait as long, and rech gives up on them after a minute.
 const awayTimeout = () => Number(process.env.PWMCP_TEST_AWAY_TIMEOUT) || 40_000;
-const AWAY_TRY_MS = 15_000;
+// One that is there and only slow has longer. Its worker gives the tabs of a lost session up after RECH_TAB_GRACE.
+const slowTimeout = () => Number(process.env.PWMCP_TEST_SLOW_TIMEOUT) || 100_000;
+// Longer than the daemon takes to say that the extension is there and doesn't answer (30 s). One that is cut off starts anew.
+const AWAY_TRY_MS = 35_000;
 const AWAY_RETRY_MS = 300;
 // Tabs that wait shorter than this may be closed by then.
 const MIN_GRACE_MS = 20_000;
@@ -160,6 +163,8 @@ export class CDPRelayServer implements ExtensionSession {
   // rechrome: the session works behind what the user looks at. Every command it sends to Chrome comes through here,
   // so whoever asks for a tab in front, a tool or a script, gets an answer but not the user's screen.
   private _background = process.env.PLAYWRIGHT_MCP_BACKGROUND === '1';
+  // The daemon says that the extension is there, and hasn't got to it yet.
+  private _isExtensionSlow = false;
   private _inFront = 0;
   info: ExtensionInfo | undefined;
   end: SessionEnd | undefined;
@@ -464,7 +469,9 @@ export class CDPRelayServer implements ExtensionSession {
   // Never starts Chrome, and opens no connect page: the user has just reloaded the extension, or nobody is there at all.
   private async _comeBack(code: number, end: SessionEnd): Promise<void> {
     const away = this._away = new ManualPromise<void>();
-    const deadline = Date.now() + Math.min(awayTimeout(), rechSession().graceMs!);
+    const start = Date.now();
+    let deadline = start + Math.min(awayTimeout(), rechSession().graceMs!);
+    this._isExtensionSlow = false;
     this._attempt.record('away', end.cause);
     this.onchange?.(true);
     let isBack: boolean | undefined;
@@ -476,6 +483,8 @@ export class CDPRelayServer implements ExtensionSession {
       }
       if (isBack)
         break;
+      if (this._isExtensionSlow)
+        deadline = start + Math.min(Math.max(awayTimeout(), slowTimeout()), rechSession().graceMs!);
       this._dropExtensionConnection();
       await new Promise(resolve => setTimeout(resolve, AWAY_RETRY_MS));
     }
@@ -531,7 +540,8 @@ export class CDPRelayServer implements ExtensionSession {
     url.searchParams.set('rech', JSON.stringify({ ...rechSession(), fresh: undefined }));
     const ask = async () => {
       const response = await fetch(opener!, { method: 'POST', headers: { authorization: `Link ${link!.id}` }, body: sealFor(link!, { url: url.href, folder: this._profileFolder() }), signal });
-      const { opened, noTabs } = await response.json();
+      const { opened, noTabs, busy } = await response.json();
+      this._isExtensionSlow ||= !!busy;
       return opened ? true : noTabs ? false : undefined;
     };
     return await Promise.race([ask(), this._extensionConnectionPromise.then(() => true)]);
