@@ -82,7 +82,8 @@ const linkTimeout = () => Number(process.env.PWMCP_TEST_LINK_TIMEOUT) || 20_000;
 const awayTimeout = () => Number(process.env.PWMCP_TEST_AWAY_TIMEOUT) || 40_000;
 // One that is there and only slow has longer. Its worker gives the tabs of a lost session up after RECH_TAB_GRACE.
 const slowTimeout = () => Number(process.env.PWMCP_TEST_SLOW_TIMEOUT) || 100_000;
-const AWAY_TRY_MS = 15_000;
+// Longer than the daemon takes to say that the extension is there and doesn't answer (30 s). One that is cut off starts anew.
+const AWAY_TRY_MS = 35_000;
 const AWAY_RETRY_MS = 300;
 // Tabs that wait shorter than this may be closed by then.
 const MIN_GRACE_MS = 20_000;

@@ -21,6 +21,7 @@ import { ConnectedTabGroup, cleanupStalePlaywrightGroups, isNonDebuggableUrl } f
 import { OwnedTabs, detachFormerWorker, rechParams, startPage } from './ownedTabs';
 import { Downloads } from './downloads';
 import { FrontTabs } from './frontTabs';
+import { keepPriority } from './priority';
 import { DaemonLinks } from './daemonLink';
 import { workerVersion } from './version';
 
@@ -398,6 +399,7 @@ export class PlaywrightExtension {
 
   // Returns the first tab of the session.
   private async _startSession(connection: RelayConnection, { tabs, tookBack, waitingGroup, again, relayUrl, clientName, session, background, pickedByUser, takeLink }: SessionStart): Promise<TabWithId> {
+    void keepPriority();
     // Nobody was listening for the end of the connection yet.
     if (connection.closed) {
       if (tookBack)

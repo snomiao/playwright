@@ -20,6 +20,7 @@
 //
 // Over the link, the daemon can also have the extension reload itself, once a newer version is in its folder.
 
+import { keepPriority } from './priority';
 import { debugLog } from './relayConnection';
 import { workerVersion } from './version';
 
@@ -177,6 +178,7 @@ export class DaemonLinks {
         }
         isUp = true;
         theirs = nonce;
+        void keepPriority();
         clearTimeout(tooLate);
         send({ method: 'ready', params: { signature: await sign(link, 'extension', [nonce, mine]) } });
         this._retries.delete(link.id);
