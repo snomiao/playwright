@@ -1,4 +1,5 @@
 /**
+ * Modified by rechrome contributors (2026); see MODIFICATIONS.md.
  * Copyright (c) Microsoft Corporation.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,6 +19,10 @@ import React, { useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Button, TabItem  } from './tabItem';
 import { AuthTokenSection } from './authToken';
+import { SetupCard } from './setupCard';
+import { setupAddress } from './setupRequest';
+
+import type { SetupAddress } from './setupRequest';
 
 const StatusApp: React.FC = () => {
   const [connectedTabs, setConnectedTabs] = useState<chrome.tabs.Tab[]>([]);
@@ -81,9 +86,25 @@ const StatusApp: React.FC = () => {
   );
 };
 
+// rechrome: `rech setup` asks for the token here. The list of tabs stays away, so that the page is about one thing, and
+// nothing waits for the worker. A page in a frame says nothing about the request: somebody else decides what is around it.
+const setup = window.top === window ? setupAddress(window.location.search) : undefined;
+// The token isn't needed here, and whoever takes a picture of the page would have it.
+const SetupApp: React.FC<{ address: SetupAddress | null }> = ({ address }) => {
+  const [showsToken, setShowsToken] = useState(false);
+  return (
+    <div className='app-container'>
+      <div className='content-wrapper'>
+        <SetupCard address={address} />
+        {showsToken ? <AuthTokenSection /> : <Button variant='default' onClick={() => setShowsToken(true)}>Show the token</Button>}
+      </div>
+    </div>
+  );
+};
+
 // Initialize the React app
 const container = document.getElementById('root');
 if (container) {
   const root = createRoot(container);
-  root.render(<StatusApp />);
+  root.render(setup === undefined ? <StatusApp /> : <SetupApp address={setup} />);
 }
