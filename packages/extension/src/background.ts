@@ -21,7 +21,7 @@ import { ConnectedTabGroup, cleanupStalePlaywrightGroups, isNonDebuggableUrl } f
 import { OwnedTabs, detachFormerWorker, rechParams, startPage } from './ownedTabs';
 import { Downloads } from './downloads';
 import { FrontTabs } from './frontTabs';
-import { keepPriority } from './priority';
+import { ensureToken, keepPriority } from './priority';
 import { DaemonLinks } from './daemonLink';
 import { workerVersion } from './version';
 
@@ -124,6 +124,10 @@ export class PlaywrightExtension {
 
   constructor() {
     chrome.runtime.onMessage.addListener(this._onMessage.bind(this));
+    // rechrome: so that `rech setup` finds the token in the profile without opening a page. Also after an update from a version
+    // that didn't do this.
+    chrome.runtime.onInstalled.addListener(() => void ensureToken());
+    chrome.runtime.onStartup.addListener(() => void ensureToken());
     // rechrome: Chrome opens the connect page in front of the user's tab. They get that back before the page has
     // loaded: on a busy computer it takes seconds to connect, and it may never do.
     chrome.tabs.onCreated.addListener(tab => {

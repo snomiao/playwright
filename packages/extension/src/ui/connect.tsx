@@ -18,7 +18,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Button, TabItem } from './tabItem';
-import { AuthTokenSection, getOrCreateAuthToken } from './authToken';
+import { AuthTokenSection } from './authToken';
+import { getOrCreateAuthToken } from './token';
 
 type Status =
   | { type: 'connecting'; message: string }
