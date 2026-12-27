@@ -55,6 +55,48 @@ export interface ProtocolHandler {
   didInitialize(params?: any[]): void;
 }
 
+// ─── rechrome: pages that only a person may use ────────────────────────────
+
+// The status page shows the extension's token, and with `?setup=` the button that hands it over. Somebody may open it in a
+// tab that a client drives. A client's own tabs start at the two pages here.
+const CLIENT_PAGES = ['/connect.html', '/session.html'];
+// What a client may still do there: notice where the tab is, go to another page, and close it. Nothing here reads the page or acts on it.
+const PASSES = new RegExp(`^(${[
+  'Page\\.(enable|getFrameTree|setLifecycleEventsEnabled|createIsolatedWorld|addScriptToEvaluateOnNewDocument|setInterceptFileChooserDialog|setBypassCSP|setFontFamilies)',
+  'Page\\.(navigate|getNavigationHistory|navigateToHistoryEntry|stopLoading|handleJavaScriptDialog|close)',
+  'Runtime\\.(enable|addBinding|runIfWaitingForDebugger|releaseObject)',
+  'Target\\.(setAutoAttach|detachFromTarget|getTargetInfo)',
+  '(Log|Network)\\.enable', 'Network\\.(set|emulate)\\w+', 'Fetch\\.(enable|disable|continueRequest|continueWithAuth|failRequest)',
+  'Emulation\\.\\w+', 'Security\\.setIgnoreCertificateErrors', 'Browser\\.getWindowForTarget',
+].join('|')})$`);
+
+async function isForPersons(tabId: number | undefined): Promise<boolean> {
+  // Without an answer the tab is gone, which the command itself says best.
+  const tab = tabId === undefined ? undefined : await chrome.tabs.get(tabId).catch(() => undefined);
+  if (!tab?.url?.startsWith(chrome.runtime.getURL('')))
+    return false;
+  return !CLIENT_PAGES.includes(new URL(tab.url).pathname);
+}
+
+// Asks Chrome before each command, as the page can change between two of them. Every command waits for that, also one that
+// passes: they have to reach the debugger in the client's order. No answer may wait, or events overtake it, and Playwright
+// loses track of the page. Only a picture does: it takes so long that the page can change meanwhile, and no event is about it.
+async function sendCommand(target: chrome.debugger.DebuggerSession, method: string, ...params: any[]): Promise<any> {
+  if (await isForPersons(target?.tabId) && !PASSES.test(method))
+    return refuse(method);
+  const result = await chrome.debugger.sendCommand(target, method, ...params);
+  return method === 'Page.captureScreenshot' && await isForPersons(target.tabId) ? refuse(method) : result;
+}
+
+function refuse(method: string) {
+  const message = `This is the extension's own page. Only a person can use it.`;
+  if (!/^Runtime\.(evaluate|callFunctionOn)$/.test(method))
+    throw new Error(message);
+  // As an error of the script. After any other one, Playwright takes the page for one that is just loading, and tries until its time is up.
+  const exception = { type: 'object', subtype: 'error', className: 'Error', description: `Error: ${message}` };
+  return { result: exception, exceptionDetails: { exceptionId: 0, text: 'Uncaught', lineNumber: 0, columnNumber: 0, exception } };
+}
+
 // ─── Protocol v1 (legacy single-tab) ───────────────────────────────────────
 
 export class ProtocolV1Handler implements ProtocolHandler {
@@ -84,7 +126,7 @@ export class ProtocolV1Handler implements ProtocolHandler {
       if (tabId === undefined)
         throw new Error('No tab is connected');
       const debuggerSession: chrome.debugger.DebuggerSession = { tabId, sessionId };
-      return await chrome.debugger.sendCommand(debuggerSession, method, params);
+      return await sendCommand(debuggerSession, method, params);
     }
     throw new Error(`Unknown method: ${message.method}`);
   }
@@ -152,7 +194,8 @@ export class ProtocolV2Handler implements ProtocolHandler {
         args[2] = { ...args[2], filter: NO_SERVICE_WORKERS };
       if (message.method === 'chrome.tabs.remove')
         this._context.notifyTabsRemoving(args[0]);
-      const result = await invokeChromeMethod(message.method, args);
+      const result = message.method === 'chrome.debugger.sendCommand' ? await sendCommand(args[0], args[1], ...args.slice(2))
+        : await invokeChromeMethod(message.method, args);
       if (message.method === 'chrome.tabs.create' && result?.id !== undefined)
         this._context.notifyTabCreated(result.id);
       // Attach bookkeeping; detach flows through the chrome.debugger.onDetach event.
