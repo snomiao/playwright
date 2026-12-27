@@ -81,9 +81,11 @@ async function start(browserWithExtension: BrowserWithExtension, cli: Cli, users
 
 test('a session in the background leaves the tab in front alone', async ({ browserWithExtension, cli, server }) => {
   server.setContent('/a', '<title>A</title><button onclick="document.title = document.visibilityState">press</button>', 'text/html');
-  const { rech, front, cameToFront, focus } = await start(browserWithExtension, cli, server.PREFIX + '/users-own');
+  const { rech, front, cameToFront, focus, observer } = await start(browserWithExtension, cli, server.PREFIX + '/users-own');
   await rech(['open', server.PREFIX + '/a']);
   expect(await front()).toEqual(['/users-own', 'observer']);
+  // For the priority of the extension's process.
+  expect(await observer.evaluate(async () => (await (window as any).chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] })).map((page: any) => new URL(page.documentUrl).pathname))).toEqual(['/offscreen.html']);
 
   // From here on nothing comes up, not for a moment either.
   await cameToFront();
