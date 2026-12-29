@@ -191,7 +191,7 @@ test(`snapshot of an existing page`, async ({ browserWithExtension, startClient,
   await clickAllowAndSelect(selectorPage, 'Title');
 
   expect(await navigateResponse).toHaveResponse({
-    inlineSnapshot: expect.stringContaining(`- generic [active] [ref=f1e1]: Hello, world!`),
+    inlineSnapshot: expect.stringContaining(`- generic [active] [ref=e1]: Hello, world!`),
   });
 });
 
