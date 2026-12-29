@@ -16,7 +16,7 @@
 
 import fs from 'fs/promises';
 
-import { test, testWithOldExtensionVersion, expect, extensionId, clickAllowAndSelect, startWithExtensionFlag } from './extension-fixtures';
+import { test, testWithOldExtensionVersion, expect, extensionId, clickAllowAndSelect, connectAndNavigate, startWithExtensionFlag } from './extension-fixtures';
 import { utils } from '../../packages/playwright-core/lib/coreBundle';
 
 const { defaultUserDataDirForChannel } = utils;
@@ -364,4 +364,33 @@ test(`pending connection closed when client disconnects`, async ({ startExtensio
       return tab?.groupId ?? -1;
     });
   }).toBe(-1);
+});
+
+test(`cookies can be set, listed and deleted in extension mode, but not all at once`, {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/40687' },
+}, async ({ browserWithExtension, startClient, server }) => {
+  const browserContext = await browserWithExtension.launch();
+  const { client } = await startClient({
+    args: [`--extension`],
+    config: { capabilities: ['storage'] },
+    env: {
+      PWTEST_EXTENSION_USER_DATA_DIR: browserWithExtension.userDataDir,
+    },
+  });
+
+  await connectAndNavigate(browserContext, client, server.HELLO_WORLD);
+
+  for (const name of ['extCookie', 'otherCookie'])
+    await client.callTool({ name: 'browser_cookie_set', arguments: { name, value: 'extValue' } });
+  expect(await client.callTool({ name: 'browser_cookie_list', arguments: {} })).toHaveResponse({
+    result: expect.stringContaining('extCookie=extValue'),
+  });
+
+  await client.callTool({ name: 'browser_cookie_delete', arguments: { name: 'extCookie' } });
+  expect(await client.callTool({ name: 'browser_cookie_clear', arguments: {} })).toHaveResponse({
+    isError: true,
+    error: expect.stringContaining('would sign the user out everywhere'),
+  });
+  const cookies = await browserContext.cookies(server.PREFIX);
+  expect(cookies.map(cookie => cookie.name)).toEqual(['otherCookie']);
 });

@@ -140,17 +140,25 @@ export class ExtensionProtocolV2 implements ExtensionProtocolHandler {
         return { result: await this._model.closeTarget(params?.targetId) };
       case 'Target.getTargetInfo':
         return { result: this._model.getTargetInfo(sessionId) };
-      case 'Storage.getCookies': {
-        // context.cookies() sends this browser-level (no sessionId), which the extension's tab
-        // debugger can't take. Any attached tab's session answers with the profile's whole jar
-        // (HttpOnly included), which is what context.cookies() returns.
+      case 'Storage.getCookies':
+      case 'Storage.setCookies':
+      case 'Browser.grantPermissions':
+      case 'Browser.resetPermissions': {
+        // The context sends these browser-level (no sessionId), which the extension's tab debugger
+        // can't take. Any attached tab's session does the same: context.cookies() gets the profile's
+        // whole jar (HttpOnly included).
         if (sessionId)
           return undefined;
         const tabSessionId = this._model.anyAttachedSessionId();
         if (!tabSessionId)
-          throw new Error('Storage.getCookies: no tab is attached yet; open a page first');
-        return { result: await this._model.sendCommand(tabSessionId, 'Storage.getCookies', params) };
+          throw new Error(`${method}: no tab is attached yet; open a page first`);
+        return { result: await this._model.sendCommand(tabSessionId, method, params) };
       }
+      // rechrome: upstream passes this on too. But the profile is the user's own.
+      case 'Storage.clearCookies':
+        if (sessionId)
+          return undefined;
+        throw new Error(`This would sign the user out everywhere: it deletes all cookies of the browser profile. Delete single ones by their name.`);
     }
     return undefined;
   }
