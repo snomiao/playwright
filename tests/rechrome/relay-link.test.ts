@@ -236,3 +236,28 @@ test('a daemon that is gone does not keep a session from opening', async () => {
   session.connectExtension(new URL(page).searchParams.get('mcpRelayUrl')!);
   await session.connected;
 }, 60_000);
+
+test('a web page can not connect to the relay, even if it knows the address', async () => {
+  const { CDPRelayServer } = await import('../../packages/playwright-core/src/tools/mcp/cdpRelay');
+  const server = http.createServer();
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  cleanups.push(() => server.close());
+  const relay = new CDPRelayServer(server, 'chrome');
+  cleanups.push(() => relay.stop());
+  const { port, pathname } = new URL(relay.extensionEndpoint());
+  const connect = (headers: Record<string, string>) => new Promise<number>((resolve, reject) => {
+    const request = http.get({ host: '127.0.0.1', port, path: pathname, headers: {
+      'connection': 'Upgrade', 'upgrade': 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', ...headers,
+    } });
+    request.on('response', response => resolve(response.statusCode!));
+    request.on('upgrade', (response, socket) => {
+      socket.destroy();
+      resolve(response.statusCode!);
+    });
+    request.on('error', reject);
+  });
+  expect(await connect({ origin: 'https://example.com' })).toBe(401);
+  expect(await connect({ origin: 'null' })).toBe(401);
+  expect(await connect({ host: `example.com:${port}` })).toBe(401);
+  expect(await connect({ origin: 'chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm' })).toBe(101);
+});

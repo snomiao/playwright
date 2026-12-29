@@ -18,11 +18,12 @@ import colors from 'colors/safe';
 import { ManualPromise } from '@isomorphic/manualPromise';
 import { removeFolders } from '@utils/fileUtils';
 import { gracefullyCloseAll } from '@utils/processLauncher';
+import { filteredStackTrace } from '@utils/stackTrace';
 
 import { configLoader, fixtures, ipc, poolBuilder, ProcessRunner, suiteUtils, testLoader } from '../common';
 import * as globals from '../globals';
 import { setExpectConfig } from '../matchers/expect';
-import { debugTest, filteredStackTrace, relativeFilePath } from '../util';
+import { debugTest, relativeFilePath } from '../util';
 import { FixtureRunner } from './fixtureRunner';
 import { TestSkipError, TestInfoImpl, emtpyTestInfoCallbacks } from './testInfo';
 import { testInfoError } from './util';
@@ -60,7 +61,6 @@ export class WorkerMain extends ProcessRunner {
   // These suites still need afterAll hooks to be executed for the proper cleanup.
   // Contains dynamic annotations originated by modifiers with a callback, e.g. `test.skip(() => true)`.
   private _activeSuites = new Map<testNs.Suite, TestAnnotation[]>();
-  private _resumePromise?: ManualPromise<ipc.ResumePayload>;
 
   constructor(params: ipc.WorkerInitParams) {
     super();
@@ -222,6 +222,8 @@ export class WorkerMain extends ProcessRunner {
         suiteUtils.applyRepeatEachIndex(this._project, suite, this._params.repeatEachIndex);
       suiteUtils.filterTestsRemoveEmptySuites(suite, test => entries.has(test.id));
       const tests = suite.allTests();
+      for (const test of tests)
+        test.annotations.push(...entries.get(test.id)!.planAnnotations);
 
       // Collect test IDs that were not found in the worker
       // (e.g. test titles changed between runner and worker).
@@ -282,20 +284,12 @@ export class WorkerMain extends ProcessRunner {
     }
   }
 
-  resume(payload: ipc.ResumePayload) {
-    this._resumePromise?.resolve(payload);
-  }
-
   private async _runTest(test: testNs.TestCase, retry: number, nextTest: testNs.TestCase | undefined) {
     const testInfo = new TestInfoImpl(this._config, this._project, this._params, test, retry, {
       onStepBegin: payload => this.dispatchEvent('stepBegin', payload),
       onStepEnd: payload => this.dispatchEvent('stepEnd', payload),
       onAttach: payload => this.dispatchEvent('attach', payload),
-      onTestPaused: payload => {
-        this._resumePromise = new ManualPromise();
-        this.dispatchEvent('testPaused', payload);
-        return this._resumePromise;
-      },
+      onTestPaused: payload => this.dispatchEvent('testPaused', payload),
     });
     const processAnnotation = (annotation: TestAnnotation) => {
       testInfo.annotations.push(annotation);
@@ -421,7 +415,7 @@ export class WorkerMain extends ProcessRunner {
     })().catch(() => {});  // Ignore the top-level error, it is already inside TestInfo.errors.
 
     // Update duration, so it is available in fixture teardown and afterEach hooks.
-    testInfo.duration = testInfo._timeoutManager.defaultSlot().elapsed | 0;
+    testInfo.duration = Math.trunc(testInfo._timeoutManager.defaultSlot().elapsed);
 
     // No skips in after hooks.
     testInfo._allowSkips = true;
@@ -519,11 +513,11 @@ export class WorkerMain extends ProcessRunner {
       await testInfo._tracing.stopIfNeeded();
     }).catch(() => {});  // Ignore the top-level error, it is already inside TestInfo.errors.
 
-    testInfo.duration = (testInfo._timeoutManager.defaultSlot().elapsed + afterHooksSlot.elapsed) | 0;
+    testInfo.duration = Math.trunc(testInfo._timeoutManager.defaultSlot().elapsed + afterHooksSlot.elapsed);
 
     this._currentTest = null;
     globals.setCurrentTestInfo(null);
-    setExpectConfig({ testInfo: null, filteredStackTrace, ignoreSnapshots: false, updateSnapshots: 'missing' });
+    setExpectConfig({ testInfo: null, filteredStackTrace, ignoreSnapshots: false, updateSnapshots: 'default' });
     this.dispatchEvent('testEnd', buildTestEndPayload(testInfo));
 
     const preserveOutput = this._config.config.preserveOutput === 'always' ||
@@ -569,7 +563,7 @@ export class WorkerMain extends ProcessRunner {
     let firstError: Error | undefined;
     for (const hook of this._collectHooksAndModifiers(suite, type, testInfo)) {
       try {
-        await testInfo._runAsStep({ title: hook.title, category: 'hook', location: hook.location }, async () => {
+        await testInfo._runAsStep({ title: hook.title, category: 'hook', stack: [hook.location] }, async () => {
           // Separate time slot for each beforeAll/afterAll hook.
           const timeSlot = { timeout: this._project.project.timeout, elapsed: 0 };
           const runnable = { type: hook.type, slot: timeSlot, location: hook.location };
@@ -622,7 +616,7 @@ export class WorkerMain extends ProcessRunner {
         continue;
       }
       try {
-        await testInfo._runAsStep({ title: hook.title, category: 'hook', location: hook.location }, async () => {
+        await testInfo._runAsStep({ title: hook.title, category: 'hook', stack: [hook.location] }, async () => {
           await this._fixtureRunner.resolveParametersAndRunFunction(hook.fn, testInfo, 'test', runnable);
         });
       } catch (error) {

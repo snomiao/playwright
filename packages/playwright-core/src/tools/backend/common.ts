@@ -24,15 +24,18 @@ const close = defineTool({
   schema: {
     name: 'browser_close',
     title: 'Close browser',
-    description: 'Close the page',
+    description: 'Close the browser. In extension mode, disconnect from the browser; session tabs stay open unless --close-tabs-on-disconnect is set.',
     inputSchema: z.object({}),
     type: 'action',
   },
 
   handle: async (context, params, response) => {
-    const result = renderTabsMarkdown([]);
-    response.addTextResult(result.join('\n'));
-    response.addCode(`await page.close()`);
+    if (context.config.sharedBrowserContext)
+      throw new Error('The browser context is shared between clients and cannot be closed.');
+    response.addTextResult(context.config.extension
+      ? 'Disconnected from the browser. Tabs may remain open.'
+      : renderTabsMarkdown([]).join('\n'));
+    response.addCode(`await browser.close();`);
     response.setClose();
   },
 });

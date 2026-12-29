@@ -292,42 +292,44 @@ test(`--browser <channel> selects channel-specific userDataDir`, {
   });
 });
 
-for (const unreadable of [false, true]) test(`bypass connection dialog with token${unreadable ? ' when profile directory cannot be listed' : ''}`, async ({ browserWithExtension, startClient, server }) => {
-  test.skip(unreadable && process.platform === 'win32', 'POSIX directory permissions');
-  const browserContext = await browserWithExtension.launch();
+for (const unreadable of [false, true]) {
+  test(`bypass connection dialog with token${unreadable ? ' when profile directory cannot be listed' : ''}`, async ({ browserWithExtension, startClient, server }) => {
+    test.skip(unreadable && process.platform === 'win32', 'POSIX directory permissions');
+    const browserContext = await browserWithExtension.launch();
 
-  const page = await browserContext.newPage();
-  await page.goto(`chrome-extension://${extensionId}/status.html`);
-  const token = await page.locator('.auth-token-code').textContent();
-  const [, value] = token?.split('=') || [];
+    const page = await browserContext.newPage();
+    await page.goto(`chrome-extension://${extensionId}/status.html`);
+    const token = await page.locator('.auth-token-code').textContent();
+    const [, value] = token?.split('=') || [];
 
-  // Search permission still allows the running browser to open known paths,
-  // while the relay cannot enumerate profiles (the same failed probe as TCC).
-  if (unreadable)
-    await fs.chmod(browserWithExtension.userDataDir, 0o111);
-  try {
-
-    const { client } = await startClient({
-      args: [`--extension`],
-      env: {
-        PLAYWRIGHT_MCP_EXTENSION_TOKEN: value,
-        PWTEST_EXTENSION_USER_DATA_DIR: browserWithExtension.userDataDir,
-      },
-    });
-
-    const navigateResponse = await client.callTool({
-      name: 'browser_navigate',
-      arguments: { url: server.HELLO_WORLD },
-    });
-
-    expect(await navigateResponse).toHaveResponse({
-      snapshot: expect.stringContaining(`- generic [active] [ref=e1]: Hello, world!`),
-    });
-  } finally {
+    // Search permission still allows the running browser to open known paths,
+    // while the relay cannot enumerate profiles (the same failed probe as TCC).
     if (unreadable)
-      await fs.chmod(browserWithExtension.userDataDir, 0o700);
-  }
-});
+      await fs.chmod(browserWithExtension.userDataDir, 0o111);
+    try {
+
+      const { client } = await startClient({
+        args: [`--extension`],
+        env: {
+          PLAYWRIGHT_MCP_EXTENSION_TOKEN: value,
+          PWTEST_EXTENSION_USER_DATA_DIR: browserWithExtension.userDataDir,
+        },
+      });
+
+      const navigateResponse = await client.callTool({
+        name: 'browser_navigate',
+        arguments: { url: server.HELLO_WORLD },
+      });
+
+      expect(await navigateResponse).toHaveResponse({
+        snapshot: expect.stringContaining(`- generic [active] [ref=e1]: Hello, world!`),
+      });
+    } finally {
+      if (unreadable)
+        await fs.chmod(browserWithExtension.userDataDir, 0o700);
+    }
+  });
+}
 
 test(`pending connection closed when client disconnects`, async ({ startExtensionClient, server, protocolVersion }) => {
   // v2 does not open a WS to the relay before the user clicks Allow, so there

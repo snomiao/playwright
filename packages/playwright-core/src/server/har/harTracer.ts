@@ -14,43 +14,49 @@
  * limitations under the License.
  */
 
+import { isUtf8 } from 'buffer';
+
 import mime from 'mime';
+import { base64ByteLength } from '@isomorphic/base64';
 import { ManualPromise } from '@isomorphic/manualPromise';
 import { eventsHelper } from '@utils/eventsHelper';
 import { assert } from '@isomorphic/assert';
-import { calculateSha1 } from '@utils/crypto';
+import { calculateSha1, createGuid } from '@utils/crypto';
 import { monotonicTime } from '@isomorphic/time';
 import { isTextualMimeType } from '@isomorphic/mimeType';
 import { urlMatches } from '@isomorphic/urlMatch';
 import { getPlaywrightVersion } from '../userAgent';
 import { BrowserContext } from '../browserContext';
+import { parseCookieNameValue, parseRawCookie } from '../cookieStore';
 import { APIRequestContext } from '../fetch';
 import { Frame } from '../frames';
 import { helper } from '../helper';
 import * as network from '../network';
 import { nullProgress } from '../progress';
 
+import { Page } from '../page';
+
 import type { RegisteredListener } from '@utils/eventsHelper';
 import type { APIRequestEvent, APIRequestFinishedEvent } from '../fetch';
-import type { Page } from '../page';
 import type { Worker } from '../page';
 import type { HeadersArray, LifecycleEvent } from '../types';
-import type * as har from '@trace/har';
+import type * as har from '@isomorphic/trace/versions/har';
 
 const FALLBACK_HTTP_VERSION = 'HTTP/1.1';
 
 export interface HarTracerDelegate {
   onEntryStarted(entry: har.Entry): void;
   onEntryFinished(entry: har.Entry): void;
-  onContentBlob(sha1: string, buffer: Buffer): void;
+  onContentBlob(shortName: string, buffer: Buffer): string;
+  onContentBlobAppend(shortName: string, text: string): string;
 }
 
 type HarTracerOptions = {
   content: 'omit' | 'attach' | 'embed';
-  includeTraceInfo: boolean;
   recordRequestOverrides: boolean;
   waitForContentOnStop: boolean;
   urlFilter?: string | RegExp;
+  recordOnRoute?: boolean;
   slimMode?: boolean;
   omitSecurityDetails?: boolean;
   omitCookies?: boolean;
@@ -66,12 +72,14 @@ export class HarTracer {
   private _barrierPromises = new Set<Promise<void>>();
   private _delegate: HarTracerDelegate;
   private _options: HarTracerOptions;
-  private _pageEntries = new Map<Page, har.Page>();
+  private _pageEntries: har.Page[] = [];
   private _eventListeners: RegisteredListener[] = [];
   private _started = false;
   private _entrySymbol: symbol;
+  private _pageEntrySymbol: symbol;
   private _baseURL: string | undefined;
   private _page: Page | null;
+  private _omitWebSocketFrames = true;
 
   constructor(context: BrowserContext | APIRequestContext, page: Page | null, delegate: HarTracerDelegate, options: HarTracerOptions) {
     this._context = context;
@@ -87,7 +95,12 @@ export class HarTracer {
       options.omitPages = true;
     }
     this._entrySymbol = Symbol('requestHarEntry');
+    this._pageEntrySymbol = Symbol('pageHarEntry');
     this._baseURL = context instanceof APIRequestContext ? context._defaultOptions().baseURL : context._options.baseURL;
+  }
+
+  setOmitWebSocketFrames(omitWebSocketFrames: boolean) {
+    this._omitWebSocketFrames = omitWebSocketFrames;
   }
 
   start(options: { omitScripts: boolean }) {
@@ -95,11 +108,7 @@ export class HarTracer {
       return;
     this._options.omitScripts = options.omitScripts;
     this._started = true;
-    const apiRequest = this._context instanceof APIRequestContext ? this._context : this._context.fetchRequest;
-    this._eventListeners = [
-      eventsHelper.addEventListener(apiRequest, APIRequestContext.Events.Request, (event: APIRequestEvent) => this._onAPIRequest(event)),
-      eventsHelper.addEventListener(apiRequest, APIRequestContext.Events.RequestFinished, (event: APIRequestFinishedEvent) => this._onAPIRequestFinished(event)),
-    ];
+    this._eventListeners = [];
     if (this._context instanceof BrowserContext) {
       this._eventListeners.push(
           eventsHelper.addEventListener(this._context, BrowserContext.Events.Page, (page: Page) => this._createPageEntryIfNeeded(page)),
@@ -110,9 +119,16 @@ export class HarTracer {
           eventsHelper.addEventListener(this._context, BrowserContext.Events.RequestAborted, request => this._onRequestAborted(request)),
           eventsHelper.addEventListener(this._context, BrowserContext.Events.RequestFulfilled, request => this._onRequestFulfilled(request)),
           eventsHelper.addEventListener(this._context, BrowserContext.Events.RequestContinued, request => this._onRequestContinued(request)),
+          eventsHelper.addEventListener(this._context, BrowserContext.Events.WebSocket, (webSocket: network.WebSocket, page: Page) => this._onWebSocket(page, webSocket)),
       );
       for (const page of this._context.pages())
         this._createPageEntryIfNeeded(page);
+    }
+    if (this._context instanceof APIRequestContext) {
+      this._eventListeners.push(
+          eventsHelper.addEventListener(this._context, APIRequestContext.Events.Request, (event: APIRequestEvent) => this._onAPIRequest(event)),
+          eventsHelper.addEventListener(this._context, APIRequestContext.Events.RequestFinished, (event: APIRequestFinishedEvent) => this._onAPIRequestFinished(event)),
+      );
     }
   }
 
@@ -131,7 +147,7 @@ export class HarTracer {
       return;
     if (this._page && page !== this._page)
       return;
-    let pageEntry = this._pageEntries.get(page);
+    let pageEntry = (page as any)[this._pageEntrySymbol] as har.Page | undefined;
     if (!pageEntry) {
       const date = new Date();
       pageEntry = {
@@ -145,25 +161,36 @@ export class HarTracer {
       };
       (pageEntry as any)[startedDateSymbol] = date;
 
-      page.mainFrame().on(Frame.Events.AddLifecycle, (event: LifecycleEvent) => {
-        if (event === 'load')
-          this._onLoad(page, pageEntry!);
-        if (event === 'domcontentloaded')
-          this._onDOMContentLoaded(page, pageEntry!);
-      });
+      const eventListeners = [
+        eventsHelper.addEventListener(page.mainFrame(), Frame.Events.AddLifecycle, (event: LifecycleEvent) => {
+          if (event === 'load')
+            this._onLoad(page, pageEntry!);
+          if (event === 'domcontentloaded')
+            this._onDOMContentLoaded(page, pageEntry!);
+        }),
+        eventsHelper.addEventListener(page, Page.Events.Close, () => this._disposeEventListeners(eventListeners)),
+      ];
+      this._eventListeners.push(...eventListeners);
 
-      this._pageEntries.set(page, pageEntry);
+      (page as any)[this._pageEntrySymbol] = pageEntry;
+      this._pageEntries.push(pageEntry);
     }
     return pageEntry;
   }
 
+  private _disposeEventListeners(eventListeners: RegisteredListener[]) {
+    this._eventListeners = this._eventListeners.filter(listener => !eventListeners.includes(listener));
+    eventsHelper.removeEventListeners(eventListeners);
+  }
+
   private _onDOMContentLoaded(page: Page, pageEntry: har.Page) {
-    const promise = page.mainFrame().evaluateExpression(nullProgress, String(() => {
+    const frame = page.mainFrame();
+    const promise = frame.raceAgainstEvaluationStallingEvents(() => frame.evaluateExpression(nullProgress, String(() => {
       return {
         title: document.title,
         domContentLoaded: performance.timing.domContentLoadedEventStart,
       };
-    }), { isFunction: true, world: 'utility' }).then(result => {
+    }), { isFunction: true, world: 'utility' })).then(result => {
       pageEntry.title = result.title;
       if (!this._options.omitTiming)
         pageEntry.pageTimings.onContentLoad = result.domContentLoaded;
@@ -172,12 +199,13 @@ export class HarTracer {
   }
 
   private _onLoad(page: Page, pageEntry: har.Page) {
-    const promise = page.mainFrame().evaluateExpression(nullProgress, String(() => {
+    const frame = page.mainFrame();
+    const promise = frame.raceAgainstEvaluationStallingEvents(() => frame.evaluateExpression(nullProgress, String(() => {
       return {
         title: document.title,
         loaded: performance.timing.loadEventStart,
       };
-    }), { isFunction: true, world: 'utility' }).then(result => {
+    }), { isFunction: true, world: 'utility' })).then(result => {
       pageEntry.title = result.title;
       if (!this._options.omitTiming)
         pageEntry.pageTimings.onLoad = result.loaded;
@@ -192,18 +220,19 @@ export class HarTracer {
       return;
     const race = target.openScope.safeRace(promise);
     this._barrierPromises.add(race);
-    race.then(() => this._barrierPromises.delete(race));
+    void race.then(() => this._barrierPromises.delete(race));
   }
 
   private _onAPIRequest(event: APIRequestEvent) {
     if (!this._shouldIncludeEntryWithUrl(event.url.toString()))
       return;
     const harEntry = createHarEntry(undefined, event.method, event.url, undefined, this._options);
-    harEntry._apiRequest = true;
+    harEntry._apiRequestRef = this._context.guid;
     if (!this._options.omitCookies)
       harEntry.request.cookies = event.cookies;
     harEntry.request.headers = Object.entries(event.headers).map(([name, value]) => ({ name, value }));
-    harEntry.request.postData = this._postDataForBuffer(event.postData || null, event.headers['content-type'],  this._options.content);
+    const contentType = Object.entries(event.headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1];
+    harEntry.request.postData = this._postDataForBuffer(event.postData || null, contentType, this._options.content);
     if (!this._options.omitSizes)
       harEntry.request.bodySize = event.postData?.length || 0;
     (event as any)[this._entrySymbol] = harEntry;
@@ -243,7 +272,7 @@ export class HarTracer {
     harEntry.response.cookies = this._options.omitCookies ? [] : event.cookies.map(c => {
       return {
         ...c,
-        expires: c.expires === -1 ? undefined : safeDateToISOString(c.expires)
+        expires: c.expires === -1 ? undefined : safeDateToISOString(c.expires * 1000)
       };
     });
 
@@ -251,17 +280,30 @@ export class HarTracer {
     const contentType = event.headers['content-type'];
     if (contentType)
       content.mimeType = contentType;
-    this._storeResponseContent(event.body, content, 'other');
-    if (!this._options.omitSizes)
-      harEntry.response.bodySize = event.body?.length ?? 0;
+    // Keep the size as -1 "not available" when we did not actually read the body.
+    if (event.body) {
+      this._storeResponseContent(event.body, content);
+      if (!this._options.omitSizes)
+        harEntry.response.bodySize = event.body.length;
+    }
 
     if (this._started)
       this._delegate.onEntryFinished(harEntry);
   }
 
   private _onRequest(request: network.Request) {
+    if (this._options.recordOnRoute) {
+      // Redirects do not go through route handlers.
+      const redirectedFrom = request.redirectedFrom();
+      if (!redirectedFrom || !this._entryForRequest(redirectedFrom))
+        return;
+    }
     if (!this._shouldIncludeEntryWithUrl(request.url()))
       return;
+    this.recordRequest(request);
+  }
+
+  recordRequest(request: network.Request) {
     const page = request.frame()?._page;
     if (this._page && page !== this._page)
       return;
@@ -270,7 +312,11 @@ export class HarTracer {
       return;
 
     const pageEntry = this._createPageEntryIfNeeded(page);
-    const harEntry = createHarEntry(pageEntry?.id, request.method(), url, request.frame()?.guid, this._options);
+    const harEntry = createHarEntry(pageEntry?.id, request.method(), url, request.frame()?.guid, this._options, request.wallTimeMs());
+    const serviceWorker = request.serviceWorker();
+    if (serviceWorker)
+      harEntry._serviceWorkerRef = serviceWorker.guid;
+    harEntry._resourceType = request.resourceType();
     this._recordRequestHeadersAndCookies(harEntry, request.headers());
     harEntry.request.postData = this._postDataForRequest(request, this._options.content);
     if (!this._options.omitSizes)
@@ -314,7 +360,7 @@ export class HarTracer {
     // In WebKit security details and server ip are reported in Network.loadingFinished, so we populate
     // it here to not hang in case of long chunked responses, see https://github.com/microsoft/playwright/issues/21182.
     if (!this._options.omitServerIP) {
-      this._addBarrier(page || request.serviceWorker(), response.serverAddr(nullProgress).then(server => {
+      this._addBarrier(page || request.serviceWorker(), response.internalServerAddr().then(server => {
         if (server?.ipAddress)
           harEntry.serverIPAddress = server.ipAddress;
         if (server?.port)
@@ -322,7 +368,7 @@ export class HarTracer {
       }));
     }
     if (!this._options.omitSecurityDetails) {
-      this._addBarrier(page || request.serviceWorker(), response.securityDetails(nullProgress).then(details => {
+      this._addBarrier(page || request.serviceWorker(), response.internalSecurityDetails().then(details => {
         if (details)
           harEntry._securityDetails = details;
       }));
@@ -350,16 +396,24 @@ export class HarTracer {
     if (compressionCalculationBarrier)
       this._addBarrier(page || request.serviceWorker(), compressionCalculationBarrier.barrier);
 
-    const promise = response.internalBody().then(buffer => {
-      if (this._options.omitScripts && request.resourceType() === 'script') {
-        compressionCalculationBarrier?.setDecodedBodySize(0);
-        return;
-      }
+    const sizesPromise = this._options.omitSizes ? Promise.resolve() : response.internalSizes().then(sizes => {
+      harEntry.response.bodySize = sizes.responseBodySize;
+      harEntry.response.headersSize = sizes.responseHeadersSize;
+      harEntry.response._transferSize = sizes.transferSize;
+      harEntry.request.headersSize = sizes.requestHeadersSize;
+      compressionCalculationBarrier?.setEncodedBodySize(sizes.responseBodySize);
+    });
+    this._addBarrier(page || request.serviceWorker(), sizesPromise);
 
+    const omitScript = this._options.omitScripts && request.resourceType() === 'script';
+    const bodyPromise = omitScript ? sizesPromise.then(() => {
+      compressionCalculationBarrier?.setDecodedBodySize(0);
+    }) : response.internalBody().then(buffer => {
       const content = harEntry.response.content;
       compressionCalculationBarrier?.setDecodedBodySize(buffer.length);
-      this._storeResponseContent(buffer, content, request.resourceType());
-    }).catch(() => {
+      this._storeResponseContent(buffer, content);
+    });
+    const promise = bodyPromise.catch(() => {
       compressionCalculationBarrier?.setDecodedBodySize(0);
     }).then(() => {
       if (this._started)
@@ -367,7 +421,7 @@ export class HarTracer {
     });
     this._addBarrier(page || request.serviceWorker(), promise);
 
-    this._addBarrier(page || request.serviceWorker(), response.httpVersion(nullProgress).then(httpVersion => {
+    this._addBarrier(page || request.serviceWorker(), response.internalHttpVersion().then(httpVersion => {
       harEntry.request.httpVersion = httpVersion;
       harEntry.response.httpVersion = httpVersion;
     }));
@@ -376,16 +430,6 @@ export class HarTracer {
     const timing = response.timing();
     harEntry.timings.receive = response.request()._responseEndTiming !== -1 ? helper.millisToRoundishMillis(response.request()._responseEndTiming - timing.responseStart) : -1;
     this._computeHarEntryTotalTime(harEntry);
-
-    if (!this._options.omitSizes) {
-      this._addBarrier(page || request.serviceWorker(), response.sizes(nullProgress).then(sizes => {
-        harEntry.response.bodySize = sizes.responseBodySize;
-        harEntry.response.headersSize = sizes.responseHeadersSize;
-        harEntry.response._transferSize = sizes.transferSize;
-        harEntry.request.headersSize = sizes.requestHeadersSize;
-        compressionCalculationBarrier?.setEncodedBodySize(sizes.responseBodySize);
-      }));
-    }
   }
 
   private async _onRequestFailed(request: network.Request) {
@@ -395,6 +439,8 @@ export class HarTracer {
 
     if (request._failureText !== null)
       harEntry.response._failureText = request._failureText;
+    if (harEntry._monotonicTime && harEntry.time === -1)
+      harEntry.time = monotonicTime() - harEntry._monotonicTime;
     this._recordRequestOverrides(harEntry, request);
     if (this._started)
       this._delegate.onEntryFinished(harEntry);
@@ -418,32 +464,127 @@ export class HarTracer {
       harEntry._wasContinued = true;
   }
 
-  private _storeResponseContent(buffer: Buffer | undefined, content: har.Content, resourceType: string) {
-    if (!buffer) {
-      content.size = 0;
+  private _onWebSocket(page: Page, webSocket: network.WebSocket) {
+    if (this._page && page !== this._page)
       return;
-    }
+    if (!this._shouldIncludeEntryWithUrl(webSocket.url()))
+      return;
+    const url = network.parseURL(webSocket.url());
+    if (!url)
+      return;
 
+    const method = 'GET';
+    const pageEntry = this._createPageEntryIfNeeded(page);
+    const harEntry = createHarEntry(pageEntry?.id, method, url, page.mainFrame().guid, this._options, webSocket.wallTimeMs());
+    harEntry._resourceType = 'websocket';
+
+    const shortName = createGuid() + '.jsonl';
+    const recordMessage = (type: 'send' | 'receive', opcode: number, data: string, wallTimeMs: number) => {
+      if (this._omitWebSocketFrames)
+        return;
+      const message = { type, time: this._options.omitTiming ? -1 : wallTimeMs, opcode, data };
+      if (this._options.content === 'embed') {
+        harEntry._webSocketMessages ??= [];
+        harEntry._webSocketMessages.push(message);
+      } else if (this._options.content === 'attach') {
+
+        if (this._started)
+          harEntry.response.content._file = this._delegate.onContentBlobAppend(shortName, JSON.stringify(message) + '\n');
+      }
+    };
+
+    let oldestWallTimeMs = Infinity;
+    let newestWallTimeMs = -Infinity;
+    const updateTime = (wallTimeMs: number) => {
+      if (this._options.omitTiming)
+        return;
+
+      if (wallTimeMs >= oldestWallTimeMs && wallTimeMs <= newestWallTimeMs)
+        return;
+
+      if (wallTimeMs < oldestWallTimeMs)
+        oldestWallTimeMs = wallTimeMs;
+      if (wallTimeMs > newestWallTimeMs)
+        newestWallTimeMs = wallTimeMs;
+
+      // On coarse clocks all frames may share a single timestamp, in which case
+      // the duration is reported as zero rather than left unknown.
+      harEntry.time = newestWallTimeMs - oldestWallTimeMs;
+    };
+
+    const eventListeners = [
+      eventsHelper.addEventListener(webSocket, network.WebSocket.Events.Request, ({ headers }: { headers: HeadersArray }) => {
+        this._recordRequestHeadersAndCookies(harEntry, headers);
+        if (!this._options.omitSizes)
+          harEntry.request.headersSize = network.requestHeadersSize(headers, webSocket.url(), method);
+      }),
+      eventsHelper.addEventListener(webSocket, network.WebSocket.Events.Response, ({ status, statusText, headers }: { status: number, statusText: string, headers: HeadersArray }) => {
+        harEntry.response.status = status;
+        harEntry.response.statusText = statusText;
+        this._recordResponseHeaders(harEntry, headers);
+        if (!this._options.omitSizes) {
+          harEntry.response.headersSize = network.responseHeadersSize(headers, statusText);
+          harEntry.response._transferSize = Math.max(0, harEntry.response._transferSize!) + harEntry.response.headersSize;
+        }
+      }),
+      eventsHelper.addEventListener(webSocket, network.WebSocket.Events.FrameSent, ({ opcode, data, wallTimeMs }: { opcode: number, data: string, wallTimeMs: number }) => {
+        recordMessage('send', opcode, data, wallTimeMs);
+        updateTime(wallTimeMs);
+      }),
+      eventsHelper.addEventListener(webSocket, network.WebSocket.Events.FrameReceived, ({ opcode, data, wallTimeMs }: { opcode: number, data: string, wallTimeMs: number }) => {
+        recordMessage('receive', opcode, data, wallTimeMs);
+        updateTime(wallTimeMs);
+
+        if (!this._options.omitSizes) {
+          const length = (opcode === 1) ? Buffer.byteLength(data, 'utf8') : base64ByteLength(data);
+
+          // According to <https://www.rfc-editor.org/info/rfc6455/#section-5.2>:
+          // - there are always 16 bits at the beginning of every frame: FIN RSV1 RSV2 RSV3 opcode(4) mask length(7)
+          // - there are always 4 bytes for the masking key (see <https://www.rfc-editor.org/info/rfc6455/#section-5.1>)
+          // - there may be an additional 16 or 64 bits for payload length if it's too long to fit in the above 7 bits (or if it also can't fit in 16 bits)
+          let headerSize = 6;
+          if (length >= 2 ** 16)
+            headerSize += 8;
+          else if (length > 125)
+            headerSize += 2;
+
+          harEntry.response._transferSize = Math.max(0, harEntry.response._transferSize!) + headerSize + length;
+        }
+      }),
+      eventsHelper.addEventListener(webSocket, network.WebSocket.Events.SocketError, (errorMessage: string) => {
+        harEntry.response._failureText = errorMessage;
+      }),
+      eventsHelper.addEventListener(webSocket, network.WebSocket.Events.Close, () => {
+        this._disposeEventListeners(eventListeners);
+
+        if (this._started)
+          this._delegate.onEntryFinished(harEntry);
+      }),
+      eventsHelper.addEventListener(page, Page.Events.Close, () => this._disposeEventListeners(eventListeners)),
+    ];
+    this._eventListeners.push(...eventListeners);
+
+    if (this._started)
+      this._delegate.onEntryStarted(harEntry);
+  }
+
+  private _storeResponseContent(buffer: Buffer, content: har.Content) {
     if (!this._options.omitSizes)
       content.size = buffer.length;
 
     if (this._options.content === 'embed') {
       // Sometimes, we can receive a font/media file with textual mime type. Browser
       // still interprets them correctly, but the 'content-type' header is obviously wrong.
-      if (isTextualMimeType(content.mimeType) && resourceType !== 'font') {
+      if (isTextualMimeType(content.mimeType) && isUtf8(buffer)) {
         content.text = buffer.toString();
       } else {
         content.text = buffer.toString('base64');
         content.encoding = 'base64';
       }
     } else if (this._options.content === 'attach') {
-      const sha1 = calculateSha1(buffer) + '.' + (mime.getExtension(content.mimeType) || 'dat');
-      if (this._options.includeTraceInfo)
-        content._sha1 = sha1;
-      else
-        content._file = sha1;
+      const shortName = calculateSha1(buffer) + '.' + (mime.getExtension(content.mimeType) || 'dat');
       if (this._started)
-        this._delegate.onContentBlob(sha1, buffer);
+        content._file = this._delegate.onContentBlob(shortName, buffer);
     }
   }
 
@@ -477,9 +618,14 @@ export class HarTracer {
       const timing = response.timing();
       if (pageEntry && startDateTime > timing.startTime)
         pageEntry.startedDateTime = new Date(timing.startTime).toISOString();
+      if (request.wallTimeMs() === undefined && timing.startTime > 0) {
+        const startedDateTime = safeDateToISOString(timing.startTime);
+        if (startedDateTime)
+          harEntry.startedDateTime = startedDateTime;
+      }
       const dns = timing.domainLookupEnd !== -1 ? helper.millisToRoundishMillis(timing.domainLookupEnd - timing.domainLookupStart) : -1;
       const connect = timing.connectEnd !== -1 ? helper.millisToRoundishMillis(timing.connectEnd - timing.connectStart) : -1;
-      const ssl = timing.connectEnd !== -1 ? helper.millisToRoundishMillis(timing.connectEnd - timing.secureConnectionStart) : -1;
+      const ssl = timing.connectEnd !== -1 && timing.secureConnectionStart !== -1 ? helper.millisToRoundishMillis(timing.connectEnd - timing.secureConnectionStart) : -1;
       const wait = timing.responseStart !== -1 ? helper.millisToRoundishMillis(timing.responseStart - timing.requestStart) : -1;
       const receive = -1;
 
@@ -495,13 +641,13 @@ export class HarTracer {
     }
 
     this._recordRequestOverrides(harEntry, request);
-    this._addBarrier(page || request.serviceWorker(), request.rawRequestHeaders(nullProgress).then(headers => {
+    this._addBarrier(page || request.serviceWorker(), request.internalRawRequestHeaders().then(headers => {
       this._recordRequestHeadersAndCookies(harEntry, headers);
     }));
     // Record available headers including redirect location in case the tracing is stopped before
     // response extra info is received (in Chromium).
     this._recordResponseHeaders(harEntry, response.headers());
-    this._addBarrier(page || request.serviceWorker(), response.rawResponseHeaders(nullProgress).then(headers => {
+    this._addBarrier(page || request.serviceWorker(), response.internalRawResponseHeaders().then(headers => {
       this._recordResponseHeaders(harEntry, headers);
     }));
   }
@@ -520,16 +666,18 @@ export class HarTracer {
 
   private _computeHarEntryTotalTime(harEntry: har.Entry) {
     harEntry.time = [
+      harEntry.timings.blocked,
       harEntry.timings.dns,
       harEntry.timings.connect,
-      harEntry.timings.ssl,
+      harEntry.timings.send,
       harEntry.timings.wait,
       harEntry.timings.receive
     ].reduce((pre, cur) => (cur || -1) > 0 ? cur! + pre! : pre, 0)!;
   }
 
   async flush() {
-    await Promise.all(this._barrierPromises);
+    while (this._barrierPromises.size)
+      await Promise.all(this._barrierPromises);
   }
 
   stop() {
@@ -548,7 +696,7 @@ export class HarTracer {
         name: context?._browser.options.name || '',
         version: context?._browser.version() || ''
       },
-      pages: this._pageEntries.size ? Array.from(this._pageEntries.values()) : undefined,
+      pages: this._pageEntries.length ? this._pageEntries.slice() : undefined,
       entries: [],
     };
     if (!this._options.omitTiming) {
@@ -564,7 +712,9 @@ export class HarTracer {
           pageEntry.pageTimings.onLoad = -1;
       }
     }
-    this._pageEntries.clear();
+    for (const page of context?.pages() || [])
+      delete (page as any)[this._pageEntrySymbol];
+    this._pageEntries = [];
     return log;
   }
 
@@ -593,12 +743,8 @@ export class HarTracer {
       result.text = postData.toString();
 
     if (content === 'attach') {
-      const sha1 = calculateSha1(postData) + '.' + (mime.getExtension(contentType) || 'dat');
-      if (this._options.includeTraceInfo)
-        result._sha1 = sha1;
-      else
-        result._file = sha1;
-      this._delegate.onContentBlob(sha1, postData);
+      const shortName = calculateSha1(postData) + '.' + (mime.getExtension(contentType) || 'dat');
+      result._file = this._delegate.onContentBlob(shortName, postData);
     }
 
     if (contentType === 'application/x-www-form-urlencoded') {
@@ -612,10 +758,11 @@ export class HarTracer {
 
 }
 
-function createHarEntry(pageRef: string | undefined, method: string, url: URL, frameref: string | undefined, options: HarTracerOptions): har.Entry {
+function createHarEntry(pageRef: string | undefined, method: string, url: URL, frameref: string | undefined, options: HarTracerOptions, wallTime?: number): har.Entry {
+  const startedDateTime = (wallTime && safeDateToISOString(wallTime)) || new Date().toISOString();
   const harEntry: har.Entry = {
     pageref: pageRef,
-    startedDateTime: new Date().toISOString(),
+    startedDateTime,
     time: -1,
     request: {
       method: method,
@@ -648,43 +795,39 @@ function createHarEntry(pageRef: string | undefined, method: string, url: URL, f
       wait: -1,
       receive: -1
     },
-    _frameref: options.includeTraceInfo ? frameref : undefined,
-    _monotonicTime: options.includeTraceInfo ? monotonicTime() : undefined,
+    _frameref: frameref,
+    _monotonicTime: monotonicTime(),
   };
   return harEntry;
 }
 
 function parseCookie(c: string): har.Cookie {
-  const cookie: har.Cookie = {
-    name: '',
-    value: ''
-  };
-  let first = true;
-  for (const pair of c.split(/; */)) {
+  const [nameValue, ...attributes] = c.split(/; */);
+  const cookie: har.Cookie = parseCookieNameValue(nameValue);
+  const expires = parseRawCookie(c)?.expires;
+  if (expires !== undefined)
+    cookie.expires = safeDateToISOString(expires * 1000);
+  for (const pair of attributes) {
     const indexOfEquals = pair.indexOf('=');
     const name = indexOfEquals !== -1 ? pair.substr(0, indexOfEquals).trim() : pair.trim();
     const value = indexOfEquals !== -1 ? pair.substr(indexOfEquals + 1, pair.length).trim() : '';
-    if (first) {
-      first = false;
-      cookie.name = name;
-      cookie.value = value;
-      continue;
+    switch (name.toLowerCase()) {
+      case 'domain':
+        cookie.domain = value;
+        break;
+      case 'httponly':
+        cookie.httpOnly = true;
+        break;
+      case 'path':
+        cookie.path = value;
+        break;
+      case 'samesite':
+        cookie.sameSite = value;
+        break;
+      case 'secure':
+        cookie.secure = true;
+        break;
     }
-
-    if (name === 'Domain')
-      cookie.domain = value;
-    if (name === 'Expires')
-      cookie.expires = safeDateToISOString(value);
-    if (name === 'HttpOnly')
-      cookie.httpOnly = true;
-    if (name === 'Max-Age')
-      cookie.expires = safeDateToISOString(Date.now() + (+value) * 1000);
-    if (name === 'Path')
-      cookie.path = value;
-    if (name === 'SameSite')
-      cookie.sameSite = value;
-    if (name === 'Secure')
-      cookie.secure = true;
   }
   return cookie;
 }

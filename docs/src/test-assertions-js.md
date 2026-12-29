@@ -234,16 +234,24 @@ await expect.poll(async () => {
 }).toBe(200);
 ```
 
-You can combine `expect.configure({ soft: true })` with expect.poll to perform soft assertions in polling logic.
+You can combine `expect.soft` with `expect.poll` to perform soft assertions in polling logic. This allows the test to continue even if the assertion inside poll fails.
+
+```js
+await expect.soft.poll(async () => {
+  const response = await page.request.get('https://api.example.com');
+  return response.status();
+}).toBe(200);
+```
+
+`expect.configure({ soft: true })` also chains with `expect.poll` and is useful when you want to reuse a configured instance.
 
 ```js
 const softExpect = expect.configure({ soft: true });
 await softExpect.poll(async () => {
   const response = await page.request.get('https://api.example.com');
   return response.status();
-}, {}).toBe(200);
+}).toBe(200);
 ```
-This allows the test to continue even if the assertion inside poll fails.
 
 ## expect.toPass
 
@@ -332,6 +340,46 @@ import { test, expect } from './fixtures';
 
 test('amount', async () => {
   await expect(page.locator('.cart')).toHaveAmount(4);
+});
+```
+
+### Generic custom matchers
+
+TypeScript cannot carry a type parameter from the matcher implementation to the call site. If the matcher is generic over the received value, its type parameter becomes `unknown` when you call the matcher on `expect`.
+
+To get the type of the received value in the matcher arguments, declare the matcher signature in the `PlaywrightTest.Matchers` interface. Its second type parameter `T` is the type of the value passed to `expect`. Note that a generic matcher also needs an explicit `this` parameter type to access `this.utils` and other matcher state.
+
+```js title="fixtures.ts"
+import { expect as baseExpect } from '@playwright/test';
+import type { ExpectMatcherState } from '@playwright/test';
+
+export const expect = baseExpect.extend({
+  toSatisfy<T>(this: ExpectMatcherState, received: T, predicate: (value: T) => boolean) {
+    const pass = predicate(received);
+    return {
+      message: () => `expected ${this.utils.printReceived(received)} to satisfy the predicate`,
+      pass,
+    };
+  },
+});
+
+declare global {
+  namespace PlaywrightTest {
+    interface Matchers<R, T = unknown> {
+      toSatisfy(predicate: (value: T) => boolean): R;
+    }
+  }
+}
+```
+
+Now the `value` argument has the type of the received value.
+
+```js title="example.spec.ts"
+import { test, expect } from './fixtures';
+
+test('generic matcher', async () => {
+  expect('hello').toSatisfy(value => value.startsWith('h'));
+  expect(42).toSatisfy(value => value > 40);
 });
 ```
 

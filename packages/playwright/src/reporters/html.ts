@@ -23,6 +23,7 @@ import colors from 'colors/safe';
 import mime from 'mime';
 import open from 'open';
 import * as yazl from 'yazl';
+import { codeFrame } from '@isomorphic/codeFrame';
 import { MultiMap } from '@isomorphic/multimap';
 import { calculateSha1 } from '@utils/crypto';
 import { copyFileAndMakeWritable, removeFolders, sanitizeForFilePath, toPosixPath } from '@utils/fileUtils';
@@ -36,11 +37,11 @@ import { extractZip } from '@utils/third_party/extractZip';
 // `import('vite')`) is DCE'd in release builds.
 declare const __PW_HMR__: boolean;
 
-import { CommonReporterOptions, formatError, formatResultFailure, internalScreen } from './base';
-import * as babel from '../transform/babelBundle';
+import { createTestFilter, filterTests, formatError, formatResultFailure, internalScreen } from './base';
 import { resolveReporterOutputPath, stripAnsiEscapes } from '../util';
 
 import type { ReportConfigureParams, ReportEndParams, ReporterV2 } from './reporterV2';
+import type { CommonReporterOptions, TestFilter } from './base';
 import type { HtmlReporterOptions as HtmlReporterConfigOptions, Metadata, TestAnnotation } from '../../types/test';
 import type * as api from '../../types/testReporter';
 import type { HTMLReport, HTMLReportOptions, Location, Stats, TestAttachment, TestCase, TestCaseSummary, TestFile, TestFileSummary, TestResult, TestStep } from '@html-reporter/types';
@@ -157,12 +158,14 @@ class HtmlReporter implements ReporterV2 {
     const noSnippets = parseBooleanEnvVar('PLAYWRIGHT_HTML_NO_SNIPPETS') ?? this._options.noSnippets;
     const noCopyPrompt = parseBooleanEnvVar('PLAYWRIGHT_HTML_NO_COPY_PROMPT') ?? this._options.noCopyPrompt;
     const doNotInlineAssets = parseBooleanEnvVar('PLAYWRIGHT_HTML_DO_NOT_INLINE_ASSETS') ?? this._options.doNotInlineAssets ?? false;
+    const mergeFiles = parseBooleanEnvVar('PLAYWRIGHT_HTML_MERGE_FILES') ?? this._options.mergeFiles;
 
     const builder = new HtmlBuilder(yazl, this.config, this._outputFolder, this._attachmentsBaseURL, doNotInlineAssets, {
       title: process.env.PLAYWRIGHT_HTML_TITLE || this._options.title,
       noSnippets,
       noCopyPrompt,
-    });
+      mergeFiles,
+    }, createTestFilter(this._options, 'HTML'));
     this._buildResult = await builder.build(this.config.metadata, projectSuites, result, this._topLevelErrors, this._machines);
   }
 
@@ -175,7 +178,10 @@ class HtmlReporter implements ReporterV2 {
       await showHTMLReport(this._outputFolder, this._host, this._port, singleTestId);
     } else if (this._options._mode === 'test' && !!process.stdin.isTTY) {
       const packageManagerCommand = getPackageManagerExecCommand();
-      const relativeReportPath = this._outputFolder === standaloneDefaultFolder() ? '' : ' ' + path.relative(process.cwd(), this._outputFolder);
+      // npm sets INIT_CWD to "the full path you were in when you ran npm run".
+      const invocationDir = process.env.INIT_CWD || process.cwd();
+      const isDefaultFolder = invocationDir === process.cwd() && this._outputFolder === standaloneDefaultFolder();
+      const relativeReportPath = isDefaultFolder ? '' : ' ' + (path.relative(invocationDir, this._outputFolder) || '.');
       const hostArg = this._host ? ` --host ${this._host}` : '';
       const portArg = this._port ? ` --port ${this._port}` : '';
       writeLine('');
@@ -289,7 +295,7 @@ export async function showHTMLReport(reportFolder: string | undefined, host: str
 // the generated index.html; we extract it and splice it into Vite's
 // transformed HTML so the client still finds it at runtime.
 async function serveHtmlReportWithHMR(folder: string): Promise<HttpServer> {
-  const server = new HttpServer();
+  const server = new HttpServer({ staticRoot: folder, useRandomPathPrefix: false });
   const reporterRoot = path.resolve(__dirname, '..', '..', '..', 'html-reporter');
   const devServer = await server.createViteDevServer({ root: reporterRoot });
   const generatedIndex = await fs.promises.readFile(path.join(folder, 'index.html'), 'utf-8');
@@ -314,7 +320,7 @@ async function serveHtmlReportWithHMR(folder: string): Promise<HttpServer> {
     // Serve attachments and the bundled trace-viewer copy from the generated
     // output folder first, falling through to Vite for source modules.
     const absolutePath = path.join(folder, ...url.pathname.split('/'));
-    if (absolutePath.startsWith(folder) && server.serveFile(request, response, absolutePath))
+    if (server.serveFile(request, response, absolutePath))
       return true;
     devServer.middlewares(request, response, HttpServer.notFoundFallback(response));
     return true;
@@ -334,13 +340,15 @@ class HtmlBuilder {
   private _attachmentsBaseURL: string;
   private _options: HTMLReportOptions;
   private _doNotInlineAssets: boolean;
+  private _testFilter: TestFilter | undefined;
 
-  constructor(yazl: typeof import('yazl'), config: api.FullConfig, outputDir: string, attachmentsBaseURL: string, doNotInlineAssets: boolean, options: HTMLReportOptions) {
+  constructor(yazl: typeof import('yazl'), config: api.FullConfig, outputDir: string, attachmentsBaseURL: string, doNotInlineAssets: boolean, options: HTMLReportOptions, testFilter?: TestFilter) {
     this._dataZipFile = new yazl.ZipFile();
     this._config = config;
     this._reportFolder = outputDir;
     this._options = options;
     this._doNotInlineAssets = doNotInlineAssets;
+    this._testFilter = testFilter;
     fs.mkdirSync(this._reportFolder, { recursive: true });
     this._attachmentsBaseURL = attachmentsBaseURL;
   }
@@ -349,7 +357,7 @@ class HtmlBuilder {
     const data: DataMap = new Map();
     for (const projectSuite of projectSuites) {
       const projectName = projectSuite.project()!.name;
-      for (const fileSuite of projectSuite.suites) {
+      for (const fileSuite of filterTests(projectSuite.suites, this._testFilter)) {
         const fileName = this._relativeLocation(fileSuite.location)!.file;
         this._createEntryForSuite(data, projectName, fileSuite, fileName, true);
       }
@@ -464,11 +472,11 @@ class HtmlBuilder {
 
   private async _writeReportData(filePath: string) {
     fs.appendFileSync(filePath, '<template id="playwrightReportBase64">data:application/zip;base64,');
-    await new Promise(f => {
+    await new Promise<void>((resolve, reject) => {
       this._dataZipFile.end(undefined, () => {
         this._dataZipFile.outputStream
             .pipe(new Base64Encoder())
-            .pipe(fs.createWriteStream(filePath, { flags: 'a' })).on('close', f);
+            .pipe(fs.createWriteStream(filePath, { flags: 'a' })).on('close', resolve).on('error', reject);
       });
     });
     fs.appendFileSync(filePath, '</template>');
@@ -500,7 +508,7 @@ class HtmlBuilder {
 
   private _processSuite(suite: api.Suite, projectName: string, path: string[], deep: boolean, outTests: TestEntry[]) {
     const newPath = [...path, suite.title];
-    suite.entries().forEach(e => {
+    filterTests(suite.entries(), this._testFilter).forEach(e => {
       if (e.type === 'test')
         outTests.push(this._createTestEntry(e, projectName, newPath));
       else if (deep)
@@ -558,7 +566,7 @@ class HtmlBuilder {
       if (a.name === 'trace')
         this._hasTraces = true;
 
-      if ((a.name === 'stdout' || a.name === 'stderr') && a.contentType === 'text/plain') {
+      if ((a.name === 'stdout' || a.name === 'stderr') && a.contentType === 'text/plain' && typeof a.body === 'string') {
         if (lastAttachment &&
           lastAttachment.name === a.name &&
           lastAttachment.contentType === a.contentType) {
@@ -667,6 +675,7 @@ class HtmlBuilder {
       title = `${title} (skipped${skipped.description ? ': ' + skipped.description : ''})`;
     const testStep: TestStep = {
       title,
+      subtitle: step.subtitle,
       startTime: step.startTime.toISOString(),
       duration,
       steps: dedupeSteps(step.steps).map(s => this._createTestStep(s, result)),
@@ -770,9 +779,10 @@ function dedupeSteps(steps: api.TestStep[]) {
   const result: DedupedStep[] = [];
   let lastResult = undefined;
   for (const step of steps) {
-    const canDedupe = !step.error && step.duration >= 0 && step.location?.file && !step.steps.length;
+    const skipped = step.annotations?.find(a => a.type === 'skip');
+    const canDedupe = !skipped && !step.error && step.duration >= 0 && step.location?.file && !step.steps.length && !step.attachments.length;
     const lastStep = lastResult?.step;
-    if (canDedupe && lastResult && lastStep && step.category === lastStep.category && step.title === lastStep.title && step.location?.file === lastStep.location?.file && step.location?.line === lastStep.location?.line && step.location?.column === lastStep.location?.column) {
+    if (canDedupe && lastResult && lastStep && step.category === lastStep.category && step.title === lastStep.title && step.subtitle === lastStep.subtitle && step.location?.file === lastStep.location?.file && step.location?.line === lastStep.location?.line && step.location?.column === lastStep.location?.column) {
       ++lastResult.count;
       lastResult.duration += step.duration;
       continue;
@@ -794,7 +804,7 @@ function createSnippets(stepsInFile: MultiMap<string, TestStep>) {
       continue;
     }
     const lines = source.split('\n').length;
-    const highlighted = babel.codeFrameColumns(source, { start: { line: lines, column: 1 } }, { highlightCode: true, linesAbove: lines, linesBelow: 0 });
+    const highlighted = codeFrame(source, { line: lines, column: 1 }, { colors: internalScreen.colors, linesAbove: lines, linesBelow: 0 });
     const highlightedLines = highlighted.split('\n');
     const lineWithArrow = highlightedLines[highlightedLines.length - 1];
     for (const step of stepsInFile.get(file)) {
@@ -821,16 +831,13 @@ function createErrorCodeframe(message: string, location: Location) {
     return;
   }
 
-  return babel.codeFrameColumns(
+  return codeFrame(
       source,
       {
-        start: {
-          line: location.line,
-          column: location.column,
-        },
+        line: location.line,
+        column: location.column,
       },
       {
-        highlightCode: false,
         linesAbove: 100,
         linesBelow: 100,
         message: stripAnsiEscapes(message).split('\n')[0] || undefined,

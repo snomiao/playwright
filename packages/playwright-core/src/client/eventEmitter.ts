@@ -22,12 +22,16 @@
  * USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+import { EventEmitter as NodeEventEmitter } from 'events';
+
+import { isUnderTest } from '@utils/debug';
+
 import type { EventEmitter as EventEmitterType } from 'events';
-import type { Platform } from '@isomorphic/platform';
 
 type EventType = string | symbol;
 type Listener = (...args: any[]) => any;
 type EventMap = Record<EventType, Listener | Listener[]>;
+export type ListenerOptions = { omitArgs?: boolean };
 
 export class EventEmitter implements EventEmitterType {
 
@@ -35,11 +39,9 @@ export class EventEmitter implements EventEmitterType {
   private _eventsCount = 0;
   private _maxListeners: number | undefined = undefined;
   readonly _pendingHandlers = new Map<EventType, Set<Promise<void>>>();
-  private _rejectionHandler: ((error: Error) => void) | undefined;
-  readonly _platform: Platform;
+  private _ignoredHandlers = new WeakSet<Promise<void>>();
 
-  constructor(platform: Platform) {
-    this._platform = platform;
+  constructor() {
     if (this._events === undefined || this._events === Object.getPrototypeOf(this)._events) {
       this._events = Object.create(null);
       this._eventsCount = 0;
@@ -57,10 +59,14 @@ export class EventEmitter implements EventEmitterType {
   }
 
   getMaxListeners(): number {
-    return this._maxListeners === undefined ? this._platform.defaultMaxListeners() : this._maxListeners;
+    return this._maxListeners === undefined ? NodeEventEmitter.defaultMaxListeners : this._maxListeners;
   }
 
   emit(type: EventType, ...args: any[]): boolean {
+    return this._emit(type, () => args);
+  }
+
+  _emit(type: EventType, argsFor: (omitArgs: boolean) => any[] | undefined): boolean {
     const events = this._events;
     if (events === undefined)
       return false;
@@ -69,21 +75,27 @@ export class EventEmitter implements EventEmitterType {
     if (handler === undefined)
       return false;
 
-    if (typeof handler === 'function') {
-      this._callHandler(type, handler, args);
-    } else {
-      const len = handler.length;
-      const listeners = handler.slice();
-      for (let i = 0; i < len; ++i)
-        this._callHandler(type, listeners[i], args);
+    const listeners = typeof handler === 'function' ? [handler] : handler.slice();
+    for (const listener of listeners) {
+      const args = argsFor(omitsArgs(listener));
+      if (args)
+        this._callHandler(type, listener, args);
     }
     return true;
   }
 
   private _callHandler(type: EventType, handler: Listener, args: any[]): void {
-    const promise = Reflect.apply(handler, this, args);
-    if (!(promise instanceof Promise))
+    let promise;
+    try {
+      const result = Reflect.apply(handler, this, args);
+      const then = result?.then;
+      if (typeof then !== 'function')
+        return;
+      promise = new Promise<void>((resolve, reject) => then.call(result, resolve, reject));
+    } catch (error) {
+      this._handleListenerError(type, error);
       return;
+    }
     let set = this._pendingHandlers.get(type);
     if (!set) {
       set = new Set();
@@ -91,23 +103,31 @@ export class EventEmitter implements EventEmitterType {
     }
     set.add(promise);
     promise.catch(e => {
-      if (this._rejectionHandler)
-        this._rejectionHandler(e);
-      else
-        throw e;
+      if (!this._ignoredHandlers.has(promise))
+        this._handleListenerError(type, e);
     }).finally(() => set.delete(promise));
   }
 
-  addListener(type: EventType, listener: Listener): this {
-    return this._addListener(type, listener, false);
+  private _handleListenerError(type: EventType, error: unknown): void {
+    if (type === 'error' || !this.listenerCount('error'))
+      throw error;
+    this.emit('error', error);
   }
 
-  on(type: EventType, listener: Listener): this {
-    return this._addListener(type, listener, false);
+  addListener(type: EventType, listener: Listener, options?: ListenerOptions): this {
+    return this._addListener(type, listener, false, options);
   }
 
-  private _addListener(type: EventType, listener: Listener, prepend: boolean): this {
+  on(type: EventType, listener: Listener, options?: ListenerOptions): this {
+    return this._addListener(type, listener, false, options);
+  }
+
+  private _addListener(type: EventType, listener: Listener, prepend: boolean, options?: ListenerOptions): this {
     checkListener(listener);
+    if (options?.omitArgs) {
+      const wrapper = wrappedListener(listener) ? listener : Object.assign(listener.bind(this), { listener });
+      listener = Object.assign(wrapper, { omitArgs: true });
+    }
     let events = this._events;
     let existing;
     if (events === undefined) {
@@ -155,7 +175,7 @@ export class EventEmitter implements EventEmitterType {
         w.emitter = this;
         w.type = type;
         w.count = existing.length;
-        if (!this._platform.isUnderTest()) {
+        if (!isUnderTest()) {
           // eslint-disable-next-line no-console
           console.warn(w);
         }
@@ -165,19 +185,19 @@ export class EventEmitter implements EventEmitterType {
     return this;
   }
 
-  prependListener(type: EventType, listener: Listener): this {
-    return this._addListener(type, listener, true);
+  prependListener(type: EventType, listener: Listener, options?: ListenerOptions): this {
+    return this._addListener(type, listener, true, options);
   }
 
-  once(type: EventType, listener: Listener): this {
+  once(type: EventType, listener: Listener, options?: ListenerOptions): this {
     checkListener(listener);
-    this.on(type, new OnceWrapper(this, type, listener).wrapperFunction);
+    this.on(type, new OnceWrapper(this, type, listener).wrapperFunction, options);
     return this;
   }
 
-  prependOnceListener(type: EventType, listener: Listener): this {
+  prependOnceListener(type: EventType, listener: Listener, options?: ListenerOptions): this {
     checkListener(listener);
-    this.prependListener(type, new OnceWrapper(this, type, listener).wrapperFunction);
+    this.prependListener(type, new OnceWrapper(this, type, listener).wrapperFunction, options);
     return this;
   }
 
@@ -242,17 +262,13 @@ export class EventEmitter implements EventEmitterType {
     if (!options)
       return this;
 
-    if (options.behavior === 'wait') {
-      const errors: Error[] = [];
-      this._rejectionHandler = error => errors.push(error);
-      return this._waitFor(type).then(() => {
-        if (errors.length)
-          throw errors[0];
-      });
+    if (options.behavior === 'wait' || options.behavior === 'ignoreErrors') {
+      const promises = this._pendingHandlersFor(type);
+      for (const promise of promises)
+        this._ignoredHandlers.add(promise);
+      if (options.behavior === 'wait')
+        return Promise.all(promises).then(() => {});
     }
-
-    if (options.behavior === 'ignoreErrors')
-      this._rejectionHandler = () => {};
 
     return Promise.resolve();
   }
@@ -327,16 +343,16 @@ export class EventEmitter implements EventEmitterType {
     return this._eventsCount > 0 && this._events ? Reflect.ownKeys(this._events) : [];
   }
 
-  private async _waitFor(type?: EventType) {
+  private _pendingHandlersFor(type?: EventType) {
     let promises: Promise<void>[] = [];
-    if (type) {
+    if (type !== undefined) {
       promises = [...(this._pendingHandlers.get(type) || [])];
     } else {
       promises = [];
       for (const [, pending] of this._pendingHandlers)
         promises.push(...pending);
     }
-    await Promise.all(promises);
+    return promises;
   }
 
   private _listeners(target: EventEmitter, type: EventType, unwrap: boolean): Listener[] {
@@ -395,4 +411,8 @@ function unwrapListeners(arr: Listener[]): Listener[] {
 
 function wrappedListener(l: Listener): Listener {
   return (l as any).listener;
+}
+
+export function omitsArgs(l: Listener): boolean {
+  return !!(l as any).omitArgs;
 }

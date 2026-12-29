@@ -31,7 +31,7 @@ Here is a list of the pre-defined fixtures that you are likely to use most of th
 |context    |[BrowserContext]   |Isolated context for this test run. The `page` fixture belongs to this context as well. Learn how to [configure context](./test-configuration.md). |
 |browser    |[Browser]          |Browsers are shared across tests to optimize resources. Learn how to [configure browsers](./test-configuration.md). |
 |browserName|[string]           |The name of the browser currently running the test. Either `chromium`, `firefox` or `webkit`.|
-|request    |[APIRequestContext]|Isolated [APIRequestContext](./api/class-apirequestcontext.md) instance for this test run.|
+|request    |[APIRequestContext]|Isolated [APIRequestContext](./api/class-apirequestcontext.md) instance for this test run. It has its own cookie storage, separate from the browser context. To share cookies with the browser, use [`property: BrowserContext.request`] or [`property: Page.request`].|
 
 ### Without fixtures
 
@@ -804,7 +804,7 @@ import { test } from './fixtures';
 import { expect } from '@playwright/test';
 
 test('basic', async ({ page }) => {
-  expect(page).toHaveURL('http://localhost:8000');
+  await expect(page).toHaveURL('http://localhost:8000');
   await page.goto('https://playwright.dev');
 });
 ```

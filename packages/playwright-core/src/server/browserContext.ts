@@ -17,9 +17,10 @@
 
 import fs from 'fs';
 
-import { rewriteErrorMessage } from '@isomorphic/stackTrace';
+import { rewriteErrorMessage } from '@utils/stackTrace';
 import { debugMode, isUnderTest } from '@utils/debug';
 import { Clock } from './clock';
+import { Credentials } from './credentials';
 import { Debugger } from './debugger';
 import { DialogManager } from './dialog';
 import { BrowserContextAPIRequestContext } from './fetch';
@@ -43,7 +44,9 @@ import type { Progress } from './progress';
 import type { ClientCertificatesProxy } from './socksClientCertificatesInterceptor';
 import type { SerializedStorage } from '@injected/storageScript';
 import type * as types from './types';
-import type * as channels from '@protocol/channels';
+import type * as channels from './channels';
+import type { HttpCredentials, SetOriginStorage } from '@protocol/structs';
+import type { SerializedValue } from '@isomorphic/utilityScriptSerializers';
 
 const BrowserContextEvent = {
   Console: 'console',
@@ -60,9 +63,10 @@ const BrowserContextEvent = {
   RequestFulfilled: 'requestfulfilled',
   RequestContinued: 'requestcontinued',
   BeforeClose: 'beforeclose',
-  RecorderEvent: 'recorderevent',
   PageClosed: 'pageclosed',
   InternalFrameNavigatedToNewDocument: 'internalframenavigatedtonewdocument',
+  FrameAttached: 'frameattached',
+  WebSocket: 'websocket',
 } as const;
 
 export type BrowserContextEventMap = {
@@ -78,9 +82,10 @@ export type BrowserContextEventMap = {
   [BrowserContextEvent.RequestFulfilled]: [request: network.Request];
   [BrowserContextEvent.RequestContinued]: [request: network.Request];
   [BrowserContextEvent.BeforeClose]: [];
-  [BrowserContextEvent.RecorderEvent]: [event: { event: 'actionAdded' | 'actionUpdated' | 'signalAdded', data: any, page: Page, code: string }];
   [BrowserContextEvent.PageClosed]: [page: Page];
-  [BrowserContextEvent.InternalFrameNavigatedToNewDocument]: [frame: frames.Frame, page: Page];
+  [BrowserContextEvent.InternalFrameNavigatedToNewDocument]: [frame: frames.Frame];
+  [BrowserContextEvent.FrameAttached]: [frame: frames.Frame];
+  [BrowserContextEvent.WebSocket]: [webSocket: network.WebSocket, page: Page];
 };
 
 export abstract class BrowserContext<EM extends EventMap = EventMap> extends SdkObject<BrowserContextEventMap | EM> {
@@ -110,6 +115,7 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
   private _debugger!: Debugger;
   _closeReason: string | undefined;
   readonly clock: Clock;
+  readonly credentials: Credentials;
   _clientCertificatesProxy: ClientCertificatesProxy | undefined;
   private _playwrightBindingExposed?: Promise<void>;
   readonly dialogManager: DialogManager;
@@ -128,6 +134,7 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
     this.fetchRequest = new BrowserContextAPIRequestContext(this);
     this.tracing = new Tracing(this, browser.options.tracesDir);
     this.clock = new Clock(this);
+    this.credentials = new Credentials(this);
     this.dialogManager = new DialogManager(this.instrumentation);
   }
 
@@ -151,7 +158,7 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
       this._debugger.setPauseAt();
       this._debugger.on(Debugger.Events.PausedStateChanged, () => {
         if (this._debugger.isPaused())
-          RecorderApp.showInspectorNoReply(this);
+          RecorderApp.show(this, {}).catch(() => {});
       });
     }
 
@@ -165,7 +172,7 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
       await this._exposeConsoleApi();
 
     if (this._options.serviceWorkers === 'block')
-      await this.addInitScript(nullProgress, `\nif (navigator.serviceWorker) navigator.serviceWorker.register = async () => { console.warn('Service Worker registration blocked by Playwright'); };\n`);
+      await this.addInitScript(nullProgress, `\nif (self.ServiceWorkerContainer) ServiceWorkerContainer.prototype.register = async () => { console.warn('Service Worker registration blocked by Playwright'); };\n`);
 
     if (this._options.permissions)
       await this.grantPermissions(this._options.permissions);
@@ -214,6 +221,7 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
 
   async resetForReuse(progress: Progress, params: channels.BrowserNewContextForReuseParams | null) {
     await this.tracing.resetForReuse(progress);
+    await this.fetchRequest.tracing().resetForReuse(progress);
 
     if (params) {
       for (const key of paramsThatAllowContextReuse)
@@ -227,7 +235,7 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
     const otherPages = this.possiblyUninitializedPages().filter(p => p !== page);
     for (const p of otherPages)
       await p.close(progress);
-    if (page && page.hasCrashed()) {
+    if (page && page.isClosedOrClosingOrCrashed()) {
       await page.close(progress);
       page = undefined;
     }
@@ -249,6 +257,8 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
   browserClosed() {
     for (const page of this.pages())
       page._didClose();
+    this.tracing.abortPendingWrites();
+    this.fetchRequest.tracing().abortPendingWrites();
     this._didCloseInternal();
   }
 
@@ -258,10 +268,10 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
       // at the same time.
       return;
     }
+    this._closedStatus = 'closed';
     this._clientCertificatesProxy?.close().catch(() => {});
     this.tracing.abort();
-    if (this._isPersistentContext)
-      this.onClosePersistent();
+    this.fetchRequest.tracing().abort();
     this._closePromiseFulfill!(new Error('Context closed'));
     this.emit(BrowserContext.Events.Close);
   }
@@ -272,7 +282,7 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
 
   // BrowserContext methods.
   abstract possiblyUninitializedPages(): Page[];
-  abstract doCreateNewPage(): Promise<Page>;
+  abstract doCreateNewPage(options: { background?: boolean }): Promise<Page>;
   abstract addCookies(cookies: channels.SetNetworkCookie[]): Promise<void>;
   abstract setGeolocation(geolocation?: types.Geolocation): Promise<void>;
   abstract setUserAgent(userAgent: string | undefined): Promise<void>;
@@ -282,7 +292,7 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
   protected abstract doClearCookies(): Promise<void>;
   protected abstract doGrantPermissions(origin: string, permissions: string[]): Promise<void>;
   protected abstract doClearPermissions(): Promise<void>;
-  protected abstract doSetHTTPCredentials(httpCredentials?: types.Credentials): Promise<void>;
+  protected abstract doSetHTTPCredentials(httpCredentials?: HttpCredentials[]): Promise<void>;
   protected abstract doAddInitScript(initScript: InitScript): Promise<void>;
   protected abstract doRemoveInitScripts(initScripts: InitScript[]): Promise<void>;
   protected abstract doUpdateExtraHTTPHeaders(): Promise<void>;
@@ -292,7 +302,6 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
   protected abstract doUpdateDefaultEmulatedMedia(): Promise<void>;
   protected abstract doExposePlaywrightBinding(): Promise<void>;
   protected abstract doClose(reason: string | undefined): Promise<void | 'close-browser'>;
-  protected abstract onClosePersistent(): void;
 
   async cookies(progress: Progress, urls: string | string[] | undefined = []): Promise<channels.NetworkCookie[]> {
     return await progress.race(this._cookies(urls));
@@ -304,34 +313,30 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
     return await this.doGetCookies(urls as string[]);
   }
 
-  async clearCookies(options: {name?: string | RegExp, domain?: string | RegExp, path?: string | RegExp}): Promise<void> {
+  async clearCookies(options: network.ClearCookiesOptions): Promise<void> {
+    if (!network.hasClearCookiesFilter(options)) {
+      await this.doClearCookies();
+      return;
+    }
+
     const currentCookies = await this._cookies();
-    await this.doClearCookies();
+    const cookiesToExpire = currentCookies.filter(cookie => network.cookieMatchesClearFilter(cookie, options));
 
-    const matches = (cookie: channels.NetworkCookie, prop: 'name' | 'domain' | 'path', value: string | RegExp | undefined) => {
-      if (!value)
-        return true;
-      if (value instanceof RegExp) {
-        value.lastIndex = 0;
-        return value.test(cookie[prop]);
-      }
-      return cookie[prop] === value;
-    };
+    if (!cookiesToExpire.length)
+      return;
 
-    const cookiesToReadd = currentCookies.filter(cookie => {
-      return !matches(cookie, 'name', options.name)
-        || !matches(cookie, 'domain', options.domain)
-        || !matches(cookie, 'path', options.path);
-    });
-
-    await this.addCookies(cookiesToReadd);
+    // Keep the original value: browsers reject or ignore cookies with both empty name and value.
+    await this.addCookies(cookiesToExpire.map(cookie => ({
+      ...cookie,
+      expires: 0,
+    })));
   }
 
-  setHTTPCredentials(progress: Progress, httpCredentials?: types.Credentials): Promise<void> {
+  setHTTPCredentials(progress: Progress, httpCredentials?: HttpCredentials[]): Promise<void> {
     return progress.race(this.innerSetHTTPCredentials(httpCredentials));
   }
 
-  innerSetHTTPCredentials(httpCredentials?: types.Credentials): Promise<void> {
+  innerSetHTTPCredentials(httpCredentials?: HttpCredentials[]): Promise<void> {
     return this.doSetHTTPCredentials(httpCredentials);
   }
 
@@ -355,7 +360,7 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
     return this._playwrightBindingExposed !== undefined;
   }
 
-  async exposeBinding(progress: Progress, name: string, playwrightBinding: frames.FunctionWithSource, forClient?: unknown): Promise<PageBinding> {
+  async exposeBinding(progress: Progress, name: string, playwrightBinding: frames.FunctionWithSource, forClient?: unknown, noGlobal?: boolean): Promise<PageBinding> {
     if (this._pageBindings.has(name))
       throw new Error(`Function "${name}" has been already registered`);
     for (const page of this.pages()) {
@@ -363,7 +368,7 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
         throw new Error(`Function "${name}" has been already registered in one of the pages`);
     }
     await progress.race(this.exposePlaywrightBindingIfNeeded());
-    const binding = new PageBinding(this, name, playwrightBinding);
+    const binding = new PageBinding(this, name, playwrightBinding, noGlobal);
     binding.forClient = forClient;
     this._pageBindings.set(name, binding);
     try {
@@ -463,7 +468,6 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
     const proxy = this._options.proxy || this._browser.options.proxy || { username: undefined, password: undefined };
     const { username, password } = proxy;
     if (username) {
-      this._options.httpCredentials = { username, password: password! };
       const token = Buffer.from(`${username}:${password}`).toString('base64');
       this._options.extraHTTPHeaders = network.mergeHeaders([
         this._options.extraHTTPHeaders,
@@ -472,13 +476,11 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
     }
   }
 
-  protected authenticateProxyViaCredentials() {
+  proxyCredentials(): HttpCredentials | undefined {
     const proxy = this._options.proxy || this._browser.options.proxy;
-    if (!proxy)
+    if (!proxy?.username)
       return;
-    const { username, password } = proxy;
-    if (username)
-      this._options.httpCredentials = { username, password: password || '' };
+    return { username: proxy.username, password: proxy.password || '' };
   }
 
   async addInitScript(progress: Progress, source: string): Promise<InitScript> {
@@ -527,7 +529,7 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
   }
 
   private async _deleteAllTempDirs(): Promise<void> {
-    await Promise.all(this._tempDirs.map(async dir => await fs.promises.unlink(dir).catch(e => {})));
+    await Promise.all(this._tempDirs.map(async dir => await fs.promises.rm(dir, { recursive: true, force: true }).catch(e => {})));
   }
 
   setCustomCloseHandler(handler: (() => Promise<any>) | undefined) {
@@ -535,14 +537,19 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
   }
 
   async close(progress: Progress, options: { reason?: string }) {
+    let flushError: Error | undefined;
     if (this._closedStatus === 'open') {
       if (options.reason)
         this._closeReason = options.reason;
       this.emit(BrowserContext.Events.BeforeClose);
       this._closedStatus = 'closing';
 
-      await progress.race(this.tracing.flush());
+      await progress.race(Promise.all([
+        this.tracing.flush().catch(e => flushError = flushError ?? e),
+        this.fetchRequest.tracing().flush().catch(e => flushError = flushError ?? e),
+      ]));
       await progress.race(Promise.all(this.pages().map(page => page.screencast.handlePageOrContextClose())));
+      await progress.race(Promise.all(this.pages().map(page => page.delegate.stopMp4Recordings?.())));
 
       if (this._customCloseHandler) {
         await progress.race(this._customCloseHandler());
@@ -565,13 +572,15 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
         this._didCloseInternal();
     }
     await this._closePromise;
+    if (flushError)
+      throw flushError;
   }
 
-  async newPage(progress: Progress, forStorageState?: boolean): Promise<Page> {
+  async newPage(progress: Progress, options: { background?: boolean, forStorageState?: boolean } = {}): Promise<Page> {
     let page: Page | undefined;
     try {
-      this._creatingStorageStatePage = !!forStorageState;
-      page = await progress.race(this.doCreateNewPage());
+      this._creatingStorageStatePage = !!options.forStorageState;
+      page = await progress.race(this.doCreateNewPage({ background: options.background }));
       const pageOrError = await progress.race(page.waitForInitializedOrError());
       if (pageOrError instanceof Page) {
         if (pageOrError.isClosed())
@@ -591,18 +600,25 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
     this._origins.add(origin);
   }
 
-  async storageState(progress: Progress, indexedDB = false): Promise<channels.BrowserContextStorageStateResult> {
+  visitedOrigins(): ReadonlySet<string> {
+    return this._origins;
+  }
+
+  async storageState(progress: Progress, { indexedDB = false, opfs = false, credentials = false }: { indexedDB?: boolean, opfs?: boolean, credentials?: boolean } = {}): Promise<channels.BrowserContextStorageStateResult> {
     const result: channels.BrowserContextStorageStateResult = {
       cookies: await this.cookies(progress),
       origins: []
     };
+    if (credentials)
+      result.credentials = await progress.race(this.credentials.get());
     const originsToSave = new Set(this._origins);
+    const hasStorage = (storage: SerializedStorage) => !!(storage.localStorage.length || storage.indexedDB?.length || storage.opfs?.length);
 
     const collectScript = `(() => {
       const module = {};
       ${rawStorageSource.source}
-      const script = new (module.exports.StorageScript())(${this._browser.options.name === 'firefox'});
-      return script.collect(${indexedDB});
+      const script = new (module.exports.StorageScript())(${JSON.stringify(this._browser.options.name)});
+      return script.collect({ indexedDB: ${indexedDB}, opfs: ${opfs} });
     })()`;
 
     // First try collecting storage stage from existing pages.
@@ -612,8 +628,8 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
         continue;
       try {
         const storage: SerializedStorage = await progress.race(page.mainFrame().nonStallingEvaluateInExistingContext(collectScript, 'utility'));
-        if (storage.localStorage.length || storage.indexedDB?.length)
-          result.origins.push({ origin, localStorage: storage.localStorage, indexedDB: storage.indexedDB });
+        if (hasStorage(storage))
+          result.origins.push({ origin, ...storage });
         originsToSave.delete(origin);
       } catch {
         // When failed on the live page, we'll retry on the blank page below.
@@ -622,23 +638,29 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
 
     // If there are still origins to save, create a blank page to iterate over origins.
     if (originsToSave.size)  {
-      const page = await this.newPage(progress, true /* forStorageState */);
-      try {
-        await page.addRequestInterceptor(progress, route => {
-          route.fulfill({ body: '<html></html>' }).catch(() => {});
-        }, 'prepend');
-        for (const origin of originsToSave) {
-          const frame = page.mainFrame();
-          await frame.gotoImpl(progress, origin, {});
-          const storage: SerializedStorage = await frame.evaluateExpression(progress, collectScript, { world: 'utility' });
-          if (storage.localStorage.length || storage.indexedDB?.length)
-            result.origins.push({ origin, localStorage: storage.localStorage, indexedDB: storage.indexedDB });
-        }
-      } finally {
-        await page.close(progress);
-      }
+      await this.visitOrigins(progress, originsToSave, async (frame, origin) => {
+        const storage: SerializedStorage = await frame.evaluateExpression(progress, collectScript, { world: 'utility' });
+        if (hasStorage(storage))
+          result.origins.push({ origin, ...storage });
+      });
     }
     return result;
+  }
+
+  async visitOrigins(progress: Progress, origins: Set<string>, callback: (frame: frames.Frame, origin: string) => Promise<void>) {
+    const page = await this.newPage(progress, { forStorageState: true });
+    try {
+      await page.addRequestInterceptor(progress, route => {
+        route.fulfill({ body: '<html></html>' }).catch(() => {});
+      }, 'prepend');
+      for (const origin of origins) {
+        const frame = page.mainFrame();
+        await frame.gotoImpl(progress, origin, {});
+        await progress.race(callback(frame, origin));
+      }
+    } finally {
+      await page.close(progress);
+    }
   }
 
   isCreatingStorageStatePage(): boolean {
@@ -652,10 +674,20 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
       if (mode !== 'initial') {
         await progress.race(this.clearCache());
         await progress.race(this.doClearCookies());
+        if (state?.credentials?.length)
+          this.credentials.clear();
+        else
+          await this.credentials.dispose(progress);
       }
 
       if (state?.cookies)
         await progress.race(this.addCookies(state.cookies));
+
+      if (state?.credentials?.length) {
+        for (const credential of state.credentials)
+          await progress.race(this.credentials.create(credential));
+        await this.credentials.install(progress);
+      }
 
       const newOrigins = new Map(state?.origins?.map(p => [p.origin, p]) || []);
       const allOrigins = new Set([...this._origins, ...newOrigins.keys()]);
@@ -663,7 +695,7 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
         if (mode === 'resetForReuse')
           page = this.pages()[0];
         if (!page)
-          page = await this.newPage(progress, mode !== 'resetForReuse' /* forStorageState */);
+          page = await this.newPage(progress, { forStorageState: mode !== 'resetForReuse' });
 
         interceptor = (route: network.Route) => {
           route.fulfill({ body: '<html></html>' }).catch(() => {});
@@ -676,8 +708,8 @@ export abstract class BrowserContext<EM extends EventMap = EventMap> extends Sdk
           const restoreScript = `(() => {
             const module = {};
             ${rawStorageSource.source}
-            const script = new (module.exports.StorageScript())(${this._browser.options.name === 'firefox'});
-            return script.restore(${JSON.stringify(newOrigins.get(origin))});
+            const script = new (module.exports.StorageScript())(${JSON.stringify(this._browser.options.name)});
+            return script.restore(${JSON.stringify(upgradeEncodedIndexedDBRecords(newOrigins.get(origin)))}, ${mode !== 'initial'});
           })()`;
           await frame.evaluateExpression(progress, restoreScript, { world: 'utility' });
         }
@@ -726,13 +758,86 @@ export function validateBrowserContextOptions(options: types.BrowserContextOptio
     throw new Error(`"deviceScaleFactor" option is not supported with null "viewport"`);
   if (options.noDefaultViewport && !!options.isMobile)
     throw new Error(`"isMobile" option is not supported with null "viewport"`);
-  if (options.acceptDownloads === undefined)
+  if (options.acceptDownloads === undefined && browserOptions.name !== 'electron')
     options.acceptDownloads = 'accept';
+  // Electron requires explicit acceptDownloads: true since we wait for
+  // https://github.com/electron/electron/pull/41718 to be widely shipped.
+  // In 6-12 months, we can remove this check.
+  else if (options.acceptDownloads === undefined && browserOptions.name === 'electron')
+    options.acceptDownloads = 'internal-browser-default';
   if (!options.viewport && !options.noDefaultViewport)
     options.viewport = { width: 1280, height: 720 };
   if (options.proxy)
     options.proxy = normalizeProxySettings(options.proxy);
+  if (options.recordVideo?.fps !== undefined && options.recordVideo.fps <= 0)
+    throw new Error(`"recordVideo.fps" must be a positive number, got ${options.recordVideo.fps}`);
   verifyGeolocation(options.geolocation);
+}
+
+export function findMatchingHttpCredentials(credentials: HttpCredentials[] | undefined, url: string): HttpCredentials | undefined {
+  const origin = new URL(url).origin.toLowerCase();
+  return credentials?.find(c => !c.origin || c.origin.toLowerCase() === origin);
+}
+
+// Storage state files from the older versions encode arrays, objects, maps and sets
+// in IndexedDB keys and values in the old way:
+//   - { a: [item1, item2, ...], id } is an array;
+//   - { o: [{ k: key1, v: value1 }, ...], id } is an object;
+//   - { m: [{ k: key1, v: value1 }, ...], id } is a map;
+//   - { s: [item1, item2, ...], id } is a set;
+//   - { ref: id } refers to the one with this id.
+// This function converts them to the current encoding, see SerializedValue.
+// TODO: remove in March 2027.
+function upgradeEncodedIndexedDBRecords(origin: SetOriginStorage | undefined): SetOriginStorage | undefined {
+  if (!origin?.indexedDB)
+    return origin;
+  return {
+    ...origin,
+    indexedDB: origin.indexedDB.map(db => ({
+      ...db,
+      stores: db.stores.map(store => ({
+        ...store,
+        records: store.records.map(record => {
+          const result = { ...record };
+          if ('keyEncoded' in record)
+            result.keyEncoded = upgradeEncodedValue(record.keyEncoded);
+          if ('valueEncoded' in record)
+            result.valueEncoded = upgradeEncodedValue(record.valueEncoded);
+          return result;
+        }),
+      })),
+    })),
+  };
+}
+
+function upgradeEncodedValue(encoded: any): SerializedValue {
+  // Maps the id in the old encoding to the number in the current encoding.
+  const numbers = new Map<number, number>();
+  let lastNumber = 0;
+  const upgrade = (value: any): SerializedValue => {
+    // An array is a value in the current encoding.
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+      return value;
+    if ('ref' in value)
+      return { ref: numbers.get(value.ref) ?? 0 };
+    const tag = (['a', 'o', 'm', 's'] as const).find(tag => tag in value);
+    if (!tag)
+      return value;
+    numbers.set(value.id, ++lastNumber);
+    const result: SerializedValue = [tag];
+    for (const item of value[tag]) {
+      if (tag === 'a' || tag === 's')
+        result.push(upgrade(item));
+      else if (tag === 'o')
+        result.push(item.k, upgradeProperty(item.v));
+      else
+        result.push(upgradeProperty(item.k), upgradeProperty(item.v));
+    }
+    return result;
+  };
+  // JSON turns undefined inside an array into null, so a missing key or value must be explicit.
+  const upgradeProperty = (value: any): SerializedValue => upgrade(value) ?? { v: 'undefined' };
+  return upgrade(encoded);
 }
 
 export function verifyGeolocation(geolocation?: types.Geolocation): asserts geolocation is types.Geolocation {
@@ -809,6 +914,7 @@ const defaultNewContextParamValues: channels.BrowserNewContextForReuseParams = {
   hasTouch: false,
   acceptDownloads: 'accept',
   strictSelectors: false,
+  locateOnlyVisible: false,
   serviceWorkers: 'allow',
   locale: 'en-US',
 };

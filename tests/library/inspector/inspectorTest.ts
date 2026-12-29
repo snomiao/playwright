@@ -74,7 +74,6 @@ export const test = contextTest.extend<CLITestArgs>({
 
   runCLI: async ({ childProcess, browserName, channel, headless, mode, launchOptions }, run, testInfo) => {
     testInfo.slow();
-    testInfo.skip(mode.startsWith('service'));
 
     let cli: CLIMock | undefined;
     await run(cliArgs => {
@@ -94,7 +93,7 @@ export const test = contextTest.extend<CLITestArgs>({
 
   openRecorder: async ({ context, recorderPageGetter }, use) => {
     await use(async options => {
-      await (context as any)._enableRecorder({
+      await (context as any)._showRecorder({
         mode: 'recording',
         omitCallTracking: true,
         ...options
@@ -278,7 +277,7 @@ class CLIMock {
 
   @step
   async waitFor(text: string): Promise<void> {
-    await expect.poll(() => this.text(), { timeout: 30000 }).toContain(text);
+    await expect.poll(() => this.text(), { timeout: 0 }).toContain(text);
   }
 
   @step

@@ -18,7 +18,7 @@ import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
 
-import minimatch from 'minimatch';
+import { minimatch } from 'minimatch';
 import { escapeRegExp } from '@isomorphic/stringUtils';
 
 import { createFileMatcher } from '../util';
@@ -33,9 +33,9 @@ function wildcardPatternToRegExp(pattern: string): RegExp {
   return new RegExp('^' + pattern.split('*').map(escapeRegExp).join('.*') + '$', 'ig');
 }
 
-export function filterProjects(projects: commonConfig.FullProjectInternal[], projectNames?: string[]): commonConfig.FullProjectInternal[] {
+export function filterProjects(projects: commonConfig.FullProjectInternal[], projectNames?: string[], includeNonDefault?: boolean): commonConfig.FullProjectInternal[] {
   if (!projectNames)
-    return [...projects];
+    return projects.filter(project => includeNonDefault || project.default);
 
   const projectNamesToFind = new Set<string>();
   const unmatchedProjectNames = new Map<string, string>();
@@ -186,11 +186,16 @@ async function collectFiles(testDir: string, respectGitIgnore: boolean): Promise
 
   const checkIgnores = (entryPath: string, rules: Rule[], isDirectory: boolean, parentStatus: IgnoreStatus) => {
     let status = parentStatus;
+    const relativePaths = new Map<string, string>();
     for (const rule of rules) {
       const ruleIncludes = rule.negate;
       if ((status === 'included') === ruleIncludes)
         continue;
-      const relative = path.relative(rule.dir, entryPath);
+      let relative = relativePaths.get(rule.dir);
+      if (relative === undefined) {
+        relative = path.relative(rule.dir, entryPath);
+        relativePaths.set(rule.dir, relative);
+      }
       if (rule.match('/' + relative) || rule.match(relative)) {
         // Matches "/dir/file" or "dir/file"
         status = ruleIncludes ? 'included' : 'ignored';

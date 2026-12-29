@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+import fs from 'fs';
+import path from 'path';
+
 import { test, expect } from './playwright-test-fixtures';
 
 test('should print tsconfig parsing error', async ({ runInlineTest }) => {
@@ -34,8 +37,10 @@ test('should print tsconfig parsing error', async ({ runInlineTest }) => {
   expect(result.output).toContain(`JSON5: invalid character ':' at 2:12`);
 });
 
-test('should respect path resolver', async ({ runInlineTest }) => {
+test('should respect path resolver', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44473' } }, async ({ runInlineTest }) => {
   test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/11656' });
+  test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44799' });
+  test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44794' });
 
   const result = await runInlineTest({
     'playwright.config.ts': `
@@ -50,8 +55,9 @@ test('should respect path resolver', async ({ runInlineTest }) => {
         "lib": ["esnext", "dom", "DOM.Iterable"],
         "baseUrl": ".",
         "paths": {
-          "util/*": ["./foo/bar/util/*"],
+          "util/*": ["./does-not-exist/*", "./foo/bar/util/*", "./other/util/*"],
           "util2/*": ["./foo/bar/util/*"],
+          "util3*": ["./other/util/b*"],
           "util3": ["./does-not-exist", "./foo/bar/util/b"],
         },
       },
@@ -63,14 +69,16 @@ test('should respect path resolver', async ({ runInlineTest }) => {
         expect(testInfo.project.name).toBe(foo);
       });
     `,
-    'b.test.ts': `
+    'b.test.mts': `
       import { foo } from 'util2/b';
+      import { foo as foo2 } from 'util3';
       import { test, expect } from '@playwright/test';
       test('test', ({}, testInfo) => {
         expect(testInfo.project.name).toBe(foo);
+        expect(testInfo.project.name).toBe(foo2);
       });
     `,
-    'c.test.ts': `
+    'c.test.cts': `
       import { foo } from 'util3';
       import { test, expect } from '@playwright/test';
       test('test', ({}, testInfo) => {
@@ -79,6 +87,9 @@ test('should respect path resolver', async ({ runInlineTest }) => {
     `,
     'foo/bar/util/b.ts': `
       export const foo: string = 'foo';
+    `,
+    'other/util/b.ts': `
+      export const foo: string = 'other';
     `,
     'helper.ts': `
       export { foo } from 'util3';
@@ -247,7 +258,7 @@ test('should use the location of the tsconfig as the paths root when no baseUrl 
   expect(result.output).not.toContain(`Could not`);
 });
 
-test('should respect complex path resolver', async ({ runInlineTest }) => {
+test('should respect complex path resolver', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44898' } }, async ({ runInlineTest }) => {
   const result = await runInlineTest({
     'playwright.config.ts': `
       export default {
@@ -269,6 +280,8 @@ test('should respect complex path resolver', async ({ runInlineTest }) => {
           "longest-pre*": ["./this-is-the-longest-prefix"],
           "*bar": ["./*bar"],
           "*[bar]": ["*foo"],
+          "src/*/index": ["./mapped/*/index"],
+          "src/*": ["./fallback/*"],
         },
       },
     }`,
@@ -347,9 +360,24 @@ test('should respect complex path resolver', async ({ runInlineTest }) => {
     'foo/foo.ts': `
       export const foo: string = 'foo';
     `,
+    'h.spec.ts': `
+      import { foo } from 'src/index';
+      import { foo as emptyMatch } from 'src//index';
+      import { test, expect } from '@playwright/test';
+      test('test', ({}, testInfo) => {
+        expect(testInfo.project.name).toBe(foo);
+        expect(emptyMatch).toBe('mapped');
+      });
+    `,
+    'mapped/index.ts': `
+      export const foo: string = 'mapped';
+    `,
+    'fallback/index.ts': `
+      export const foo: string = 'foo';
+    `,
   });
 
-  expect(result.passed).toBe(7);
+  expect(result.passed).toBe(8);
   expect(result.exitCode).toBe(0);
   expect(result.output).not.toContain(`Could not`);
 });
@@ -447,7 +475,7 @@ test('should respect path resolver for JS files when allowJs', async ({ runInlin
       });
     `,
     'foo/bar/util/b.ts': `
-      module.exports = { foo: 'foo' };
+      export const foo = 'foo';
     `,
   });
 
@@ -474,7 +502,7 @@ test('should not respect path resolver for JS files w/o allowJS', async ({ runIn
       });
     `,
     'foo/bar/util/b.ts': `
-      module.exports = { foo: 'foo' };
+      export const foo = 'foo';
     `,
   });
 
@@ -508,7 +536,7 @@ test('should respect path resolver for JS and TS files from jsconfig.json', asyn
       });
     `,
     'foo/bar/util/b.ts': `
-      module.exports = { foo: 'foo' };
+      export const foo = 'foo';
     `,
   });
 
@@ -549,7 +577,7 @@ test('should support extends in tsconfig.json', async ({ runInlineTest }) => {
       });
     `,
     'dir/foo/bar/util/file.ts': `
-      module.exports = { foo: 'foo' };
+      export const foo = 'foo';
     `,
   });
 
@@ -579,7 +607,209 @@ test('should resolve paths relative to the originating config when extending and
       });
     `,
     'mapped/file.ts': `
-      module.exports = { foo: 'foo' };
+      export const foo = 'foo';
+    `,
+  });
+
+  expect(result.passed).toBe(1);
+  expect(result.exitCode).toBe(0);
+});
+
+test('should resolve extends from an explicit node_modules subpath', async ({ runInlineTest }) => {
+  // The @tsconfig/* base packages are commonly referenced by an explicit subpath,
+  // e.g. "extends": "@tsconfig/node18/tsconfig.json". Playwright resolves such a
+  // value through the config's node_modules when it is not found relative to the
+  // config directory. Removing that fallback would break these configs.
+  const result = await runInlineTest({
+    'node_modules/@my/tsconfig-base/tsconfig.json': `{
+      "compilerOptions": {
+        "paths": {
+          "util/*": ["./mapped/*"],
+        },
+      },
+    }`,
+    'tsconfig.json': `{
+      "extends": "@my/tsconfig-base/tsconfig.json",
+      "compilerOptions": {
+        "baseUrl": ".",
+      },
+    }`,
+    'a.test.ts': `
+      import { foo } from 'util/file';
+      import { test, expect } from '@playwright/test';
+      test('test', () => {
+        expect(foo).toBe('foo');
+      });
+    `,
+    'mapped/file.ts': `
+      export const foo = 'foo';
+    `,
+  });
+
+  expect(result.passed).toBe(1);
+  expect(result.exitCode).toBe(0);
+});
+
+test('should resolve extends from a bare package name', async ({ runInlineTest }) => {
+  test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43234' });
+
+  // The @tsconfig/* base packages are documented as "extends": "@tsconfig/node20".
+  // tsc resolves a bare package name to the tsconfig.json at the package root.
+  const result = await runInlineTest({
+    'package.json': JSON.stringify({ name: 'test-project' }),
+    'node_modules/@tsconfig/base/package.json': JSON.stringify({ name: '@tsconfig/base', version: '1.0.0' }),
+    'node_modules/@tsconfig/base/tsconfig.json': `{
+      "compilerOptions": {
+        "paths": {
+          "util/*": ["./mapped/*"],
+        },
+      },
+    }`,
+    'tsconfig.json': `{
+      "extends": "@tsconfig/base",
+      "compilerOptions": {
+        "baseUrl": ".",
+      },
+    }`,
+    'a.test.ts': `
+      import { foo } from 'util/file';
+      import { test, expect } from '@playwright/test';
+      test('test', () => {
+        expect(foo).toBe('foo');
+      });
+    `,
+    'mapped/file.ts': `
+      export const foo = 'foo';
+    `,
+  });
+  expect(result.passed).toBe(1);
+  expect(result.exitCode).toBe(0);
+});
+
+test('should resolve extends from the "tsconfig" field in package.json', async ({ runInlineTest }) => {
+  test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43234' });
+
+  const result = await runInlineTest({
+    'package.json': JSON.stringify({ name: 'test-project' }),
+    'node_modules/@my/tsconfig-base/package.json': JSON.stringify({ name: '@my/tsconfig-base', version: '1.0.0', tsconfig: './base.json' }),
+    'node_modules/@my/tsconfig-base/base.json': `{
+      "compilerOptions": {
+        "paths": {
+          "util/*": ["./mapped/*"],
+        },
+      },
+    }`,
+    'tsconfig.json': `{
+      "extends": "@my/tsconfig-base",
+      "compilerOptions": {
+        "baseUrl": ".",
+      },
+    }`,
+    'a.test.ts': `
+      import { foo } from 'util/file';
+      import { test, expect } from '@playwright/test';
+      test('test', () => {
+        expect(foo).toBe('foo');
+      });
+    `,
+    'mapped/file.ts': `
+      export const foo = 'foo';
+    `,
+  });
+
+  expect(result.passed).toBe(1);
+  expect(result.exitCode).toBe(0);
+});
+
+test('should ignore extends bare specifier resolvable only via node_modules walk-up', async ({ runInlineTest }, testInfo) => {
+  test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/41989' });
+
+  const baseDir = testInfo.outputPath();
+  const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
+  // npm symlinks "file:" dependencies into node_modules. The realpath escapes node_modules,
+  // so the dependency goes through per-file tsconfig discovery.
+  await fs.promises.mkdir(path.join(baseDir, 'node_modules'), { recursive: true });
+  await fs.promises.symlink(path.join(baseDir, 'dep-src'), path.join(baseDir, 'node_modules', 'dep'), symlinkType);
+
+  const result = await runInlineTest({
+    'package.json': JSON.stringify({ name: 'repro', private: true, dependencies: { 'dep': 'file:./dep-src', 'foo': '1.0.0' } }),
+    // "foo" is hoisted to the root node_modules and is absent from dep's own node_modules.
+    // tsc resolves the "extends" below by walking up node_modules from dep-src.
+    'node_modules/foo/package.json': JSON.stringify({ name: 'foo', version: '1.0.0', main: 'index.js' }),
+    'node_modules/foo/index.js': `module.exports = 'foo';`,
+    'node_modules/foo/tsconfig.json': `{ "compilerOptions": {} }`,
+    'dep-src/package.json': JSON.stringify({ name: 'dep', version: '1.0.0', main: 'index.js' }),
+    'dep-src/tsconfig.json': `{ "extends": "foo/tsconfig.json" }`,
+    'dep-src/index.js': `
+      require('foo');
+      module.exports = 'dep';
+    `,
+    'a.test.ts': `
+      import { test, expect } from '@playwright/test';
+      const dep = require('dep');
+      test('test', () => {
+        expect(dep).toBe('dep');
+      });
+    `,
+  });
+
+  expect(result.passed).toBe(1);
+  expect(result.exitCode).toBe(0);
+});
+
+test('should ignore extends subpath resolvable only via package.json exports', async ({ runInlineTest }) => {
+  test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/41989' });
+
+  const result = await runInlineTest({
+    'package.json': JSON.stringify({ name: 'test-project' }),
+    // The "./next" subpath only exists in the exports map, there is no "next.json" file.
+    'node_modules/@repo/tsconfig/package.json': JSON.stringify({ name: '@repo/tsconfig', version: '1.0.0', exports: { './next': './tsconfig.next.json' } }),
+    'node_modules/@repo/tsconfig/tsconfig.next.json': `{ "compilerOptions": {} }`,
+    'tsconfig.json': `{ "extends": "@repo/tsconfig/next" }`,
+    'a.test.ts': `
+      import { test, expect } from '@playwright/test';
+      test('test', () => {});
+    `,
+  });
+
+  expect(result.passed).toBe(1);
+  expect(result.exitCode).toBe(0);
+});
+
+test('should ignore extends bare package name resolvable only via package.json exports', async ({ runInlineTest }) => {
+  test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/41989' });
+
+  const result = await runInlineTest({
+    'package.json': JSON.stringify({ name: 'test-project' }),
+    'node_modules/typescript-config-silverwind/package.json': JSON.stringify({ name: 'typescript-config-silverwind', version: '1.0.0', exports: './tsconfig.json' }),
+    'node_modules/typescript-config-silverwind/tsconfig.json': `{ "compilerOptions": {} }`,
+    'tsconfig.json': `{ "extends": "typescript-config-silverwind" }`,
+    'a.test.ts': `
+      import { test, expect } from '@playwright/test';
+      test('test', () => {});
+    `,
+  });
+
+  expect(result.passed).toBe(1);
+  expect(result.exitCode).toBe(0);
+});
+
+test('should ignore tsconfig references pointing to a directory', async ({ runInlineTest }) => {
+  test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/41998' });
+
+  const result = await runInlineTest({
+    // tsc resolves a directory-form reference to "./sub/tsconfig.json",
+    // as written by "tsc --build" and "nx sync".
+    'tsconfig.json': `{
+      "compilerOptions": { "composite": true },
+      "references": [{ "path": "./sub" }],
+    }`,
+    'sub/tsconfig.json': `{
+      "compilerOptions": { "composite": true },
+    }`,
+    'a.test.ts': `
+      import { test, expect } from '@playwright/test';
+      test('test', () => {});
     `,
   });
 

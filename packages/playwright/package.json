@@ -1,6 +1,6 @@
 {
   "name": "playwright",
-  "version": "1.61.0-next",
+  "version": "1.67.0-next",
   "description": "A high-level API to automate web browsers",
   "repository": {
     "type": "git",
@@ -8,7 +8,7 @@
   },
   "homepage": "https://playwright.dev",
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "main": "index.js",
   "exports": {
@@ -20,17 +20,9 @@
     },
     "./package.json": "./package.json",
     "./lib/common": "./lib/common/index.js",
-    "./lib/fsWatcher": "./lib/fsWatcher.js",
-    "./lib/mcp/index": "./lib/mcp/index.js",
     "./lib/program": "./lib/program.js",
     "./lib/runner": "./lib/runner/index.js",
-    "./lib/isomorphic": "./lib/isomorphic/index.js",
     "./lib/transform/babelBundle": "./lib/transform/babelBundle.js",
-    "./jsx-runtime": {
-      "import": "./jsx-runtime.mjs",
-      "require": "./jsx-runtime.js",
-      "default": "./jsx-runtime.js"
-    },
     "./lib/util": "./lib/util.js",
     "./types/test": {
       "types": "./types/test.d.ts"
@@ -53,9 +45,6 @@
   },
   "license": "Apache-2.0",
   "dependencies": {
-    "playwright-core": "1.61.0-next"
-  },
-  "optionalDependencies": {
-    "fsevents": "2.3.2"
+    "playwright-core": "1.67.0-next"
   }
 }

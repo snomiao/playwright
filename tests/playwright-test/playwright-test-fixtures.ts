@@ -20,6 +20,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { execSync } from 'node:child_process';
 import { PNG } from 'playwright-core/lib/utilsBundle';
+import { utils } from '../../packages/playwright-core/lib/coreBundle';
 import type { CommonFixtures, CommonWorkerFixtures, TestChildProcess } from '../config/commonFixtures';
 import { commonFixtures } from '../config/commonFixtures';
 import type { ServerFixtures, ServerWorkerOptions } from '../config/serverFixtures';
@@ -89,7 +90,9 @@ export async function writeFiles(testInfo: TestInfo, files: Files, initial: bool
   return baseDir;
 }
 
-export const cliEntrypoint = path.join(__dirname, '../../packages/playwright-test/cli.js');
+export const cliCommand = process.env.PW_BUN
+  ? ['bun', path.join(__dirname, 'current-test-runner/node_modules/@playwright/test/cli.js')]
+  : ['node', path.join(__dirname, '../../packages/playwright-test/cli.js')];
 
 const configFile = (baseDir: string, files: Files): string | undefined => {
   for (const [name, content] of Object.entries(files)) {
@@ -132,7 +135,7 @@ function startPlaywrightTest(childProcess: CommonFixtures['childProcess'], baseD
 
 function startPlaywrightChildProcess(childProcess: CommonFixtures['childProcess'], baseDir: string, args: string[], env: NodeJS.ProcessEnv, options: RunOptions): TestChildProcess {
   return childProcess({
-    command: ['node', cliEntrypoint, ...args],
+    command: [...cliCommand, ...args],
     env: inheritAndCleanEnv(env),
     cwd: options.cwd ? path.resolve(baseDir, options.cwd) : baseDir,
   });
@@ -207,7 +210,7 @@ async function runPlaywrightTest(childProcess: CommonFixtures['childProcess'], b
 
 async function runPlaywrightCLI(childProcess: CommonFixtures['childProcess'], args: string[], baseDir: string, env: NodeJS.ProcessEnv): Promise<{ output: string, stdout: string, stderr: string, exitCode: number }> {
   const testProcess = childProcess({
-    command: ['node', cliEntrypoint, ...args],
+    command: [...cliCommand, ...args],
     env: inheritAndCleanEnv(env),
     cwd: baseDir,
   });
@@ -263,7 +266,7 @@ export const test = base
         const cacheDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'playwright-test-cache-'));
         await use(async (files: Files, params: Params = {}, env: NodeJS.ProcessEnv = {}, options: RunOptions = {}) => {
           const baseDir = await writeFiles(testInfo, files, true);
-          return await runPlaywrightTest(childProcess, baseDir, params, { PWTEST_CACHE_DIR: cacheDir, ...env }, options, files, mergeReports, useIntermediateMergeReport);
+          return await runPlaywrightTest(childProcess, baseDir, params, { PLAYWRIGHT_TRANSFORM_CACHE_DIR: cacheDir, ...env }, options, files, mergeReports, useIntermediateMergeReport);
         });
         await removeFolders([cacheDir]);
       },
@@ -272,7 +275,7 @@ export const test = base
         const cacheDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'playwright-test-cache-'));
         await use(async (files: Files, command: string, args?: string[]) => {
           const baseDir = await writeFiles(testInfo, files, true);
-          return await runPlaywrightCLI(childProcess, [command, ...(args || [])], baseDir, { PWTEST_CACHE_DIR: cacheDir });
+          return await runPlaywrightCLI(childProcess, [command, ...(args || [])], baseDir, { PLAYWRIGHT_TRANSFORM_CACHE_DIR: cacheDir });
         });
         await removeFolders([cacheDir]);
       },
@@ -281,7 +284,7 @@ export const test = base
         const cacheDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'playwright-test-cache-'));
         await use(async (files: Files, command: string, args?: string[], options: RunOptions = {}, env: NodeJS.ProcessEnv = {}) => {
           const baseDir = await writeFiles(testInfo, files, true);
-          return startPlaywrightChildProcess(childProcess, baseDir, [command, ...(args || [])], { ...env, PWTEST_CACHE_DIR: cacheDir }, options);
+          return startPlaywrightChildProcess(childProcess, baseDir, [command, ...(args || [])], { ...env, PLAYWRIGHT_TRANSFORM_CACHE_DIR: cacheDir }, options);
         });
         await removeFolders([cacheDir]);
       },
@@ -295,7 +298,7 @@ export const test = base
         let testProcess: TestChildProcess | undefined;
         await use(async (files: Files, params: Params = {}, env: NodeJS.ProcessEnv = {}, options: RunOptions = {}) => {
           const baseDir = await writeFiles(testInfo, files, true);
-          testProcess = startPlaywrightTest(childProcess, baseDir, params, { PWTEST_CACHE_DIR: cacheDir, ...env }, options);
+          testProcess = startPlaywrightTest(childProcess, baseDir, params, { PLAYWRIGHT_TRANSFORM_CACHE_DIR: cacheDir, ...env }, options);
           return testProcess;
         });
         await testProcess?.kill();
@@ -319,7 +322,7 @@ export const test = base
 
       mergeReports: async ({ childProcess }, use) => {
         await use(async (reportFolder: string, env: NodeJS.ProcessEnv = {}, options: RunOptions = {}) => {
-          const command = ['node', cliEntrypoint, 'merge-reports', reportFolder];
+          const command = [...cliCommand, 'merge-reports', reportFolder];
           if (options.additionalArgs)
             command.push(...options.additionalArgs);
 
@@ -392,6 +395,11 @@ export function createWhiteImage(width: number, height: number) {
   return createImage(width, height, 255, 255, 255);
 }
 
+export function createWebpImage(width: number, height: number, r: number = 0, g: number = 0, b: number = 0): Buffer {
+  const png = PNG.sync.read(createImage(width, height, r, g, b));
+  return utils.encodeWebp({ width: png.width, height: png.height, data: png.data }, { lossless: true });
+}
+
 export function paintBlackPixels(image: Buffer, blackPixelsCount: number): Buffer {
   const png = PNG.sync.read(image);
   for (let i = 0; i < blackPixelsCount; ++i) {
@@ -457,16 +465,6 @@ export function parseTestRunnerOutput(output: string) {
     didNotRun,
   };
 }
-
-export const playwrightCtConfigText = `
-import { defineConfig } from '@playwright/experimental-ct-react';
-export default defineConfig({
-  use: {
-    ctPort: ${3200 + (+process.env.TEST_PARALLEL_INDEX)}
-  },
-  projects: [{name: 'default'}],
-});
-`;
 
 export async function removeFolders(dirs: string[]): Promise<Error[]> {
   return await Promise.all(dirs.map((dir: string) =>

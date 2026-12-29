@@ -15,13 +15,14 @@
  */
 
 /* eslint-disable no-console */
-/* eslint-disable no-restricted-properties */
 
 import path from 'path';
 
 import { playwrightExtensionInstallUrl } from '../utils/extension';
+import { processExit } from '../../bootstrap';
 
 import type { ChannelSession } from './channelSessions';
+import type { BrowserProfile } from '../utils/extension';
 import type { BrowserDescriptor } from '../../serverRegistry';
 
 export type ListedBrowser = {
@@ -57,6 +58,8 @@ export interface Output {
   errorDetachNotAttached(session: string): never;
   errorBrowserNotOpenForTool(session: string): never;
   errorAttachNoTarget(): never;
+  errorAttachToChannel(message: string, channelSessions: ChannelSession[]): never;
+  errorInstallGlobalRequiresSkills(): never;
 
   list(data: ListData): void;
   closeAll(sessions: string[]): void;
@@ -87,43 +90,66 @@ export class TextOutput implements Output {
   errorUnknownCommand(name: string | undefined, globalHelp: string): never {
     console.error(`Unknown command: ${name}\n`);
     console.log(globalHelp);
-    return process.exit(1);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   errorUnknownOption(opts: string[], commandHelp: string): never {
     console.error(`Unknown option${opts.length > 1 ? 's' : ''}: ${opts.map(f => `--${f}`).join(', ')}`);
     console.log('');
     console.log(commandHelp);
-    return process.exit(1);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   errorTooManyArguments(expected: number, received: number, commandHelp: string): never {
     console.error(`error: too many arguments: expected ${expected}, received ${received}`);
     console.log('');
     console.log(commandHelp);
-    return process.exit(1);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   errorAttachConflict(): never {
-    console.error(`Error: cannot use target name with --cdp, --endpoint, or --extension`);
-    return process.exit(1);
+    console.error(`Error: only one of [name], --cdp, --endpoint, or --extension can be specified`);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   errorDetachNotAttached(session: string): never {
     console.error(`Error: session '${session}' was not attached; use \`playwright-cli${session !== 'default' ? ` -s=${session}` : ''} close\` to stop it.`);
-    return process.exit(1);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   errorBrowserNotOpenForTool(session: string): never {
     console.log(`The browser '${session}' is not open, please run open first`);
     console.log('');
     console.log(`  playwright-cli${session !== 'default' ? ` -s=${session}` : ''} open [params]`);
-    return process.exit(1);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   errorAttachNoTarget(): never {
     console.error(`Error: no target specified for attach command; use one of [name], --cdp, --endpoint, or --extension to specify the target to attach to.`);
-    return process.exit(1);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
+  }
+
+  errorAttachToChannel(message: string, channelSessions: ChannelSession[]): never {
+    console.error(`Error: ${message.trimEnd()}`);
+    if (channelSessions.length) {
+      console.error('');
+      console.error(renderChannelSessions(channelSessions));
+    }
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
+  }
+
+  errorInstallGlobalRequiresSkills(): never {
+    console.error(`Error: --global requires --skills`);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   list({ all, browsers, servers, channelSessions }: ListData): void {
@@ -181,9 +207,7 @@ export class TextOutput implements Output {
 
     if (channelSessions?.length) {
       console.log('');
-      console.log('### Browsers available to attach via CDP');
-      for (const session of channelSessions)
-        console.log(renderChannelSession(session));
+      console.log(renderChannelSessions(channelSessions));
     }
   }
 
@@ -218,7 +242,7 @@ export class TextOutput implements Output {
   attach(session: string, pid: number | undefined, endpoint: string | undefined, toolResult: string): void {
     if (endpoint) {
       console.log(`### Session \`${session}\` created, attached to \`${endpoint}\`.`);
-      console.log(`Run commands with: playwright-cli --s=${session} <command>`);
+      console.log(`Run commands with: playwright-cli -s=${session} <command>`);
       console.log('');
     } else {
       console.log(`### Browser \`${session}\` opened with pid ${pid}.`);
@@ -274,37 +298,56 @@ export class JsonOutput implements Output {
 
   errorUnknownCommand(name: string | undefined, _globalHelp: string): never {
     this._emit({ isError: true, error: `Unknown command: ${name}` });
-    return process.exit(1);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   errorUnknownOption(opts: string[], _commandHelp: string): never {
     this._emit({ isError: true, error: `Unknown option${opts.length > 1 ? 's' : ''}: ${opts.map(f => `--${f}`).join(', ')}` });
-    return process.exit(1);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   errorTooManyArguments(expected: number, received: number, _commandHelp: string): never {
     this._emit({ isError: true, error: `error: too many arguments: expected ${expected}, received ${received}` });
-    return process.exit(1);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   errorAttachConflict(): never {
-    this._emit({ isError: true, error: `cannot use target name with --cdp, --endpoint, or --extension` });
-    return process.exit(1);
+    this._emit({ isError: true, error: `only one of [name], --cdp, --endpoint, or --extension can be specified` });
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   errorDetachNotAttached(session: string): never {
     this._emit({ isError: true, error: `session '${session}' was not attached; use close to stop it.` });
-    return process.exit(1);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   errorBrowserNotOpenForTool(session: string): never {
     this._emit({ isError: true, error: `The browser '${session}' is not open, please run open first` });
-    return process.exit(1);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   errorAttachNoTarget(): never {
     this._emit({ isError: true, error: `no target specified for attach command; use one of [name], --cdp, --endpoint, or --extension to specify the target to attach to.` });
-    return process.exit(1);
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
+  }
+
+  errorAttachToChannel(message: string, channelSessions: ChannelSession[]): never {
+    this._emit({ isError: true, error: message, channelSessions });
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
+  }
+
+  errorInstallGlobalRequiresSkills(): never {
+    this._emit({ isError: true, error: `--global requires --skills` });
+    // eslint-disable-next-line no-restricted-syntax
+    return processExit(1);
   }
 
   list({ all, browsers, servers, channelSessions }: ListData): void {
@@ -409,18 +452,32 @@ function renderServer(server: BrowserDescriptor): string {
   return lines.join('\n');
 }
 
+function renderChannelSessions(channelSessions: ChannelSession[]): string {
+  const lines = ['### Browsers available to attach', ...channelSessions.map(renderChannelSession)];
+  const profiles = channelSessions.flatMap(session => session.profiles.map(profile => renderChannelProfile(session, profile)));
+  if (profiles.length)
+    lines.push('', '### Browser profiles available to attach', profiles.join('\n\n'));
+  return lines.join('\n');
+}
+
 function renderChannelSession(session: ChannelSession): string {
   const lines = [`- ${session.channel}:`];
   lines.push(`  - data-dir: ${session.userDataDir}`);
-  if (session.extensionInstalled)
-    lines.push(`  - attach (extension): \`playwright-cli attach --extension=${session.channel}\``);
-  else
-    lines.push(`  - attach (extension): install at ${playwrightExtensionInstallUrl}`);
   if (session.endpoint) {
-    lines.push(`  - attach (remote debugging): \`playwright-cli attach --cdp=${session.channel}\``);
+    lines.push(`  - attach (remote debugging): \`playwright-cli attach --cdp=remote-debugging://${session.channel}\``);
   } else {
     const inspectScheme = session.channel.startsWith('msedge') ? 'edge' : 'chrome';
     lines.push(`  - attach (remote debugging): enable at ${inspectScheme}://inspect/#remote-debugging`);
   }
+  return lines.join('\n');
+}
+
+function renderChannelProfile(session: ChannelSession, profile: BrowserProfile): string {
+  const lines = [`- ${session.channel} - ${profile.name}:`];
+  lines.push(`  - profile-dir: ${path.join(session.userDataDir, profile.dirName)}`);
+  if (profile.extensionInstalled)
+    lines.push(`  - attach (extension): \`playwright-cli attach --cdp="extension://${session.channel}/${profile.dirName}"\``);
+  else
+    lines.push(`  - attach (extension): install at ${playwrightExtensionInstallUrl}`);
   return lines.join('\n');
 }

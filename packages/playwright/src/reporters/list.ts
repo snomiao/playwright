@@ -17,7 +17,7 @@
 import { msToString } from '@isomorphic/formatUtils';
 import { getAsBooleanFromENV } from '@utils/env';
 
-import { markErrorsAsReported, TerminalReporter, stepSuffix } from './base';
+import { TerminalReporter, stepSuffix } from './base';
 import { stripAnsiEscapes } from '../util';
 
 import type { ListReporterOptions } from '../../types/test';
@@ -38,11 +38,14 @@ class ListReporter extends TerminalReporter {
   private _stepIndex = new Map<TestStep, string>();
   private _needNewLine = false;
   private _printSteps: boolean;
-  private _paused = new Set<TestResult>();
+  private _printFailuresInline: boolean;
+  private _failureIndex = new Map<TestCase, number>();
 
   constructor(options?: ListReporterOptions & CommonReporterOptions & TerminalReporterOptions) {
-    super(options);
+    const printFailuresInline = getAsBooleanFromENV('PLAYWRIGHT_LIST_PRINT_FAILURES_INLINE', options?.printFailuresInline);
+    super({ ...options, omitTags: getAsBooleanFromENV('PLAYWRIGHT_LIST_OMIT_TAGS', options?.omitTags), lastResult: printFailuresInline });
     this._printSteps = getAsBooleanFromENV('PLAYWRIGHT_LIST_PRINT_STEPS', options?.printSteps);
+    this._printFailuresInline = printFailuresInline;
   }
 
   override onBegin(suite: Suite) {
@@ -166,31 +169,25 @@ class ListReporter extends TerminalReporter {
     stream.write(chunk);
   }
 
-  async onTestPaused(test: TestCase, result: TestResult) {
-    // Without TTY, user cannot interrupt the pause. Let's skip it.
-    if (!process.stdin.isTTY && !process.env.PW_TEST_DEBUG_REPORTERS)
-      return;
-
-    this._paused.add(result);
-
-    this._updateTestLine(test, result);
-    this._maybeWriteNewLine();
-    if (test.outcome() === 'unexpected') {
-      const errors = this.formatResultErrors(test, result);
-      this.writeLine(errors);
-      this._updateLineCountAndNewLineFlagForOutput(errors);
-      markErrorsAsReported(result);
-    }
-    this._appendLine(this.screen.colors.yellow(`Paused ${test.outcome() === 'unexpected' ? 'on error' : 'at test end'}. Press Ctrl+C to end.`), this._testPrefix('', ''));
-
-    await new Promise<void>(() => {});
-  }
-
   override onTestEnd(test: TestCase, result: TestResult) {
     super.onTestEnd(test, result);
-    const wasPaused = this._paused.delete(result);
-    if (!wasPaused)
-      this._updateTestLine(test, result);
+    this._updateTestLine(test, result);
+    const isFailure = result.status !== 'skipped' && result.status !== test.expectedStatus;
+    if (this._printFailuresInline && isFailure)
+      this._printFailure(test);
+  }
+
+  private _printFailure(test: TestCase) {
+    this._maybeWriteNewLine();
+    // Retries of the same test share one failure index.
+    let index = this._failureIndex.get(test);
+    if (index === undefined) {
+      index = this._failureIndex.size + 1;
+      this._failureIndex.set(test, index);
+    }
+    const message = '\n' + this.formatFailure(test, index) + '\n';
+    this._updateLineCountAndNewLineFlagForOutput(message);
+    this.screen.stdout.write(message);
   }
 
   private _updateTestLine(test: TestCase, result: TestResult) {
@@ -290,7 +287,7 @@ class ListReporter extends TerminalReporter {
   override async onEnd(result: FullResult) {
     await super.onEnd(result);
     this.screen.stdout.write('\n');
-    this.epilogue(true);
+    this.epilogue(!this._printFailuresInline);
   }
 }
 

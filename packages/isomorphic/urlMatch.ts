@@ -27,25 +27,36 @@ export function isHttpUrl(url: string, base?: string): boolean {
 // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Regular_expressions#escaping
 const escapedChars = new Set(['$', '^', '+', '.', '*', '(', ')', '|', '\\', '?', '{', '}', '[', ']']);
 
+// URLs hold these characters percent-encoded, except in opaque paths such as data:.
+const encodedChars = /[ "<>\u0080-\u{10ffff}]/u;
+
+function literalToRegexPattern(char: string): string {
+  if (escapedChars.has(char))
+    return '\\' + char;
+  if (encodedChars.test(char) && char.isWellFormed())
+    return `(?:${char}|${encodeURIComponent(char)})`;
+  return char;
+}
+
 export function globToRegexPattern(glob: string): string {
   const tokens = ['^'];
   let inGroup = false;
-  for (let i = 0; i < glob.length; ++i) {
-    const c = glob[i];
-    if (c === '\\' && i + 1 < glob.length) {
-      const char = glob[++i];
-      tokens.push(escapedChars.has(char) ? '\\' + char : char);
+  const chars = [...glob];
+  for (let i = 0; i < chars.length; ++i) {
+    const c = chars[i];
+    if (c === '\\' && i + 1 < chars.length) {
+      tokens.push(literalToRegexPattern(chars[++i]));
       continue;
     }
     if (c === '*') {
-      const charBefore = glob[i - 1];
+      const charBefore = chars[i - 1];
       let starCount = 1;
-      while (glob[i + 1] === '*') {
+      while (chars[i + 1] === '*') {
         starCount++;
         i++;
       }
       if (starCount > 1) {
-        const charAfter = glob[i + 1];
+        const charAfter = chars[i + 1];
         // Match either /..something../ or /.
         if (charAfter === '/') {
           if (charBefore === '/')
@@ -83,7 +94,7 @@ export function globToRegexPattern(glob: string): string {
         tokens.push('\\' + c);
         break;
       default:
-        tokens.push(escapedChars.has(c) ? '\\' + c : c);
+        tokens.push(literalToRegexPattern(c));
     }
   }
   if (inGroup)
@@ -147,6 +158,8 @@ function deserializeURLPattern(v: ReturnType<typeof serializeURLPattern>): URLPa
   if (typeof globalThis.URLPattern !== 'function')
     return () => true;
 
+  // URLPattern does not expose ignoreCase, so match case-insensitively on the server
+  // to avoid false negatives. The client filters again with the original pattern.
   // @ts-ignore URLPattern is not in @types/node yet
   // eslint-disable-next-line no-restricted-globals
   return new globalThis.URLPattern({
@@ -158,7 +171,7 @@ function deserializeURLPattern(v: ReturnType<typeof serializeURLPattern>): URLPa
     protocol: v.protocol,
     search: v.search,
     username: v.username,
-  });
+  }, { ignoreCase: true });
 }
 
 export function deserializeURLMatch(match: { glob?: string, regexSource?: string, regexFlags?: string, urlPattern?: ReturnType<typeof serializeURLPattern> }): URLMatch {
@@ -181,8 +194,8 @@ export function urlMatches(baseURL: string | undefined, urlString: string, match
   if (isString(match))
     match = new RegExp(resolveGlobToRegexPattern(baseURL, match, webSocketUrl));
   if (isRegExp(match)) {
-    const r = match.test(urlString);
-    return r;
+    match.lastIndex = 0;
+    return match.test(urlString);
   }
   const url = parseURL(urlString);
   if (!url)
@@ -202,9 +215,10 @@ export function resolveGlobToRegexPattern(baseURL: string | undefined, glob: str
 }
 
 function toWebSocketBaseUrl(baseURL: string | undefined) {
-  // Allow http(s) baseURL to match ws(s) urls.
-  if (baseURL && /^https?:\/\//.test(baseURL))
-    baseURL = baseURL.replace(/^http/, 'ws');
+  // Allow http(s) baseURL to match ws(s) urls. Schemes are case-insensitive,
+  // same as elsewhere in this file, so 'HTTP://...' should be rewritten too.
+  if (baseURL && /^https?:\/\//i.test(baseURL))
+    baseURL = baseURL.replace(/^https?/i, scheme => scheme.toLowerCase() === 'https' ? 'wss' : 'ws');
   return baseURL;
 }
 
@@ -238,6 +252,11 @@ function resolveGlobBase(baseURL: string | undefined, match: string): string {
         // Preserve explicit schema as is as it may affect trailing slashes after domain.
         return token;
       }
+      // Components without glob metacharacters are literal, so let them round-trip
+      // through new URL() to preserve normalization (default ports such as :80/:443,
+      // percent-encoding, IDN hosts). Only opaque tokens defeat that normalization.
+      if (!/[*?{}\\]/.test(token))
+        return token;
       const questionIndex = token.indexOf('?');
       if (questionIndex === -1)
         return mapToken(token, `$_${index}_$`);
@@ -249,7 +268,10 @@ function resolveGlobBase(baseURL: string | undefined, match: string): string {
     let resolved = result.resolved;
     for (const [token, original] of tokenMap) {
       const normalize = result.caseInsensitivePart?.includes(token);
-      resolved = resolved.replace(token, normalize ? original.toLowerCase() : original);
+      const replacement = normalize ? original.toLowerCase() : original;
+      // '$$', '$&', '$`' and "$'" are special in String.prototype.replace with a string argument.
+      // Instead, use the function argument form that treats the string argument literally.
+      resolved = resolved.replace(token, () => replacement);
     }
     match = resolved;
   }

@@ -46,7 +46,7 @@ export class FrontTabs {
   }
 
   private async _load(): Promise<void> {
-    const [stored, active] = await Promise.all([chrome.storage.session.get(STORE_KEY), chrome.tabs.query({ active: true })]);
+    const [stored, active] = await Promise.all([chrome.storage.session.get<{ [STORE_KEY]?: [number, number[]][] }>(STORE_KEY), chrome.tabs.query({ active: true })]);
     for (const [windowId, tabs] of stored[STORE_KEY] ?? [])
       this._fronts.set(windowId, tabs);
     // The first start since the browser or the extension did.

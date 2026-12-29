@@ -19,5 +19,9 @@ node_modules/ws
 [browserFactory.ts]
 ../../client/connect.ts
 ../utils/connect.ts
+../utils/browserErrors.ts
+
+[extensionContextFactory.ts]
+../../server/chromium/crAttachURL.ts
 
 [program.ts]

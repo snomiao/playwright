@@ -19,22 +19,22 @@ import path from 'path';
 
 import { deserializeURLMatch, urlMatches } from '@isomorphic/urlMatch';
 import { createGuid } from '@utils/crypto';
+import { throwingResolveWithinRoot } from '@utils/fileUtils';
 import { BrowserContext } from '../browserContext';
 import { CDPSessionDispatcher } from './cdpSessionDispatcher';
 import { DebuggerDispatcher } from './debuggerDispatcher';
 import { DialogDispatcher } from './dialogDispatcher';
 import { Dispatcher } from './dispatcher';
 import { FrameDispatcher } from './frameDispatcher';
-import { APIRequestContextDispatcher, RequestDispatcher, ResponseDispatcher, RouteDispatcher } from './networkDispatchers';
+import { APIRequestContextDispatcher, RequestDispatcher, ResponseDispatcher, RouteDispatcher, parseClearCookiesParams } from './networkDispatchers';
 import { BindingCallDispatcher, PageDispatcher, WorkerDispatcher } from './pageDispatcher';
 import { CRBrowser, CRBrowserContext } from '../chromium/crBrowser';
-import { serializeError } from '../errors';
+import { serializeError, TargetClosedError } from '../errors';
 import { DisposableDispatcher } from './disposableDispatcher';
 import { TracingDispatcher } from './tracingDispatcher';
 import { WebSocketRouteDispatcher } from './webSocketRouteDispatcher';
 import { WritableStreamDispatcher } from './writableStreamDispatcher';
-import { Recorder } from '../recorder';
-import { RecorderApp } from '../recorder/recorderApp';
+import { ProgrammaticRecorderApp, RecorderApp } from '../recorder/recorderApp';
 import { ElementHandleDispatcher } from './elementHandlerDispatcher';
 import { JSHandleDispatcher } from './jsHandleDispatcher';
 import { disposeAll } from '../disposable';
@@ -43,24 +43,25 @@ import type { ConsoleMessage } from '../console';
 import type { Dialog } from '../dialog';
 import type { Request, Response, RouteHandler } from '../network';
 import type { InitScript, Page, PageError } from '../page';
-import type { Disposable } from '../disposable';
+import type { Disposable, DisposableObject } from '../disposable';
 import type { DispatcherScope } from './dispatcher';
-import type * as channels from '@protocol/channels';
-import type { Progress } from '@protocol/progress';
+import type * as channels from '../channels';
+import type { Progress } from '../progress';
 import type { URLMatch } from '@isomorphic/urlMatch';
 
 export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channels.BrowserContextChannel, DispatcherScope> implements channels.BrowserContextChannel {
-  _type_EventTarget = true;
   _type_BrowserContext = true;
   private _context: BrowserContext;
   private _subscriptions = new Set<channels.BrowserContextUpdateSubscriptionParams['event']>();
   _webSocketInterceptionPatterns: channels.BrowserContextSetWebSocketInterceptionPatternsParams['patterns'] = [];
   private _disposables: Disposable[] = [];
   private _dialogHandler: (dialog: Dialog) => boolean;
+  private _dialogClosedListener: (dialog: Dialog) => void;
   private _clockPaused = false;
   private _requestInterceptor: RouteHandler;
   private _interceptionUrlMatchers: URLMatch[] = [];
   private _routeWebSocketInitScript: InitScript | undefined;
+  private _recorderApp: ProgrammaticRecorderApp | undefined;
 
   static from(parentScope: DispatcherScope, context: BrowserContext): BrowserContextDispatcher {
     const result = parentScope.connection.existingDispatcher<BrowserContextDispatcher>(context);
@@ -123,11 +124,15 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
     this.addObjectListener(BrowserContext.Events.Console, (message: ConsoleMessage) => {
       const pageDispatcher = PageDispatcher.fromNullable(this, message.page());
       const workerDispatcher = WorkerDispatcher.fromNullable(this, message.worker());
-      if (this._shouldDispatchEvent(message.page(), 'console') || workerDispatcher?._subscriptions.has('console')) {
+      // The client decides which pages get a message without a page, for example the pages in the scope of a service worker. So a listener on any page counts.
+      const hasListener = (event: 'console' | 'consoleText') => this._shouldDispatchEvent(message.page(), event) ||
+        (!message.page() && this._context.pages().some(page => this._shouldDispatchEvent(page, event)));
+      const needsArgs = hasListener('console') || !!workerDispatcher?._subscriptions.has('console');
+      if (needsArgs || hasListener('consoleText')) {
         this._dispatchEvent('console', {
           page: pageDispatcher,
           worker: workerDispatcher,
-          ...this.serializeConsoleMessage(message, workerDispatcher || pageDispatcher!),
+          ...this.serializeConsoleMessage(message, workerDispatcher || pageDispatcher!, !needsArgs),
         });
       }
     });
@@ -138,6 +143,13 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
       return true;
     };
     context.dialogManager.addDialogHandler(this._dialogHandler);
+    this._dialogClosedListener = dialog => {
+      if (!this._shouldDispatchEvent(dialog.page(), 'dialogClosed'))
+        return;
+      const dialogDispatcher = this.connection.existingDispatcher<DialogDispatcher>(dialog) || new DialogDispatcher(this, dialog);
+      this._dispatchEvent('dialogClosed', { dialog: dialogDispatcher });
+    };
+    context.dialogManager.addDialogClosedListener(this._dialogClosedListener);
 
     if (context._browser.options.name === 'chromium' && this._object._browser instanceof CRBrowser) {
       for (const serviceWorker of (context as CRBrowserContext).serviceWorkers())
@@ -190,9 +202,6 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
         page: PageDispatcher.fromNullable(this, request.frame()?._page.initializedOrUndefined()),
       });
     });
-    this.addObjectListener(BrowserContext.Events.RecorderEvent, ({ event, data, page, code }: { event: 'actionAdded' | 'actionUpdated' | 'signalAdded', data: any, page: Page, code: string }) => {
-      this._dispatchEvent('recorderEvent', { event, data, code, page: PageDispatcher.from(this, page) });
-    });
   }
 
   private _shouldDispatchNetworkEvent(request: Request, event: channels.BrowserContextUpdateSubscriptionParams['event'] & channels.PageUpdateSubscriptionParams['event']): boolean {
@@ -208,11 +217,11 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
     return false;
   }
 
-  serializeConsoleMessage(message: ConsoleMessage, jsScope: PageDispatcher | WorkerDispatcher) {
+  serializeConsoleMessage(message: ConsoleMessage, jsScope: PageDispatcher | WorkerDispatcher, omitArgs = false) {
     return {
       type: message.type(),
       text: message.text(),
-      args: message.args().map(a => {
+      args: omitArgs ? undefined : message.args().map(a => {
         const elementHandle = a.asElement();
         if (elementHandle)
           return ElementHandleDispatcher.from(FrameDispatcher.from(this, elementHandle._frame), elementHandle);
@@ -232,8 +241,9 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
     return {
       rootDir: params.rootDirName ? new WritableStreamDispatcher(this, tempDirWithRootName) : undefined,
       writableStreams: await Promise.all(params.items.map(async item => {
-        await progress.race(fs.promises.mkdir(path.dirname(path.join(tempDirWithRootName, item.name)), { recursive: true }));
-        const file = fs.createWriteStream(path.join(tempDirWithRootName, item.name));
+        const itemPath = throwingResolveWithinRoot(tempDirWithRootName, item.name);
+        await progress.race(fs.promises.mkdir(path.dirname(itemPath), { recursive: true }));
+        const file = fs.createWriteStream(itemPath);
         return new WritableStreamDispatcher(this, file, item.lastModifiedMs);
       }))
     };
@@ -249,13 +259,12 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
       const binding = new BindingCallDispatcher(pageDispatcher, params.name, source, args);
       this._dispatchEvent('bindingCall', { binding });
       return binding.promise();
-    });
-    this._disposables.push(binding);
-    return { disposable: new DisposableDispatcher(this, binding) };
+    }, undefined, params.noGlobal);
+    return { disposable: this._registerDisposable(binding) };
   }
 
   async newPage(params: channels.BrowserContextNewPageParams, progress: Progress): Promise<channels.BrowserContextNewPageResult> {
-    return { page: PageDispatcher.from(this, await this._context.newPage(progress)) };
+    return { page: PageDispatcher.from(this, await this._context.newPage(progress, { background: params.background })) };
   }
 
   async cookies(params: channels.BrowserContextCookiesParams, progress: Progress): Promise<channels.BrowserContextCookiesResult> {
@@ -269,14 +278,7 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
 
   async clearCookies(params: channels.BrowserContextClearCookiesParams, progress: Progress): Promise<void> {
     // Note: progress is ignored because this operation is not cancellable and should not block in the browser anyway.
-    const nameRe = params.nameRegexSource !== undefined && params.nameRegexFlags !== undefined ? new RegExp(params.nameRegexSource, params.nameRegexFlags) : undefined;
-    const domainRe = params.domainRegexSource !== undefined && params.domainRegexFlags !== undefined ? new RegExp(params.domainRegexSource, params.domainRegexFlags) : undefined;
-    const pathRe = params.pathRegexSource !== undefined && params.pathRegexFlags !== undefined ? new RegExp(params.pathRegexSource, params.pathRegexFlags) : undefined;
-    await progress.race(this._context.clearCookies({
-      name: nameRe || params.name,
-      domain: domainRe || params.domain,
-      path: pathRe || params.path,
-    }));
+    await progress.race(this._context.clearCookies(parseClearCookiesParams(params)));
   }
 
   async grantPermissions(params: channels.BrowserContextGrantPermissionsParams, progress: Progress): Promise<void> {
@@ -298,6 +300,10 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
     await this._context.setExtraHTTPHeaders(progress, params.headers);
   }
 
+  async setUserAgent(params: channels.BrowserContextSetUserAgentParams, progress: Progress): Promise<void> {
+    await progress.race(this._context.setUserAgent(params.userAgent));
+  }
+
   async setOffline(params: channels.BrowserContextSetOfflineParams, progress: Progress): Promise<void> {
     await this._context.setOffline(progress, params.offline);
   }
@@ -309,20 +315,29 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
 
   async addInitScript(params: channels.BrowserContextAddInitScriptParams, progress: Progress): Promise<channels.BrowserContextAddInitScriptResult> {
     const initScript = await this._context.addInitScript(progress, params.source);
-    this._disposables.push(initScript);
-    return { disposable: new DisposableDispatcher(this, initScript) };
+    return { disposable: this._registerDisposable(initScript) };
+  }
+
+  private _registerDisposable(disposable: DisposableObject): DisposableDispatcher {
+    // The context can close, or the client can disconnect, while the call is in progress.
+    // The client does not have this context anymore, so it cannot receive a new child object.
+    if (this._disposed) {
+      disposable.dispose().catch(() => {});
+      throw new TargetClosedError(this._context.closeReason());
+    }
+    this._disposables.push(disposable);
+    return new DisposableDispatcher(this, disposable);
   }
 
   async setNetworkInterceptionPatterns(params: channels.BrowserContextSetNetworkInterceptionPatternsParams, progress: Progress): Promise<void> {
     const hadMatchers = this._interceptionUrlMatchers.length > 0;
+    this._interceptionUrlMatchers = params.patterns.map(deserializeURLMatch);
     if (!params.patterns.length) {
       // Note: it is important to remove the interceptor when there are no patterns,
       // because that disables the slow-path interception in the browser itself.
       if (hadMatchers)
         await progress.race(this._context.removeRequestInterceptor(this._requestInterceptor));
-      this._interceptionUrlMatchers = [];
     } else {
-      this._interceptionUrlMatchers = params.patterns.map(deserializeURLMatch);
       if (!hadMatchers)
         await this._context.addRequestInterceptor(progress, this._requestInterceptor);
     }
@@ -335,7 +350,7 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
   }
 
   async storageState(params: channels.BrowserContextStorageStateParams, progress: Progress): Promise<channels.BrowserContextStorageStateResult> {
-    return await this._context.storageState(progress, params.indexedDB);
+    return await this._context.storageState(progress, params);
   }
 
   async setStorageState(params: channels.BrowserContextSetStorageStateParams, progress: Progress): Promise<void> {
@@ -343,18 +358,27 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
   }
 
   async close(params: channels.BrowserContextCloseParams, progress: Progress): Promise<void> {
-    progress.metadata.potentiallyClosesScope = true;
     await this._context.close(progress, params);
   }
 
-  async enableRecorder(params: channels.BrowserContextEnableRecorderParams, progress: Progress): Promise<void> {
+  async showRecorder(params: channels.BrowserContextShowRecorderParams, progress: Progress): Promise<void> {
     await progress.race(RecorderApp.show(this._context, params));
   }
 
-  async disableRecorder(params: channels.BrowserContextDisableRecorderParams, progress: Progress): Promise<void> {
-    const recorder = await progress.race(Recorder.existingForContext(this._context));
-    if (recorder)
-      await progress.race(recorder.setMode('none'));
+  async startRecording(params: channels.BrowserContextStartRecordingParams, progress: Progress): Promise<void> {
+    if (this._recorderApp)
+      throw new Error('Recording is already in progress.');
+    // Recorder events only go to the connection that started the recording.
+    this._recorderApp = await progress.race(ProgrammaticRecorderApp.start(this._context, params, ({ event, data, page, code }) => {
+      this._dispatchEvent('recorderEvent', { event, data, code, page: PageDispatcher.from(this, page) });
+    }));
+  }
+
+  async stopRecording(params: channels.BrowserContextStopRecordingParams, progress: Progress): Promise<void> {
+    const recorderApp = this._recorderApp;
+    this._recorderApp = undefined;
+    if (recorderApp)
+      await progress.race(recorderApp.stop());
   }
 
   async exposeConsoleApi(params: channels.BrowserContextExposeConsoleApiParams, progress: Progress): Promise<void> {
@@ -404,6 +428,24 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
     await progress.race(this._context.clock.setSystemTime(params.timeString ?? params.timeNumber ?? 0));
   }
 
+  async credentialsInstall(params: channels.BrowserContextCredentialsInstallParams, progress: Progress): Promise<channels.BrowserContextCredentialsInstallResult> {
+    await this._context.credentials.install(progress);
+  }
+
+  async credentialsCreate(params: channels.BrowserContextCredentialsCreateParams, progress: Progress): Promise<channels.BrowserContextCredentialsCreateResult> {
+    const credential = await progress.race(this._context.credentials.create(params));
+    return { credential };
+  }
+
+  async credentialsGet(params: channels.BrowserContextCredentialsGetParams, progress: Progress): Promise<channels.BrowserContextCredentialsGetResult> {
+    const credentials = await progress.race(this._context.credentials.get(params));
+    return { credentials };
+  }
+
+  async credentialsDelete(params: channels.BrowserContextCredentialsDeleteParams, progress: Progress): Promise<channels.BrowserContextCredentialsDeleteResult> {
+    await progress.race(this._context.credentials.delete(params.id));
+  }
+
   async updateSubscription(params: channels.BrowserContextUpdateSubscriptionParams, progress: Progress): Promise<void> {
     if (params.enabled)
       this._subscriptions.add(params.event);
@@ -420,12 +462,17 @@ export class BrowserContextDispatcher extends Dispatcher<BrowserContext, channel
   }
 
   override _onDispose() {
+    const recorderApp = this._recorderApp;
+    this._recorderApp = undefined;
+    recorderApp?.stop().catch(() => {});
+
     // Avoid protocol calls for the closed context.
     if (this._context.isClosingOrClosed())
       return;
 
     // Cleanup properly and leave the page in a good state. Other clients may still connect and use it.
     this._context.dialogManager.removeDialogHandler(this._dialogHandler);
+    this._context.dialogManager.removeDialogClosedListener(this._dialogClosedListener);
     this._interceptionUrlMatchers = [];
     this._context.removeRequestInterceptor(this._requestInterceptor).catch(() => {});
     disposeAll(this._disposables).catch(() => {});

@@ -20,8 +20,10 @@ import { calculateSha1 } from '@utils/crypto';
 import { toPosixPath } from '@utils/fileUtils';
 
 import { createFileMatcher, forceRegExp, parseLocationArg } from '../util';
+import { maxRetries } from './retries';
 
 import type { FullProjectInternal } from './config';
+import type { RetriesEntry } from './retries';
 import type { Suite, TestCase } from './test';
 import type { Matcher, TestCaseFilter } from '../util';
 
@@ -52,17 +54,22 @@ export function bindFileSuiteToProject(project: FullProjectInternal, suite: Suit
     test._projectId = project.id;
 
     // Inherit properties from parent suites.
-    let inheritedRetries: number | undefined;
+    let inheritedRetries: RetriesEntry[] | undefined;
     let inheritedTimeout: number | undefined;
     for (let parentSuite: Suite | undefined = suite; parentSuite; parentSuite = parentSuite.parent) {
       if (parentSuite._staticAnnotations.length)
         test.annotations.unshift(...parentSuite._staticAnnotations);
+      if (parentSuite._parallelMode === 'serial')
+        test.annotations.unshift({ type: 'serial', location: parentSuite.location });
+      if (parentSuite._locks.length)
+        test._locks.push(...parentSuite._locks);
       if (inheritedRetries === undefined && parentSuite._retries !== undefined)
         inheritedRetries = parentSuite._retries;
       if (inheritedTimeout === undefined && parentSuite._timeout !== undefined)
         inheritedTimeout = parentSuite._timeout;
     }
-    test.retries = inheritedRetries ?? project.project.retries;
+    test._retries = inheritedRetries ?? project.retries;
+    test.retries = maxRetries(test._retries);
     test.timeout = inheritedTimeout ?? project.project.timeout;
 
     // Skip annotations imply skipped expectedStatus.

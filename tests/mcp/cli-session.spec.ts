@@ -16,10 +16,20 @@
 
 import fs from 'fs';
 import net from 'net';
+import os from 'os';
 import path from 'path';
 import { test, expect, daemonFolder } from './cli-fixtures';
 import { killProcessGroup } from '../config/commonFixtures';
 import playwright from '../../packages/playwright-core';
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 test('list', async ({ cli, server }) => {
   const { output: emptyOutput } = await cli('list');
@@ -32,6 +42,39 @@ test('list', async ({ cli, server }) => {
   expect(listOutput).toContain('- default:');
 });
 
+test('list should remove stale registry entries and exit', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-cli/issues/549' },
+}, async ({ cli }, testInfo) => {
+  const registryDir = testInfo.outputPath('registry');
+  await fs.promises.mkdir(registryDir, { recursive: true });
+  for (const guid of ['stale-1', 'stale-2']) {
+    await fs.promises.writeFile(path.join(registryDir, guid), JSON.stringify({
+      playwrightVersion: '0.0.0',
+      title: guid,
+      browser: { guid, browserName: 'chromium', launchOptions: {} },
+      endpoint: testInfo.outputPath(guid + '.sock'),
+    }));
+  }
+
+  const watchLog = testInfo.outputPath('watch.log');
+  const preload = testInfo.outputPath('log-registry-watchers.cjs');
+  await fs.promises.writeFile(preload, `
+    const fs = require('fs');
+    const watch = fs.watch;
+    fs.watch = (...args) => {
+      if (String(args[0]).startsWith(process.env.PWTEST_SERVER_REGISTRY))
+        fs.appendFileSync(${JSON.stringify(watchLog)}, args[0] + '\\n');
+      return watch(...args);
+    };
+  `);
+
+  const { output } = await cli('list', { env: { NODE_OPTIONS: `--require="${preload.replaceAll('\\', '/')}"` } });
+  expect(output).toContain('(no browsers)');
+  expect(await fs.promises.readdir(registryDir)).toEqual([]);
+  // A file watcher on the registry can keep the process alive after the stale entries are removed.
+  expect(fs.existsSync(watchLog)).toBe(false);
+});
+
 test('close', async ({ cli, server }) => {
   await cli('open', server.HELLO_WORLD);
 
@@ -40,6 +83,30 @@ test('close', async ({ cli, server }) => {
 
   const { output: listOutput } = await cli('list');
   expect(listOutput).toContain('(no browsers)');
+});
+
+test('close lets the browser exit on its own', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-cli/issues/475' },
+}, async ({ cli, server }, testInfo) => {
+  const logFile = testInfo.outputPath('daemon.log');
+  const { daemonPid } = await cli('open', server.HELLO_WORLD, { env: { DEBUG: 'pw:browser', DEBUG_FILE: logFile } });
+  await cli('close');
+  await expect.poll(() => isProcessAlive(daemonPid)).toBe(false);
+
+  const log = await fs.promises.readFile(logFile, 'utf-8');
+  expect(log).toContain('<gracefully close start>');
+  expect(log).not.toContain('<forcefully close>');
+});
+
+test('idle timeout shuts the session down', async ({ cli, server }) => {
+  await cli('open', '--idle-timeout=3000', server.HELLO_WORLD);
+  const { output } = await cli('list');
+  expect(output).toContain('- default:');
+
+  // Firefox on Windows takes several seconds to shut down after the idle timer fires.
+  await expect.poll(async () => (await cli('list')).output, { timeout: 20_000 }).toContain('(no browsers)');
+  const { output: afterOutput } = await cli('snapshot');
+  expect(afterOutput).toContain(`The browser 'default' is not open, please run open first`);
 });
 
 test('close named session', async ({ cli, server }) => {
@@ -80,8 +147,15 @@ test('delete-data', async ({ cli, server, mcpBrowserNormalized }) => {
   expect(fs.existsSync(dataDir)).toBe(false);
 });
 
-test('delete-data named session', async ({ cli, server, mcpBrowserNormalized }) => {
+test('delete-data named session', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-cli/issues/499' },
+}, async ({ cli, server, mcpBrowserNormalized }) => {
+  await cli('-s', 'mysession-test', 'open', server.HELLO_WORLD, '--persistent');
+  await cli('-s', 'mysession-test', 'localstorage-set', 'k', 'data-of-mysession-test');
+  await cli('-s', 'mysession-test', 'close');
+
   await cli('-s', 'mysession', 'open', server.HELLO_WORLD, '--persistent');
+  await cli('-s', 'mysession', 'close');
 
   const dataDir = path.resolve(await daemonFolder(), 'ud-mysession-' + mcpBrowserNormalized);
   expect(fs.existsSync(dataDir)).toBe(true);
@@ -90,6 +164,10 @@ test('delete-data named session', async ({ cli, server, mcpBrowserNormalized }) 
   expect(output).toContain(`Deleted user data for browser 'mysession'.`);
 
   expect(fs.existsSync(dataDir)).toBe(false);
+
+  await cli('-s', 'mysession-test', 'open', server.HELLO_WORLD, '--persistent');
+  const { output: storageOutput } = await cli('-s', 'mysession-test', 'localstorage-get', 'k');
+  expect(storageOutput).toContain('data-of-mysession-test');
 });
 
 test('delete-data non-existent session', async ({ cli }) => {
@@ -110,6 +188,33 @@ test('session stops when browser exits', async ({ cli, server }) => {
   const { output: listAfter } = await cli('list');
   expect(listAfter).toContain('(no browsers)');
 });
+
+for (const envName of ['XDG_RUNTIME_DIR', 'TMPDIR']) {
+  test(`session stops when socket directory in ${envName} disappears`, async ({ cli, server }) => {
+    test.skip(process.platform === 'win32');
+
+    // Keep this short because macOS limits Unix socket paths to 103 bytes.
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'p-'));
+    const removedTempDir = tempDir + '.removed';
+    try {
+      const { daemonPid } = await cli('open', server.HELLO_WORLD, {
+        env: {
+          PWTEST_SOCKETS_DIR: '',
+          XDG_RUNTIME_DIR: '',
+          [envName]: tempDir,
+        },
+      });
+      expect(daemonPid).toBeDefined();
+      expect(isProcessAlive(daemonPid)).toBe(true);
+
+      await fs.promises.rename(tempDir, removedTempDir);
+      await expect.poll(() => isProcessAlive(daemonPid)).toBe(false);
+    } finally {
+      await fs.promises.rm(tempDir, { force: true, recursive: true });
+      await fs.promises.rm(removedTempDir, { force: true, recursive: true });
+    }
+  });
+}
 
 test('session reopen with different config', async ({ cli, server }, testInfo) => {
   const config = { browser: { contextOptions: { viewport: { width: 700, height: 500 } } } };
@@ -228,6 +333,45 @@ test('list --all lists sessions from all workspaces', async ({ cli, server }, te
   expect(sessionFilesAfterList).not.toContain('session3.session');
 });
 
+test('list --all and a failed attach list browser profiles available to attach', async ({ cli }, testInfo) => {
+  test.skip(process.platform !== 'linux', 'CHROME_CONFIG_HOME changes the browser folders only on Linux');
+  const configHome = testInfo.outputPath('config');
+  const userDataDir = path.join(configHome, 'google-chrome');
+  const extensionId = 'mmlmfjhmonkocbjadbfplnigmagldckm';
+  await fs.promises.mkdir(path.join(userDataDir, 'Default', 'Extensions', extensionId), { recursive: true });
+  await fs.promises.mkdir(path.join(userDataDir, 'Profile 1'), { recursive: true });
+  await fs.promises.writeFile(path.join(userDataDir, 'Local State'), JSON.stringify({
+    profile: { info_cache: { 'Default': { name: 'Work' }, 'Profile 1': { name: 'Profile 2', gaia_name: 'Jane Doe', user_name: 'jane@example.com' } } },
+  }));
+  const env = { CHROME_CONFIG_HOME: configHome, PWTEST_CLI_CHANNEL_SCAN_DISABLED_FOR_TEST: '' };
+  const listing = `### Browsers available to attach
+- chrome:
+  - data-dir: ${userDataDir}
+  - attach (remote debugging): enable at chrome://inspect/#remote-debugging
+
+### Browser profiles available to attach
+- chrome - Work:
+  - profile-dir: ${path.join(userDataDir, 'Default')}
+  - attach (extension): \`playwright-cli attach --cdp="extension://chrome/Default"\`
+
+- chrome - Jane Doe (jane@example.com):
+  - profile-dir: ${path.join(userDataDir, 'Profile 1')}
+  - attach (extension): install at https://chromewebstore.google.com/detail/playwright-extension/${extensionId}`;
+
+  const list = await cli('list', '--all', { env });
+  expect(list.output).toContain(listing);
+
+  const cdp = await cli('attach', '--cdp=remote-debugging://chrome', { env });
+  expect(cdp.exitCode).toBe(1);
+  expect(cdp.error).toContain(`DevToolsActivePort file not found at ${path.join(userDataDir, 'DevToolsActivePort')}`);
+  expect(cdp.error).toContain(listing);
+
+  const extension = await cli('attach', '--cdp=extension://chrome/Profile 1', { env });
+  expect(extension.exitCode).toBe(1);
+  expect(extension.error).toContain(`Playwright Extension not found in "${path.join(userDataDir, 'Profile 1')}"`);
+  expect(extension.error).toContain(listing);
+});
+
 test('newer client with older daemon is compatible', async ({ cli, server }) => {
   await cli('open', server.HELLO_WORLD);
 
@@ -269,7 +413,7 @@ test('older client with newer daemon - list shows incompatible warning', async (
 test.describe('browser server', () => {
   test.beforeEach(async ({ mcpBrowser }, testInfo) => {
     test.skip(!['chrome', 'chromium', 'webkit', 'firefox'].includes(mcpBrowser));
-    process.env.PLAYWRIGHT_SERVER_REGISTRY = testInfo.outputPath('registry');
+    process.env.PWTEST_SERVER_REGISTRY = testInfo.outputPath('registry');
   });
 
   test('list browser servers', async ({ cli, mcpBrowser }) => {
@@ -294,7 +438,7 @@ workspace1:
     await page.setContent('<title>My Page</title>');
     const { output: openOutput } = await cli('attach', 'foobar');
     expect(openOutput).toContain('### Session `foobar` created, attached to `foobar`.');
-    expect(openOutput).toContain('Run commands with: playwright-cli --s=foobar <command>');
+    expect(openOutput).toContain('Run commands with: playwright-cli -s=foobar <command>');
     const { output: listOutput } = await cli('list', '--all');
     expect(listOutput).toBe(`### Browsers
 /:
@@ -327,7 +471,7 @@ workspace1:
     await page.setContent('<title>Alias Page</title>');
     const { output: openOutput } = await cli('attach', 'foobar', '--session=mybrowser');
     expect(openOutput).toContain('### Session `mybrowser` created, attached to `foobar`.');
-    expect(openOutput).toContain('Run commands with: playwright-cli --s=mybrowser <command>');
+    expect(openOutput).toContain('Run commands with: playwright-cli -s=mybrowser <command>');
     await cli('-s', 'mybrowser', 'close');
   });
 

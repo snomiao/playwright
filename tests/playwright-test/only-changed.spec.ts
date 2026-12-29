@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { test, expect, playwrightCtConfigText } from './playwright-test-fixtures';
+import { test, expect } from './playwright-test-fixtures';
 
 test.slow();
 
@@ -105,7 +105,9 @@ test('should diff based on base commit', async ({ runInlineTest, git, writeFiles
   expect(result.output).toContain('b.spec.ts');
 });
 
-test('should understand dependency structure', async ({ runInlineTest, git, writeFiles }) => {
+test('should understand dependency structure', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43824' },
+}, async ({ runInlineTest, git, writeFiles }) => {
   await writeFiles({
     'a.spec.ts': `
     import { test, expect } from '@playwright/test';
@@ -149,6 +151,43 @@ test('should understand dependency structure', async ({ runInlineTest, git, writ
   expect(result.output).toContain('a.spec.ts');
   expect(result.output).toContain('b.spec.ts');
   expect(result.output).not.toContain('c.spec.ts');
+
+  await writeFiles({
+    'utils.ts': `
+      export * from './answer';
+      export * from './question';
+      export const ready = import('./leaf.mjs');
+    `,
+    'leaf.mjs': `export const value = 'original';`,
+  });
+  git('add .');
+  git('commit -m mixed');
+  const mixedResult = await runInlineTest({
+    'leaf.mjs': `export const value = 'changed';`,
+  }, { 'only-changed': true, 'list': true }, { PLAYWRIGHT_FORCE_ASYNC_LOADER: '1' });
+  expect(mixedResult.exitCode).toBe(0);
+  expect(mixedResult.output).toContain('a.spec.ts');
+  expect(mixedResult.output).toContain('b.spec.ts');
+  expect(mixedResult.output).not.toContain('c.spec.ts');
+  expect(mixedResult.output).toContain('Total: 2 tests in 2 files');
+
+  const packageJson = `{ "type": "module" }`;
+  await writeFiles({ 'package.json': packageJson });
+  git('add .');
+  git('commit -m esm');
+
+  for (const env of [{}, { PLAYWRIGHT_FORCE_ASYNC_LOADER: '1' }]) {
+    const esmResult = await runInlineTest({
+      'package.json': packageJson,
+      'question.ts': `export const question = "changed";`,
+    }, { 'only-changed': true, 'list': true }, env);
+
+    expect(esmResult.exitCode).toBe(0);
+    expect(esmResult.output).toContain('a.spec.ts');
+    expect(esmResult.output).toContain('b.spec.ts');
+    expect(esmResult.output).not.toContain('c.spec.ts');
+    expect(esmResult.output).toContain('Total: 2 tests in 2 files');
+  }
 });
 
 test('watch mode is not supported', async ({ runWatchTest }) => {
@@ -164,91 +203,6 @@ test('should throw nice error message if git doesnt work', async ({ runInlineTes
   expect(result.output, 'contains our error message').toContain('Cannot detect changed files for --only-changed mode');
   expect(result.output, 'contains command').toContain('git diff this-commit-does-not-exist --name-only');
   expect(result.output, 'contains git command output').toContain('unknown revision or path not in the working tree');
-});
-
-test('should support component tests', async ({ runInlineTest, git, writeFiles }) => {
-  await writeFiles({
-    'playwright.config.ts': playwrightCtConfigText,
-    'playwright/index.html': `<script type="module" src="./index.ts"></script>`,
-    'playwright/index.ts': `
-    `,
-    'src/contents.ts': `
-      export const content = "Button";
-    `,
-    'src/button.tsx': `
-      import {content} from './contents';
-      export const Button = () => <button>{content}</button>;
-    `,
-    'src/helper.ts': `
-      export { Button } from "./button";
-    `,
-    'src/button.test.tsx': `
-      import { test, expect } from '@playwright/experimental-ct-react';
-      import { Button } from './helper';
-
-      test('pass', async ({ mount }) => {
-        const component = await mount(<Button></Button>);
-        await expect(component).toHaveText('Button', { timeout: 1000 });
-      });
-    `,
-    'src/button2.test.tsx': `
-      import { test, expect } from '@playwright/experimental-ct-react';
-      import { Button } from './helper';
-
-      test('pass', async ({ mount }) => {
-        const component = await mount(<Button></Button>);
-        await expect(component).toHaveText('Button', { timeout: 1000 });
-      });
-    `,
-    'src/button3.test.tsx': `
-      import { test, expect } from '@playwright/experimental-ct-react';
-
-      test('pass', async ({ mount }) => {
-        const component = await mount(<p>Hello World</p>);
-        await expect(component).toHaveText('Hello World');
-      });
-    `,
-  });
-
-  git(`add .`);
-  git(`commit -m "init"`);
-
-  const result = await runInlineTest({}, { 'only-changed': true });
-
-  expect(result.exitCode).toBe(0);
-  expect(result.passed).toBe(0);
-  expect(result.failed).toBe(0);
-
-  const result2 = await runInlineTest({
-    'src/button2.test.tsx': `
-      import { test, expect } from '@playwright/experimental-ct-react';
-      import { Button } from './helper';
-
-      test('pass', async ({ mount }) => {
-        const component = await mount(<Button></Button>);
-        await expect(component).toHaveText('Different Button', { timeout: 1000 });
-      });
-    `
-  }, { 'only-changed': true });
-
-  expect(result2.exitCode).toBe(1);
-  expect(result2.failed).toBe(1);
-  expect(result2.passed).toBe(0);
-  expect(result2.output).toContain('button2.test.tsx');
-  expect(result2.output).not.toContain('button.test.tsx');
-  expect(result2.output).not.toContain('button3.test.tsx');
-
-  git(`commit -am "update button2 test"`);
-
-  const result3 = await runInlineTest({
-    'src/contents.ts': `
-      export const content = 'Changed Content';
-    `
-  }, { 'only-changed': true });
-
-  expect(result3.exitCode).toBe(1);
-  expect(result3.failed).toBe(2);
-  expect(result3.passed).toBe(0);
 });
 
 test.describe('should work the same if being called in subdirectory', () => {
@@ -332,7 +286,7 @@ test('should run project dependencies of changed tests', {
 }, async ({ runInlineTest, git, writeFiles }) => {
   await writeFiles({
     'playwright.config.ts': `
-      module.exports = {
+      export default {
         projects: [
           { name: 'setup', testMatch: 'setup.spec.ts', },
           { name: 'main', dependencies: ['setup'] },
@@ -373,18 +327,38 @@ test('should run project dependencies of changed tests', {
   expect(result.output).toContain('setup test is executed');
 });
 
-test('should work with list mode', async ({ runInlineTest, git, writeFiles }) => {
+test('should work with list mode', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43661' },
+}, async ({ runInlineTest, git, writeFiles }) => {
   await writeFiles({
     'a.spec.ts': `
     import { test, expect } from '@playwright/test';
     test('fails', () => { expect(1).toBe(2); });
   `,
+    'cadastro-usuário.spec.ts': `
+      import { test } from '@playwright/test';
+      test('tracked', () => {});
+    `,
   });
 
   git(`add .`);
   git(`commit -m init`);
 
   const result = await runInlineTest({
+    'cadastro-usuário.spec.ts': `
+      import { test } from '@playwright/test';
+      test('modified', () => {});
+    `,
+    'ação.spec.ts': `
+      import { test } from '@playwright/test';
+      test('untracked', () => {});
+    `,
+    ...(process.platform === 'win32' ? {} : {
+      'quoted "ação"\t\n.spec.ts': `
+        import { test } from '@playwright/test';
+        test('quoted', () => {});
+      `,
+    }),
     'b.spec.ts': `
       import { test, expect } from '@playwright/test';
       test('fails', () => { expect(1).toBe(2); });
@@ -394,6 +368,9 @@ test('should work with list mode', async ({ runInlineTest, git, writeFiles }) =>
   expect(result.exitCode).toBe(0);
   expect(result.output).toContain('b.spec.ts');
   expect(result.output).not.toContain('a.spec.ts');
+  expect(result.output).toContain('cadastro-usuário.spec.ts');
+  expect(result.output).toContain('ação.spec.ts');
+  expect(result.output).toContain(`Total: ${process.platform === 'win32' ? 3 : 4} tests in ${process.platform === 'win32' ? 3 : 4} files`);
 });
 
 test('exits successfully if there are no changes', async ({ runInlineTest, git, writeFiles }) => {

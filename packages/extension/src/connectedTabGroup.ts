@@ -66,7 +66,7 @@ export async function cleanupStalePlaywrightGroups(ownedTabs: OwnedTabs, isConne
     const stale = tabsPerGroup.filter(tabs => !tabs.some(tab => ownedTabs.driverOf(tab.id!) !== undefined));
     const tabIds = stale.flat().map(t => t.id).filter((id): id is number => id !== undefined && !isConnected(id));
     if (tabIds.length)
-      await chrome.tabs.ungroup(tabIds);
+      await chrome.tabs.ungroup(tabIds as [number, ...number[]]);
   } catch (error: any) {
     debugLog('Error cleaning up stale groups:', error);
   }
@@ -115,7 +115,7 @@ export class ConnectedTabGroup implements Member {
   private _connection: RelayConnection;
   groupId: number | null = null;
   private _groupTabIds: Set<number> = new Set();
-  private _onTabUpdatedListener: (tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void;
+  private _onTabUpdatedListener: (tabId: number, changeInfo: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => void;
   private _onTabRemovedListener: (tabId: number) => void;
   private _onPageOpenedTabListener: (details: { sourceTabId: number, tabId: number, url: string }) => void;
   readonly title: string;
@@ -348,7 +348,7 @@ export class ConnectedTabGroup implements Member {
       this._onTabGroupChanged(tabId, tab);
   }
 
-  private _onTabUpdated(tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab): void {
+  private _onTabUpdated(tabId: number, changeInfo: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab): void {
     if (changeInfo.groupId !== undefined)
       this._onTabGroupChanged(tabId, tab);
     if (changeInfo.url === undefined)
@@ -449,7 +449,7 @@ export class ConnectedTabGroup implements Member {
       this.owner.tabs.projects.leave(this);
     void this.owner?.tabs.lost(this.owner.session.session, this._recorded, this.groupId ?? undefined);
     if (groupTabs.length && !this.owner?.session.project) {
-      retryOnDrag(() => chrome.tabs.ungroup(groupTabs)).catch(error => {
+      retryOnDrag(() => chrome.tabs.ungroup(groupTabs as [number, ...number[]])).catch(error => {
         debugLog('Error ungrouping tabs on close:', error);
       });
     }

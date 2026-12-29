@@ -18,10 +18,12 @@ import path from 'path';
 
 import { noColors } from '@isomorphic/colors';
 import { msToString } from '@isomorphic/formatUtils';
+import { getAsBooleanFromENV } from '@utils/env';
 
 import { TerminalReporter, formatResultFailure, formatRetry } from './base';
 import { stripAnsiEscapes } from '../util';
 
+import type { TerminalReporterOptions } from './base';
 import type { FullResult, TestCase, TestError, TestResult } from '../../types/testReporter';
 
 type GitHubLogType = 'debug' | 'notice' | 'warning' | 'error';
@@ -36,13 +38,17 @@ type GitHubLogOptions = Partial<{
 }>;
 
 class GitHubLogger {
+  newLine() {
+    // eslint-disable-next-line no-restricted-properties
+    process.stdout.write('\n');
+  }
+
   private _log(message: string, type: GitHubLogType = 'notice', options: GitHubLogOptions = {}) {
-    message = message.replace(/\n/g, '%0A');
     const configs = Object.entries(options)
-        .map(([key, option]) => `${key}=${option}`)
+        .map(([key, option]) => `${key}=${escapeProperty(String(option))}`)
         .join(',');
     // eslint-disable-next-line no-restricted-properties
-    process.stdout.write(stripAnsiEscapes(`::${type} ${configs}::${message}\n`));
+    process.stdout.write(stripAnsiEscapes(`::${type} ${configs}::${escapeData(message)}\n`));
   }
 
   debug(message: string, options?: GitHubLogOptions) {
@@ -62,12 +68,21 @@ class GitHubLogger {
   }
 }
 
+// Same escaping as @actions/core, see https://github.com/actions/toolkit/blob/main/packages/core/src/command.ts.
+function escapeData(s: string): string {
+  return s.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+}
+
+function escapeProperty(s: string): string {
+  return escapeData(s).replace(/:/g, '%3A').replace(/,/g, '%2C');
+}
+
 export class GitHubReporter extends TerminalReporter {
   githubLogger = new GitHubLogger();
   private _failedTestCount = 0;
 
-  constructor(options: { omitFailures?: boolean } = {}) {
-    super(options);
+  constructor(options: TerminalReporterOptions = {}) {
+    super({ ...options, omitTags: getAsBooleanFromENV('PLAYWRIGHT_GITHUB_OMIT_TAGS', options.omitTags) });
     this.screen = { ...this.screen, colors: noColors };
   }
 
@@ -82,6 +97,7 @@ export class GitHubReporter extends TerminalReporter {
     if (!this._shouldPrintFailureAnnotations(test))
       return;
     this._failedTestCount++;
+    this.githubLogger.newLine();
     for (const r of test.results)
       this._printFailureAnnotation(test, r, this._failedTestCount);
   }

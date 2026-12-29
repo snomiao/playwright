@@ -48,6 +48,8 @@ export function toSnakeCase(name: string): string {
 }
 
 export function formatObject(value: any, indent = '  ', mode: 'multiline' | 'oneline' = 'multiline'): string {
+  if (value === null)
+    return 'null';
   if (typeof value === 'string')
     return escapeWithQuotes(value, '\'');
   if (Array.isArray(value))
@@ -136,17 +138,67 @@ export function trimStringWithEllipsis(input: string, cap: number): string {
   return trimString(input, cap, '\u2026');
 }
 
+export function truncateDataUrl(url: string): string {
+  // Data URLs can carry megabytes of base64 payload, which is never useful in
+  // human/AI-facing output. Keep the media type prefix for context, drop the data.
+  if (!url.startsWith('data:'))
+    return url;
+  const comma = url.indexOf(',');
+  if (comma === -1)
+    return url;
+  return url.slice(0, comma + 1) + '\u2026';
+}
+
 export function escapeRegExp(s: string) {
   // From https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Regular_Expressions#escaping
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // $& means the whole matched string
 }
 
 const escaped = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', '\'': '&#39;' };
-export function escapeHTMLAttribute(s: string): string {
+function escapeHTMLAttribute(s: string): string {
   return s.replace(/[&<>"']/ug, char => (escaped as any)[char]);
 }
 export function escapeHTML(s: string): string {
   return s.replace(/[&<]/ug, char => (escaped as any)[char]);
+}
+
+// All trace-controlled data goes through this class, so escaping and name checks live in one place.
+export class HtmlBuilder {
+  private _chunks: string[] = [];
+
+  text(text: string) {
+    this._chunks.push(escapeHTML(text));
+  }
+
+  openTag(name: string): boolean {
+    if (!isSafeName(name))
+      return false;
+    this._chunks.push('<', name);
+    return true;
+  }
+
+  attribute(name: string, value: string) {
+    if (!isSafeName(name))
+      return;
+    this._chunks.push(' ', name, '="', escapeHTMLAttribute(value), '"');
+  }
+
+  endOpenTag() {
+    this._chunks.push('>');
+  }
+
+  closeTag(name: string) {
+    this._chunks.push('</', name, '>');
+  }
+
+  toString() {
+    return this._chunks.join('');
+  }
+}
+
+// Reject names that would end the tag or attribute name early. Allow Unicode custom elements such as math-α.
+function isSafeName(name: string): boolean {
+  return !!name && !/[\s=<>\/"']/.test(name);
 }
 
 export function longestCommonSubstring(s1: string, s2: string): string {
@@ -189,7 +241,25 @@ export function parseRegex(regex: string): RegExp {
   return new RegExp(source, flags);
 }
 
-export const ansiRegex = new RegExp('([\\u001B\\u009B][[\\]()#;?]*(?:(?:(?:[a-zA-Z\\d]*(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]*)*)?\\u0007)|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-ntqry=><~])))', 'g');
+export function tomlBasicString(value: string): string {
+  // JSON.stringify produces a valid TOML basic string: escapes \", \\, \n, \r, \t and uses \uXXXX for control chars.
+  return JSON.stringify(value);
+}
+
+export function tomlArray(values: string[]): string {
+  return `[${values.map(value => tomlBasicString(value)).join(', ')}]`;
+}
+
+export function tomlMultilineBasicString(value: string): string {
+  // Triple-quoted basic string: escape backslashes first, then any literal """ sequences.
+  const escaped = value.replace(/\\/g, '\\\\').replace(/"""/g, '\\"\\"\\"');
+  return `"""\n${escaped}\n"""`;
+}
+
+// Semicolons removed from [[\]()#;?] to avoid polynomial backtracking
+// when both that group and (?:;...)* can match runs of semicolons.
+// \d{1,4} relaxed to \d{0,4} so empty params (e.g. ESC[;H) still match.
+export const ansiRegex = new RegExp('([\\u001B\\u009B][[\\]()#?]*(?:(?:(?:[a-zA-Z\\d]*(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]*)*)?\\u0007)|(?:(?:\\d{0,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-ntqry=><~])))', 'g');
 export function stripAnsiEscapes(str: string): string {
   return str.replace(ansiRegex, '');
 }

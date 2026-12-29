@@ -27,10 +27,10 @@ import { calculateSha1 } from '@utils/crypto';
 import { ZipFile } from '@utils/zipFile';
 import { removeFolders, resolveWithinRoot } from '@utils/fileUtils';
 import { HarBackend } from './harBackend';
-import type * as channels from '@protocol/channels';
-import type * as har from '@trace/har';
+import type * as channels from './channels';
+import type * as har from '@isomorphic/trace/versions/har';
 import type EventEmitter from 'events';
-import type { Progress } from '@protocol/progress';
+import type { Progress } from './progress';
 
 
 export type StackSession = {
@@ -41,7 +41,13 @@ export type StackSession = {
   live?: boolean;
 };
 
+function assertAbsolutePath(name: string, value: string) {
+  if (!path.isAbsolute(value))
+    throw new Error(`${name}: expected an absolute path, received "${value}"`);
+}
+
 export async function zip(progress: Progress, stackSessions: Map<string, StackSession>, params: channels.LocalUtilsZipParams): Promise<void> {
+  assertAbsolutePath('zipFile', params.zipFile);
   const promise = new ManualPromise<void>();
   const zipFile = new yazl.ZipFile();
   (zipFile as any as EventEmitter).on('error', error => promise.reject(error));
@@ -75,7 +81,7 @@ export async function zip(progress: Progress, stackSessions: Map<string, StackSe
         sourceFiles.add(file);
     }
     for (const sourceFile of sourceFiles)
-      addFile(sourceFile, 'resources/src@' + calculateSha1(sourceFile) + '.txt');
+      addFile(sourceFile, 'src/' + calculateSha1(sourceFile) + path.extname(sourceFile));
   }
 
   if (params.mode === 'write') {
@@ -101,7 +107,26 @@ export async function zip(progress: Progress, stackSessions: Map<string, StackSe
       return;
     }
     assert(inZipFile);
+    inZipFile.on('error', error => promise.reject(error));
     let pendingEntries = inZipFile.entryCount;
+
+    const finalizeRepack = () => {
+      zipFile.end(undefined, () => {
+        zipFile.outputStream.pipe(fs.createWriteStream(params.zipFile))
+            .on('close', () => {
+              fs.promises.unlink(tempFile).then(() => {
+                promise.resolve();
+              }).catch(error => promise.reject(error));
+            })
+            .on('error', error => promise.reject(error));
+      });
+    };
+
+    if (pendingEntries === 0) {
+      finalizeRepack();
+      return;
+    }
+
     inZipFile.on('entry', entry => {
       inZipFile.openReadStream(entry, (err, readStream) => {
         if (err) {
@@ -109,15 +134,8 @@ export async function zip(progress: Progress, stackSessions: Map<string, StackSe
           return;
         }
         zipFile.addReadStream(readStream!, entry.fileName);
-        if (--pendingEntries === 0) {
-          zipFile.end(undefined, () => {
-            zipFile.outputStream.pipe(fs.createWriteStream(params.zipFile)).on('close', () => {
-              fs.promises.unlink(tempFile).then(() => {
-                promise.resolve();
-              }).catch(error => promise.reject(error));
-            });
-          });
-        }
+        if (--pendingEntries === 0)
+          finalizeRepack();
       });
     });
   });
@@ -136,12 +154,13 @@ async function deleteStackSession(progress: Progress, stackSessions: Map<string,
 }
 
 export async function harOpen(progress: Progress, harBackends: Map<string, HarBackend>, params: channels.LocalUtilsHarOpenParams): Promise<channels.LocalUtilsHarOpenResult> {
+  assertAbsolutePath('file', params.file);
   let harBackend: HarBackend;
-  if (params.file.endsWith('.zip')) {
+  if (/\.zip$/i.test(params.file)) {
     const zipFile = new ZipFile(params.file);
     try {
       const entryNames = await progress.race(zipFile.entries());
-      const harEntryName = entryNames.find(e => e.endsWith('.har'));
+      const harEntryName = entryNames.find(e => /\.har$/i.test(e));
       if (!harEntryName)
         return { error: 'Specified archive does not have a .har file' };
       const har = await progress.race(zipFile.read(harEntryName));
@@ -175,6 +194,10 @@ export function harClose(harBackends: Map<string, HarBackend>, params: channels.
 }
 
 export async function harUnzip(progress: Progress, params: channels.LocalUtilsHarUnzipParams): Promise<void> {
+  assertAbsolutePath('zipFile', params.zipFile);
+  assertAbsolutePath('harFile', params.harFile);
+  if (params.resourcesDir)
+    assertAbsolutePath('resourcesDir', params.resourcesDir);
   const resourcesDir = params.resourcesDir ?? path.dirname(params.zipFile);
   const zipFile = new ZipFile(params.zipFile);
   let resourcesDirCreated = false;
@@ -201,10 +224,15 @@ export async function harUnzip(progress: Progress, params: channels.LocalUtilsHa
 }
 
 export async function tracingStarted(progress: Progress, stackSessions: Map<string, StackSession>, params: channels.LocalUtilsTracingStartedParams): Promise<channels.LocalUtilsTracingStartedResult> {
+  if (params.tracesDir)
+    assertAbsolutePath('tracesDir', params.tracesDir);
   let tmpDir = undefined;
   if (!params.tracesDir)
     tmpDir = await progress.race(fs.promises.mkdtemp(path.join(os.tmpdir(), 'playwright-tracing-')));
   const traceStacksFile = path.join(params.tracesDir || tmpDir!, params.traceName + '.stacks');
+  // Ensure the directory exists before addStackToTracingNoReply races ahead of
+  // the tracing recorder's own (separately queued) mkdir.
+  await progress.race(fs.promises.mkdir(path.dirname(traceStacksFile), { recursive: true }));
   stackSessions.set(traceStacksFile, { callStacks: [], file: traceStacksFile, writer: Promise.resolve(), tmpDir, live: params.live });
   return { stacksId: traceStacksFile };
 }

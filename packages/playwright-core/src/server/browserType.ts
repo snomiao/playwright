@@ -22,7 +22,7 @@ import { assert } from '@isomorphic/assert';
 import { ManualPromise } from '@isomorphic/manualPromise';
 import { DEFAULT_PLAYWRIGHT_TIMEOUT } from '@isomorphic/time';
 import { debugMode } from '@utils/debug';
-import { existsAsync } from '@utils/fileUtils';
+import { existsAsync, removeFolders } from '@utils/fileUtils';
 import { envArrayToObject, launchProcess } from '@utils/processLauncher';
 import { RecentLogsCollector } from '@utils/debugLogger';
 import { normalizeProxySettings, validateBrowserContextOptions } from './browserContext';
@@ -36,12 +36,11 @@ import { WebSocketTransport } from './transport';
 
 import type { Browser, BrowserOptions, BrowserProcess } from './browser';
 import type { BrowserContext } from './browserContext';
-import type { Worker } from './page';
 import type { Progress } from './progress';
 import type { BrowserName } from './registry';
 import type { ConnectionTransport } from './transport';
 import type * as types from './types';
-import type * as channels from '@protocol/channels';
+import type * as channels from './channels';
 
 export const kNoXServerRunningError = 'Looks like you launched a headed browser without having a XServer running.\n' +
   'Set either \'headless: true\' or use \'xvfb-run <your-playwright-app>\' before running Playwright.\n\n<3 Playwright Team';
@@ -147,55 +146,63 @@ export abstract class BrowserType extends SdkObject {
     }
   }
 
-  private async _prepareToLaunch(options: types.LaunchOptions, isPersistent: boolean, userDataDir: string | undefined) {
+  private async _prepareToLaunch(progress: Progress, options: types.LaunchOptions, isPersistent: boolean, userDataDir: string | undefined) {
     const {
       ignoreDefaultArgs,
       ignoreAllDefaultArgs,
       args = [],
-      executablePath = null,
     } = options;
     const tempDirectories: string[] = [];
-    let artifactsDir: string;
-    if (options.artifactsDir) {
-      artifactsDir = options.artifactsDir;
-    } else {
-      artifactsDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'playwright-artifacts-'));
-      tempDirectories.push(artifactsDir);
-    }
+    return (async () => {
+      // Finish creating directories before racing against the timeout, so cleanup cannot miss a directory.
+      let artifactsDir: string;
+      if (options.artifactsDir) {
+        artifactsDir = options.artifactsDir;
+      } else {
+        artifactsDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'playwright-artifacts-'));
+        tempDirectories.push(artifactsDir);
+      }
 
-    if (userDataDir) {
-      assert(path.isAbsolute(userDataDir), 'userDataDir must be an absolute path');
-      // Firefox bails if the profile directory does not exist, Chrome creates it. We ensure consistent behavior here.
-      if (!await existsAsync(userDataDir))
-        await fs.promises.mkdir(userDataDir, { recursive: true, mode: 0o700 });
-    } else {
-      userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `playwright_${this._name}dev_profile-`));
-      tempDirectories.push(userDataDir);
-    }
-    await this.prepareUserDataDir(options, userDataDir);
+      if (userDataDir) {
+        assert(path.isAbsolute(userDataDir), 'userDataDir must be an absolute path');
+        // Firefox bails if the profile directory does not exist, Chrome creates it. We ensure consistent behavior here.
+        if (!await existsAsync(userDataDir))
+          await fs.promises.mkdir(userDataDir, { recursive: true, mode: 0o700 });
+      } else {
+        userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `playwright_${this._name}dev_profile-`));
+        tempDirectories.push(userDataDir);
+      }
+      await this.prepareUserDataDir(options, userDataDir);
 
-    const browserArguments: string[] = [];
-    if (ignoreAllDefaultArgs)
-      browserArguments.push(...args);
-    else if (ignoreDefaultArgs)
-      browserArguments.push(...(await this.defaultArgs(options, isPersistent, userDataDir)).filter(arg => ignoreDefaultArgs.indexOf(arg) === -1));
-    else
-      browserArguments.push(...await this.defaultArgs(options, isPersistent, userDataDir));
+      const browserArguments: string[] = [];
+      if (ignoreAllDefaultArgs)
+        browserArguments.push(...args);
+      else if (ignoreDefaultArgs)
+        browserArguments.push(...(await progress.race(this.defaultArgs(options, isPersistent, userDataDir))).filter(arg => ignoreDefaultArgs.indexOf(arg) === -1));
+      else
+        browserArguments.push(...await progress.race(this.defaultArgs(options, isPersistent, userDataDir)));
 
-    let executable: string;
-    if (executablePath) {
-      if (!(await existsAsync(executablePath)))
-        throw new Error(`Failed to launch ${this._name} because executable doesn't exist at ${executablePath}`);
-      executable = executablePath;
-    } else {
-      const registryExecutable = registry.findExecutable(this.getExecutableName(options));
-      if (!registryExecutable || registryExecutable.browserName !== this._name)
-        throw new Error(`Unsupported ${this._name} channel "${options.channel}"`);
-      executable = registryExecutable.executablePathOrDie(this.attribution.playwright.options.sdkLanguage);
-      await registry.validateHostRequirementsForExecutablesIfNeeded([registryExecutable], this.attribution.playwright.options.sdkLanguage);
-    }
+      let executable: string;
+      const customExecutablePath = await progress.race(this.resolveExecutablePath(options));
+      if (customExecutablePath) {
+        executable = customExecutablePath;
+      } else {
+        const registryExecutable = registry.findExecutable(this.getExecutableName(options));
+        if (!registryExecutable || registryExecutable.browserName !== this._name)
+          throw new Error(`Unsupported ${this._name} channel "${options.channel}"`);
+        executable = registryExecutable.executablePathOrDie(this.attribution.playwright.options.sdkLanguage);
+        await progress.race(registry.validateHostRequirementsForExecutablesIfNeeded([registryExecutable], this.attribution.playwright.options.sdkLanguage));
+      }
 
-    return { executable, browserArguments, userDataDir, artifactsDir, tempDirectories };
+      return { executable, browserArguments, userDataDir, artifactsDir, tempDirectories };
+    })().catch(async error => {
+      const errors = await removeFolders(tempDirectories);
+      for (let i = 0; i < tempDirectories.length; ++i) {
+        if (errors[i])
+          progress.log(`exception while removing ${tempDirectories[i]}: ${errors[i]}`);
+      }
+      throw error;
+    });
   }
 
   private async _launchProcess(progress: Progress, options: types.LaunchOptions, isPersistent: boolean, browserLogsCollector: RecentLogsCollector, userDataDir?: string): Promise<{ browserProcess: BrowserProcess, artifactsDir: string, userDataDir: string, transport: ConnectionTransport, wsEndpoint?: string }> {
@@ -206,7 +213,7 @@ export abstract class BrowserType extends SdkObject {
     } = options;
 
     const env = options.env ? envArrayToObject(options.env) : process.env;
-    const prepared = await progress.race(this._prepareToLaunch(options, isPersistent, userDataDir));
+    const prepared = await this._prepareToLaunch(progress, options, isPersistent, userDataDir);
 
     // Note: it is important to define these variables before launchProcess, so that we don't get
     // "Cannot access 'browserServer' before initialization" if something went wrong.
@@ -273,7 +280,7 @@ export abstract class BrowserType extends SdkObject {
         const updatedLog = this.doRewriteStartupLog(log);
         throw new Error(`Failed to launch the browser process.\nBrowser logs:\n${updatedLog}`);
       }
-      if (!this.supportsPipeTransport()) {
+      if (!this.supportsPipeTransport(options)) {
         transport = await WebSocketTransport.connect(progress, wsEndpoint!);
       } else {
         const stdio = launchedProcess.stdio as unknown as [NodeJS.ReadableStream, NodeJS.WritableStream, NodeJS.WritableStream, NodeJS.WritableStream, NodeJS.ReadableStream];
@@ -286,11 +293,7 @@ export abstract class BrowserType extends SdkObject {
     }
   }
 
-  async connectOverCDP(progress: Progress, endpointURL: string, options: { slowMo?: number, timeout?: number, headers?: types.HeadersArray, isLocal?: boolean, noDefaults?: boolean }): Promise<Browser> {
-    throw new Error('CDP connections are only supported by Chromium');
-  }
-
-  async connectToWorker(progress: Progress, endpoint: string): Promise<Worker> {
+  async connectOverCDP(progress: Progress, params: channels.BrowserTypeConnectOverCDPParams): Promise<Browser> {
     throw new Error('CDP connections are only supported by Chromium');
   }
 
@@ -304,6 +307,9 @@ export abstract class BrowserType extends SdkObject {
       headless = false;
     if (downloadsPath && !path.isAbsolute(downloadsPath))
       downloadsPath = path.join(process.cwd(), downloadsPath);
+    // Legacy placeholder for "every context sets its own proxy", no longer required.
+    if (proxy?.server === 'per-context' || proxy?.server === 'http://per-context')
+      proxy = undefined;
     if (options.socksProxyPort)
       proxy = { server: `socks5://127.0.0.1:${options.socksProxyPort}` };
     return { ...options, headless, downloadsPath, proxy };
@@ -337,12 +343,21 @@ export abstract class BrowserType extends SdkObject {
   async prepareUserDataDir(options: types.LaunchOptions, userDataDir: string): Promise<void> {
   }
 
-  supportsPipeTransport(): boolean {
+  supportsPipeTransport(options: types.LaunchOptions): boolean {
     return true;
   }
 
   getExecutableName(options: types.LaunchOptions): string {
     return options.channel || this._name;
+  }
+
+  protected async resolveExecutablePath(options: types.LaunchOptions): Promise<string | undefined> {
+    const { executablePath } = options;
+    if (!executablePath)
+      return undefined;
+    if (!(await existsAsync(executablePath)))
+      throw new Error(`Failed to launch ${this._name} because executable doesn't exist at ${executablePath}`);
+    return executablePath;
   }
 
   abstract defaultArgs(options: types.LaunchOptions, isPersistent: boolean, userDataDir: string): Promise<string[]>;

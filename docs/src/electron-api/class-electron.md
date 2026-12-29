@@ -2,10 +2,16 @@
 * since: v1.9
 * langs: js
 
-Playwright has **experimental** support for Electron automation, exposed as `_electron`. An example of the Electron automation script would be:
+Playwright has **experimental** support for Electron automation. You can access electron namespace via:
 
 ```js
-import { _electron as electron } from 'playwright';
+const { _electron } = require('playwright');
+```
+
+An example of the Electron automation script would be:
+
+```js
+const { _electron: electron } = require('playwright');
 
 (async () => {
   // Launch Electron app.
@@ -35,9 +41,7 @@ import { _electron as electron } from 'playwright';
 ```
 
 **Supported Electron versions are:**
-* v12.2.0+
-* v13.4.0+
-* v14+
+* v32+
 
 **Known issues:**
 
@@ -45,108 +49,33 @@ If you are not able to launch Electron and it will end up in timeouts during lau
 
 * Ensure that `nodeCliInspect` ([FuseV1Options.EnableNodeCliInspectArguments](https://www.electronjs.org/docs/latest/tutorial/fuses#nodecliinspect)) fuse is **not** set to `false`.
 
-**Migrating from v1.59**
+**Mocking native dialogs:**
 
-A number of launch options have been removed after v1.59. See below for alternatives.
+Playwright does not intercept the native Electron [dialog](https://www.electronjs.org/docs/latest/api/dialog) API
+(`dialog.showOpenDialog`, `dialog.showSaveDialog`, `dialog.showMessageBox`, etc.) because those calls happen in the
+Electron main process and go straight to OS APIs. Use [`method: ElectronApplication.evaluate`] to replace the
+relevant methods in the main process so tests run deterministically without any OS-level UI:
 
-* `recordHar` - use [`method: Tracing.startHar`].
-  ```js
-  const electronApp = await electron.launch({ args: ['main.js'] });
-  await electronApp.context().tracing.startHar('network.har');
-  // ... drive the app ...
-  await electronApp.context().tracing.stopHar();
-  await electronApp.close();
-  ```
+```js
+// Stub the open dialog to always return a fixed path.
+await electronApp.evaluate(({ dialog }, filePaths) => {
+  dialog.showOpenDialog = () => Promise.resolve({ canceled: false, filePaths });
+}, ['/path/to/file.txt']);
 
-* `recordVideo` - use [`method: Screencast.start`] on each window.
-  ```js
-  const electronApp = await electron.launch({ args: ['main.js'] });
-  const window = await electronApp.firstWindow();
-  await window.screencast.start({ path: 'video.webm' });
-  // ... drive the window ...
-  await window.screencast.stop();
-  await electronApp.close();
-  ```
+// Stub the save dialog.
+await electronApp.evaluate(({ dialog }, filePath) => {
+  dialog.showSaveDialog = () => Promise.resolve({ canceled: false, filePath });
+}, '/path/to/saved.txt');
 
-* `colorScheme` - use [`method: Page.emulateMedia`] on each window.
-  ```js
-  const window = await electronApp.firstWindow();
-  await window.emulateMedia({ colorScheme: 'dark' });
-  ```
+// Stub showMessageBox to click the first button.
+await electronApp.evaluate(({ dialog }) => {
+  dialog.showMessageBox = () => Promise.resolve({ response: 0, checkboxChecked: false });
+});
+```
 
-* `extraHTTPHeaders` - use [`method: BrowserContext.setExtraHTTPHeaders`].
-  ```js
-  await electronApp.context().setExtraHTTPHeaders({ 'X-My-Header': 'value' });
-  ```
-
-* `geolocation` - use [`method: BrowserContext.setGeolocation`].
-  ```js
-  await electronApp.context().setGeolocation({ latitude: 48.858455, longitude: 2.294474 });
-  ```
-
-* `httpCredentials` - use [`method: BrowserContext.setHTTPCredentials`].
-  ```js
-  await electronApp.context().setHTTPCredentials({ username: 'user', password: 'pass' });
-  ```
-
-* `offline` - use [`method: BrowserContext.setOffline`].
-  ```js
-  await electronApp.context().setOffline(true);
-  ```
-
-* `bypassCSP` - disable CSP at the `BrowserWindow` level via Electron's [web preferences](https://www.electronjs.org/docs/latest/api/structures/web-preferences). Note that `webSecurity: false` also disables CORS and the Same-Origin Policy.
-
-  ```js
-  const win = new BrowserWindow({
-    webPreferences: {
-      webSecurity: false,
-    },
-  });
-  ```
-
-* `ignoreHTTPSErrors`
-
-  There are several ways to relax HTTPS checks in Electron. Pick the one that matches the scope you need.
-
-  Per-window, allow mixed content through [web preferences](https://www.electronjs.org/docs/latest/api/structures/web-preferences):
-
-  ```js
-  const win = new BrowserWindow({
-    webPreferences: {
-      allowRunningInsecureContent: true,
-    },
-  });
-  ```
-
-  Process-wide, ignore certificate errors via Chromium command-line switches
-  (must run before the `ready` event):
-
-  ```js
-  const { app } = require('electron');
-  app.commandLine.appendSwitch('ignore-certificate-errors');
-  // Optional: also ignore localhost certificate errors when testing on an IP.
-  app.commandLine.appendSwitch('allow-insecure-localhost', 'true');
-  ```
-
-  Per-request, accept the certificate manually via the
-  [`certificate-error`](https://www.electronjs.org/docs/latest/api/app#event-certificate-error)
-  event:
-
-  ```js
-  app.on('certificate-error', (event, webContents, url, error, certificate, callback) => {
-    event.preventDefault();
-    callback(true);
-  });
-  ```
-
-* `timezoneId` - set an environment variable at the very top of the main file, before any other logic or Chromium windows are initialized.
-  ```js
-  // main.js
-  process.env.TZ = 'Europe/London';
-
-  const { app } = require('electron');
-  // ... rest of your app logic
-  ```
+The replacement persists until the application is closed. Synchronous variants
+(`showOpenDialogSync`, `showSaveDialogSync`, `showMessageBoxSync`) can be stubbed the same way — just return the
+value directly instead of a `Promise`.
 
 ## async method: Electron.launch
 * since: v1.9
@@ -185,6 +114,60 @@ Specifies environment variables that will be visible to Electron. Defaults to `p
 - `timeout` <[float]>
 
 Maximum time in milliseconds to wait for the application to start. Defaults to `30000` (30 seconds). Pass `0` to disable timeout.
+
+### option: Electron.launch.acceptdownloads = %%-context-option-acceptdownloads-%%
+* since: v1.12
+
+### option: Electron.launch.bypassCSP = %%-context-option-bypasscsp-%%
+* since: v1.12
+
+### option: Electron.launch.colorScheme = %%-context-option-colorscheme-%%
+* since: v1.12
+
+### option: Electron.launch.extraHTTPHeaders = %%-context-option-extrahttpheaders-%%
+* since: v1.12
+
+### option: Electron.launch.geolocation = %%-context-option-geolocation-%%
+* since: v1.12
+
+### option: Electron.launch.httpcredentials = %%-context-option-httpcredentials-%%
+* since: v1.12
+
+### option: Electron.launch.ignoreHTTPSErrors = %%-context-option-ignorehttpserrors-%%
+* since: v1.12
+
+### option: Electron.launch.locale = %%-context-option-locale-%%
+* since: v1.12
+
+### option: Electron.launch.offline = %%-context-option-offline-%%
+* since: v1.12
+
+### option: Electron.launch.recordhar = %%-context-option-recordhar-%%
+* since: v1.12
+
+### option: Electron.launch.recordharpath = %%-context-option-recordhar-path-%%
+* since: v1.12
+
+### option: Electron.launch.recordHarOmitContent = %%-context-option-recordhar-omit-content-%%
+* since: v1.12
+
+### option: Electron.launch.recordvideo = %%-context-option-recordvideo-%%
+* since: v1.12
+
+### option: Electron.launch.recordvideodir = %%-context-option-recordvideo-dir-%%
+* since: v1.12
+
+### option: Electron.launch.recordvideosize = %%-context-option-recordvideo-size-%%
+* since: v1.12
+
+### option: Electron.launch.timezoneId = %%-context-option-timezoneid-%%
+* since: v1.12
+
+### option: Electron.launch.tracesDir = %%-browser-option-tracesdir-%%
+* since: v1.36
+
+### option: Electron.launch.artifactsDir = %%-browser-option-artifactsdir-%%
+* since: v1.59
 
 ### option: Electron.launch.chromiumSandbox = %%-browser-option-chromiumsandbox-%%
 * since: v1.59

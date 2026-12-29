@@ -39,7 +39,7 @@ test('browser_highlight', async ({ boundBrowser, startClient }) => {
   expect(await highlight.boundingBox()).toEqual(await page.getByRole('button', { name: 'Submit' }).boundingBox());
 });
 
-test('browser_highlight with style', async ({ boundBrowser, startClient, mcpBrowser }) => {
+test('browser_highlight with style', async ({ boundBrowser, startClient }) => {
   const page = await boundBrowser.newPage();
   await page.setContent(`<button>Submit</button>`);
 
@@ -60,13 +60,14 @@ test('browser_highlight with style', async ({ boundBrowser, startClient, mcpBrow
   const highlight = page.locator('x-pw-highlight');
   await expect(highlight).toBeVisible();
   expect(await highlight.evaluate((el: HTMLElement) => ({
-    outline: el.style.outline,
+    outlineWidth: el.style.outlineWidth,
+    outlineStyle: el.style.outlineStyle,
+    outlineColor: el.style.outlineColor,
     backgroundColor: el.style.backgroundColor,
-  }))).toEqual(mcpBrowser === 'webkit' ? {
-    outline: '3px solid rgb(255, 0, 0)',
-    backgroundColor: 'rgba(0, 255, 0, 0.25)',
-  } : {
-    outline: 'rgb(255, 0, 0) solid 3px',
+  }))).toEqual({
+    outlineWidth: '3px',
+    outlineStyle: 'solid',
+    outlineColor: 'rgb(255, 0, 0)',
     backgroundColor: 'rgba(0, 255, 0, 0.25)',
   });
 });
@@ -91,6 +92,29 @@ test('browser_hide_highlight', async ({ boundBrowser, startClient }) => {
     result: `Hid highlight for Submit button`,
   });
   await expect(page.locator('x-pw-highlight')).toHaveCount(0);
+});
+
+test('browser_resume completes when context closes', async ({ boundBrowser, startClient }) => {
+  const page = await boundBrowser.newPage();
+  await page.setContent(`<button>Submit</button>`);
+  const context = boundBrowser.contexts()[0];
+
+  // Pause the debugger before the next action.
+  await context.debugger.requestPause();
+  const clickPromise = page.click('button');
+  await new Promise<void>(resolve => context.debugger.once('pausedstatechanged', resolve));
+  expect(context.debugger.pausedDetails()).toBeTruthy();
+
+  // browser_resume without step or location resumes execution and
+  // waits for either the next pause or context close. Closing the
+  // context after resume simulates a test finishing with no further
+  // breakpoints. Before the fix, this would hang indefinitely.
+  const { client } = await startClient({ args: [`--endpoint=default`] });
+  const resumePromise = client.callTool({ name: 'browser_resume' });
+
+  await clickPromise;
+  await context.close();
+  await resumePromise;
 });
 
 test('browser_hide_highlight all', async ({ boundBrowser, startClient }) => {

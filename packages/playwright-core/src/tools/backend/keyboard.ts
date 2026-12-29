@@ -15,6 +15,7 @@
  */
 
 import * as z from 'zod';
+import { escapeWithQuotes } from '@isomorphic/stringUtils';
 import { defineTabTool } from './tool';
 import { elementSchema } from './snapshot';
 
@@ -33,7 +34,7 @@ const press = defineTabTool({
 
   handle: async (tab, params, response) => {
     response.addCode(`// Press ${params.key}`);
-    response.addCode(`await page.keyboard.press('${params.key}');`);
+    response.addCode(`await page.keyboard.press(${escapeWithQuotes(params.key)});`);
     if (params.key === 'Enter') {
       response.setIncludeSnapshot();
       await tab.waitForCompletion(async () => {
@@ -60,10 +61,11 @@ const pressSequentially = defineTabTool({
     type: 'input',
   },
 
-  handle: async (tab, params, response) => {
+  handle: async (tab, params, response, signal) => {
     response.addCode(`// Press ${params.text}`);
-    response.addCode(`await page.keyboard.type('${params.text}');`);
+    response.addCode(`await page.keyboard.type(${escapeWithQuotes(params.text)});`);
     await tab.page.keyboard.type(params.text);
+    signal.throwIfAborted();
     if (params.submit) {
       response.addCode(`await page.keyboard.press('Enter');`);
       response.setIncludeSnapshot();
@@ -90,8 +92,8 @@ const type = defineTabTool({
     type: 'input',
   },
 
-  handle: async (tab, params, response) => {
-    const { locator, resolved } = await tab.targetLocator(params);
+  handle: async (tab, params, response, signal) => {
+    const { locator, resolved, selector } = await tab.targetLocator(params);
     const secret = tab.context.lookupSecret(params.text);
 
     const action = async () => {
@@ -100,13 +102,14 @@ const type = defineTabTool({
         response.addCode(`await page.${resolved}.pressSequentially(${secret.code});`);
         await locator.pressSequentially(secret.value, tab.actionTimeoutOptions);
       } else {
-        response.addCode(`await page.${resolved}.fill(${secret.code});`);
+        response.addAction({ name: 'fill', selector, text: secret.isSecret ? `SECRET_${params.text}` : params.text });
         await locator.fill(secret.value, tab.actionTimeoutOptions);
       }
+      signal.throwIfAborted();
 
       if (params.submit) {
         response.setIncludeSnapshot();
-        response.addCode(`await page.${resolved}.press('Enter');`);
+        response.addAction({ name: 'press', selector, key: 'Enter', modifiers: 0 });
         await locator.press('Enter', tab.actionTimeoutOptions);
       }
     };
@@ -133,7 +136,7 @@ const keydown = defineTabTool({
   },
 
   handle: async (tab, params, response) => {
-    response.addCode(`await page.keyboard.down('${params.key}');`);
+    response.addCode(`await page.keyboard.down(${escapeWithQuotes(params.key)});`);
     await tab.page.keyboard.down(params.key);
   },
 });
@@ -153,7 +156,7 @@ const keyup = defineTabTool({
   },
 
   handle: async (tab, params, response) => {
-    response.addCode(`await page.keyboard.up('${params.key}');`);
+    response.addCode(`await page.keyboard.up(${escapeWithQuotes(params.key)});`);
     await tab.page.keyboard.up(params.key);
   },
 });

@@ -15,7 +15,6 @@
  */
 
 import EventEmitter from 'events';
-import fs from 'fs';
 import path from 'path';
 
 import { registry } from 'playwright-core/lib/coreBundle';
@@ -69,7 +68,8 @@ export type RunTestsParams = {
   testIds?: string[];
   headed?: boolean;
   workers?: number | string;
-  updateSnapshots?: 'all' | 'changed' | 'missing' | 'none';
+  maxFailures?: number;
+  updateSnapshots?: 'all' | 'changed' | 'missing' | 'none' | 'default';
   updateSourceMethod?: 'overwrite' | 'patch' | '3way';
   reporters?: string[],
   trace?: 'on' | 'off';
@@ -101,27 +101,25 @@ export class TestRunner extends EventEmitter<TestRunnerEventMap> {
   private _globalSetup: { cleanup: () => Promise<any> } | undefined;
   private _plugins: TestRunnerPluginRegistration[] | undefined;
   private _watchTestDirs = false;
-  private _populateDependenciesOnList = false;
   private _startingEnv: NodeJS.ProcessEnv = {};
+  private _lastLoadedConfig: FullConfigInternal | undefined;
 
   constructor(configLocation: ConfigLocation, configCLIOverrides: ipc.ConfigCLIOverrides) {
     super();
     this.configLocation = configLocation;
     this._configCLIOverrides = configCLIOverrides;
-    this._watcher = new FSWatcher(events => {
+    this._watcher = new FSWatcher(files => {
       const collector = new Set<string>();
-      events.forEach(f => cc.collectAffectedTestFiles(f.file, collector));
+      files.forEach(file => cc.collectAffectedTestFiles(file, collector));
       this.emit(TestRunnerEvent.TestFilesChanged, [...collector]);
     });
   }
 
   async initialize(params: {
     watchTestDirs?: boolean;
-    populateDependenciesOnList?: boolean;
   }) {
     setPlaywrightTestProcessEnv();
     this._watchTestDirs = !!params.watchTestDirs;
-    this._populateDependenciesOnList = !!params.populateDependenciesOnList;
     this._startingEnv = { ...process.env };
   }
 
@@ -165,7 +163,7 @@ export class TestRunner extends EventEmitter<TestRunnerEventMap> {
     if (!config)
       return { status: 'failed', env: [] };
 
-    const { status, cleanup } = await runTasksDeferCleanup(new TestRun(config, reporter), [
+    const { status, cleanup } = await runTasksDeferCleanup(new TestRun(config, reporter, { includeNonDefaultProjects: true }), [
       ...createGlobalSetupTasks(config),
     ]);
 
@@ -195,7 +193,6 @@ export class TestRunner extends EventEmitter<TestRunnerEventMap> {
     if (!config)
       return { status: 'failed' };
     const status = await runTasks(new TestRun(config, reporter), [
-      ...createPluginSetupTasks(config),
       createClearCacheTask(config),
     ]);
     return { status };
@@ -207,7 +204,8 @@ export class TestRunner extends EventEmitter<TestRunnerEventMap> {
     if (!config)
       return { status: 'failed' };
 
-    const options: TestRunOptions = { projectFilter: projects?.length ? projects : undefined };
+    // Non-default projects are listed so that they can be selected by name.
+    const options: TestRunOptions = { projectFilter: projects?.length ? projects : undefined, includeNonDefaultProjects: true };
     const status = await runTasks(new TestRun(config, reporter, options), [
       createListFilesTask(),
       createReportBeginTask(),
@@ -246,12 +244,14 @@ export class TestRunner extends EventEmitter<TestRunnerEventMap> {
       grep: params.grep,
       grepInvert: params.grepInvert,
       projectFilter: params.projects?.length ? params.projects : undefined,
+      // Non-default projects are listed so that they can be selected by name.
+      includeNonDefaultProjects: true,
       onlyChanged: params.onlyChanged ? 'HEAD' : undefined,
       listMode: true,
     };
 
     const status = await runTasks(new TestRun(config, reporter, options), [
-      createLoadTask('out-of-process', { failOnLoadErrors: false, filterOnly: false, populateDependencies: this._populateDependenciesOnList }),
+      createLoadTask('out-of-process', { failOnLoadErrors: false, filterOnly: false }),
       createReportBeginTask(),
     ]);
     return { config, status };
@@ -265,18 +265,15 @@ export class TestRunner extends EventEmitter<TestRunnerEventMap> {
       this._ignoredProjectOutputs.add(p.project.outputDir);
     }
 
-    const result = await resolveCtDirs(config);
-    if (result) {
-      this._watchedProjectDirs.add(result.templateDir);
-      this._ignoredProjectOutputs.add(result.outDir);
-    }
-
     if (this._watchTestDirs)
       await this._updateWatcher(false);
   }
 
   private async _updateWatcher(reportPending: boolean) {
-    await this._watcher.update([...this._watchedProjectDirs, ...this._watchedTestDependencies], [...this._ignoredProjectOutputs], reportPending);
+    await this._watcher.update({
+      paths: [...this._watchedProjectDirs, ...this._watchedTestDependencies],
+      ignoredFolders: [...this._ignoredProjectOutputs],
+    }, reportPending);
   }
 
   async runTests(userReporter: AnyReporter, params: RunTestsParams): Promise<{ status: FullResultStatus }> {
@@ -309,6 +306,7 @@ export class TestRunner extends EventEmitter<TestRunnerEventMap> {
       ...(params.updateSnapshots ? { updateSnapshots: params.updateSnapshots } : {}),
       ...(params.updateSourceMethod ? { updateSourceMethod: params.updateSourceMethod } : {}),
       ...(params.workers ? { workers: params.workers } : {}),
+      ...(params.maxFailures ? { maxFailures: params.maxFailures } : {}),
     };
 
     const config = await this._loadConfigOrReportError(new InternalReporter([userReporter]), overrides);
@@ -348,11 +346,20 @@ export class TestRunner extends EventEmitter<TestRunnerEventMap> {
     return { status: await run };
   }
 
-  async watch(fileNames: string[]) {
-    this._watchedTestDependencies = new Set();
-    for (const fileName of fileNames) {
-      this._watchedTestDependencies.add(fileName);
-      cc.dependenciesForTestFile(fileName).forEach(file => this._watchedTestDependencies.add(file));
+  async watch(paths: string[]) {
+    this._watchedTestDependencies = new Set(paths);
+    const directoryPrefixes = paths.map(p => p.endsWith(path.sep) ? p : p + path.sep);
+    const testFileNames = cc.testFileNames();
+    const watchedTestFiles = new Set<string>();
+    for (const testFile of testFileNames) {
+      if (paths.includes(testFile) || directoryPrefixes.some(prefix => testFile.startsWith(prefix)))
+        watchedTestFiles.add(testFile);
+    }
+    for (const testFile of watchedTestFiles) {
+      for (const dependency of cc.dependenciesForTestFile(testFile)) {
+        if (!directoryPrefixes.some(prefix => dependency.startsWith(prefix)))
+          this._watchedTestDependencies.add(dependency);
+      }
     }
     await this._updateWatcher(true);
   }
@@ -365,7 +372,7 @@ export class TestRunner extends EventEmitter<TestRunnerEventMap> {
       return { errors: errorReporter.errors(), testFiles: [] };
     const status = await runTasks(new TestRun(config, reporter), [
       ...createPluginSetupTasks(config),
-      createLoadTask('out-of-process', { failOnLoadErrors: true, filterOnly: false, populateDependencies: true }),
+      createLoadTask('out-of-process', { failOnLoadErrors: true, filterOnly: false }),
     ]);
     if (status !== 'passed')
       return { errors: errorReporter.errors(), testFiles: [] };
@@ -396,10 +403,15 @@ export class TestRunner extends EventEmitter<TestRunnerEventMap> {
       } else {
         config.plugins.splice(0, config.plugins.length, ...this._plugins);
       }
+      this._lastLoadedConfig = config;
       return { config };
     } catch (e) {
       return { config: null, error: serializeError(e) };
     }
+  }
+
+  lastLoadedConfig(): FullConfigInternal | undefined {
+    return this._lastLoadedConfig;
   }
 
   private async _loadConfigOrReportError(reporter: InternalReporter, overrides?: ipc.ConfigCLIOverrides): Promise<FullConfigInternal | null> {
@@ -420,20 +432,6 @@ function printInternalError(e: Error) {
   console.error('Internal error:', e);
 }
 
-// TODO: remove CT dependency.
-async function resolveCtDirs(config: FullConfigInternal) {
-  const use = config.config.projects[0].use as any;
-  const relativeTemplateDir = use.ctTemplateDir || 'playwright';
-  const templateDir = await fs.promises.realpath(path.normalize(path.join(config.configDir, relativeTemplateDir))).catch(() => undefined);
-  if (!templateDir)
-    return null;
-  const outDir = use.ctCacheDir ? path.resolve(config.configDir, use.ctCacheDir) : path.resolve(templateDir, '.cache');
-  return {
-    outDir,
-    templateDir
-  };
-}
-
 export async function runAllTestsWithConfig(config: FullConfigInternal, options: TestRunOptions): Promise<FullResultStatus> {
   setPlaywrightTestProcessEnv();
 
@@ -444,10 +442,10 @@ export async function runAllTestsWithConfig(config: FullConfigInternal, options:
 
   const filteredProjects = filterProjects(config.projects, options.projectFilter);
   const reporters = await createReporters(config, options.listMode ? 'list' : 'test', undefined, options);
-  const lastRun = new LastRunReporter(filteredProjects, options.listMode);
+  const lastRun = new LastRunReporter(filteredProjects, options.listMode, options.lastFailedFile);
   if (options.lastFailed) {
     const lastFailedTestIds = await lastRun.filterLastFailed();
-    if (lastFailedTestIds.length)
+    if (lastFailedTestIds)
       options = { ...options, lastFailedTestIds };
   }
 
@@ -462,7 +460,7 @@ export async function runAllTestsWithConfig(config: FullConfigInternal, options:
     ...createRunTestsTasks(config),
   ];
 
-  const testRun = new TestRun(config, reporter, { ...options, pauseAtEnd: config.configCLIOverrides.pause, pauseOnError: config.configCLIOverrides.pause });
+  const testRun = new TestRun(config, reporter, options);
   const status = await runTasks(testRun, tasks, config.config.globalTimeout);
 
   // Calling process.exit() might truncate large stdout/stderr output.

@@ -28,6 +28,7 @@
 
 import { spawn } from 'child_process';
 import http from 'http';
+import net from 'net';
 import os from 'os';
 import path from 'path';
 
@@ -45,11 +46,11 @@ import ws, { WebSocketServer as wsServer } from 'ws';
 import { ManualPromise } from '@isomorphic/manualPromise';
 import { monotonicTime } from '@isomorphic/time';
 import { raceAgainstDeadline } from '@isomorphic/timeoutRunner';
-import { makeWaitForNextTask } from '@utils/task';
+import { defaultAllowedHosts, isAllowedHost, urlHostFromAddress } from '@utils/httpServer';
+import { defaultUserDataDirForChannel } from '@utils/chromiumChannels';
 import { registry } from '../../server/registry/index';
 
 import { playwrightExtensionId } from '../utils/extension';
-import { addressToString } from '../utils/mcp/http';
 import { BridgeAttempt } from './bridgeAttempt';
 import { logUnhandledError } from './log';
 import { ExtensionProtocolV1 } from './cdpRelayV1';
@@ -162,7 +163,7 @@ export class CDPRelayServer implements ExtensionSession {
   private _extensionConnectionPromise = new ManualPromise<void>();
   // rechrome: the session works behind what the user looks at. Every command it sends to Chrome comes through here,
   // so whoever asks for a tab in front, a tool or a script, gets an answer but not the user's screen.
-  private _background = process.env.PLAYWRIGHT_MCP_BACKGROUND === '1';
+  private _background: boolean;
   // The daemon says that the extension is there, and hasn't got to it yet.
   private _isExtensionSlow = false;
   private _inFront = 0;
@@ -174,8 +175,10 @@ export class CDPRelayServer implements ExtensionSession {
   private _away: ManualPromise<void> | undefined;
   private _isStopped = false;
 
-  constructor(server: http.Server, browserChannel: string, executablePath?: string) {
-    this._wsHost = addressToString(server.address(), { protocol: 'ws' });
+  constructor(server: http.Server, browserChannel: string, executablePath?: string, private readonly _options: { userDataDir?: string, profileDirectory?: string, background?: boolean } = {}) {
+    const address = server.address() as net.AddressInfo;
+    this._wsHost = `ws://${urlHostFromAddress(address)}:${address.port}`;
+    this._background = _options.background || process.env.PLAYWRIGHT_MCP_BACKGROUND === '1';
     this._browserChannel = browserChannel;
     this._executablePath = executablePath;
     this._protocolVersion = parseInt(process.env.PLAYWRIGHT_EXTENSION_PROTOCOL ?? protocol.DEFAULT_VERSION.toString(), 10);
@@ -196,7 +199,7 @@ export class CDPRelayServer implements ExtensionSession {
     this._extensionPath = `/extension/${uuid}`;
 
     void this._extensionConnectionPromise.catch(logUnhandledError);
-    this._wss = new wsServer({ server });
+    this._wss = new wsServer({ server, verifyClient: ({ req }: { req: http.IncomingMessage }) => isAllowedUpgrade(req) });
     this._wss.on('connection', this._onConnection.bind(this));
   }
 
@@ -259,8 +262,8 @@ export class CDPRelayServer implements ExtensionSession {
       return false;
     const url = this._connectPageUrl(clientName);
     url.searchParams.delete('token');
-    const userDataDir = this._userDataDir() ?? defaultChromeUserDataDir();
-    const directory = process.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY;
+    const userDataDir = this._userDataDir() ?? this._defaultUserDataDir();
+    const directory = this._profileDirectory();
     const folder = this._profileFolder();
     // If it takes longer, the connect page still has time to connect before the client gives up.
     const signal = AbortSignal.timeout(linkTimeout());
@@ -316,8 +319,8 @@ export class CDPRelayServer implements ExtensionSession {
 
   // Where the connect page would open. The daemon uses the link only if the extension runs there.
   private _profileFolder(): string | undefined {
-    const directory = process.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY;
-    return directory && path.join(this._userDataDir() ?? defaultChromeUserDataDir(), directory);
+    const directory = this._profileDirectory();
+    return directory && path.join(this._userDataDir() ?? this._defaultUserDataDir(), directory);
   }
 
   // From then on the extension connects to the daemon by itself. It refuses when the user only allowed this
@@ -364,9 +367,19 @@ export class CDPRelayServer implements ExtensionSession {
   }
 
   private _userDataDir(): string | undefined {
-    return process.env.PWTEST_EXTENSION_USER_DATA_DIR
+    return this._options.userDataDir
+        || process.env.PWTEST_EXTENSION_USER_DATA_DIR
         || process.env.PLAYWRIGHT_MCP_USER_DATA_DIR
-        || (process.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY ? defaultChromeUserDataDir() : undefined);
+        || (this._profileDirectory() ? this._defaultUserDataDir() : undefined);
+  }
+
+  private _profileDirectory(): string | undefined {
+    return this._options.profileDirectory ?? process.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY;
+  }
+
+  private _defaultUserDataDir(): string {
+    const dir = this._browserChannel === 'chrome' ? undefined : defaultUserDataDirForChannel(this._browserChannel);
+    return dir ?? defaultChromeUserDataDir();
   }
 
   // Starts Chrome in the session's profile, or tells the one that runs already.
@@ -385,7 +398,7 @@ export class CDPRelayServer implements ExtensionSession {
         throw new Error(`"${this._browserChannel}" executable not found. Make sure it is installed at a standard location.`);
     }
 
-    const profileDirectory = process.env.PLAYWRIGHT_MCP_PROFILE_DIRECTORY;
+    const profileDirectory = this._profileDirectory();
     const args: string[] = [];
     const userDataDir = this._userDataDir();
     if (userDataDir)
@@ -463,7 +476,7 @@ export class CDPRelayServer implements ExtensionSession {
   }
 
   private _isChromeRunning(): boolean {
-    return isRunning(this._userDataDir() ?? defaultChromeUserDataDir());
+    return isRunning(this._userDataDir() ?? this._defaultUserDataDir());
   }
 
   // Never starts Chrome, and opens no connect page: the user has just reloaded the extension, or nobody is there at all.
@@ -690,6 +703,12 @@ export class CDPRelayServer implements ExtensionSession {
   }
 }
 
+// A web page may open a WebSocket to any port of this computer, and always says where it is from. The extension isn't one, and
+// Playwright sends no origin.
+function isAllowedUpgrade(request: http.IncomingMessage): boolean {
+  return isAllowedHost(request, defaultAllowedHosts('127.0.0.1')) && !/^(https?:|null$)/i.test(request.headers.origin ?? '');
+}
+
 async function raceAgainst<T>(signals: AbortSignal[], promise: Promise<T>): Promise<T> {
   return await Promise.race([
     promise,
@@ -725,9 +744,8 @@ class ExtensionConnection {
     // that arrive together in one go, and events are passed on at once but answers only after a few promise
     // steps. So the script contexts of a page that was already loaded overtook its frame tree, Playwright
     // dropped them, and every script in that page hung.
-    const waitForNextTask = makeWaitForNextTask();
-    this._ws.on('message', event => waitForNextTask(() => this._onMessage(event)));
-    this._ws.on('close', (code, reason) => waitForNextTask(() => this._onClose(code, reason)));
+    this._ws.on('message', event => setImmediate(() => this._onMessage(event)));
+    this._ws.on('close', (code, reason) => setImmediate(() => this._onClose(code, reason)));
     this._ws.on('error', this._onError.bind(this));
   }
 

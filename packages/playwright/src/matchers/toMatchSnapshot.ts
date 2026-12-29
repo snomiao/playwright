@@ -40,6 +40,7 @@ type ToHaveScreenshotConfigOptions = ImageComparatorOptions & {
   caret?: 'hide' | 'initial';
   scale?: 'css' | 'device';
   stylePath?: string | string[];
+  timeout?: number;
   _comparator?: string;
 };
 
@@ -54,7 +55,7 @@ type ToHaveScreenshotOptions = ToHaveScreenshotConfigOptions & {
   mask?: Array<Locator>;
   maskColor?: string;
   omitBackground?: boolean;
-  timeout?: number;
+  signal?: AbortSignal;
 };
 
 // Keep in sync with above (begin).
@@ -64,7 +65,7 @@ const NonConfigProperties: (keyof ToHaveScreenshotOptions)[] = [
   'mask',
   'maskColor',
   'omitBackground',
-  'timeout',
+  'signal',
 ];
 // Keep in sync with above (end).
 
@@ -79,7 +80,7 @@ class SnapshotHelper {
   readonly diffPath: string;
   readonly mimeType: string;
   readonly kind: 'Screenshot'|'Snapshot';
-  readonly updateSnapshots: 'all' | 'changed' | 'missing' | 'none';
+  readonly updateSnapshots: 'all' | 'changed' | 'missing' | 'none' | 'default';
   readonly comparator: Comparator;
   readonly options: Omit<ToHaveScreenshotOptions, '_comparator'> & { comparator?: string };
   readonly matcherName: string;
@@ -188,18 +189,19 @@ class SnapshotHelper {
   handleMissing(actual: Buffer | string): MatcherResult<string, string> {
     const attachments: MatcherAttachment[] = [];
     const isWriteMissingMode = this.updateSnapshots !== 'none';
-    if (isWriteMissingMode)
+    if (isWriteMissingMode) {
       writeFileSync(this.expectedPath, actual);
-    attachments.push({ name: addSuffixToFilePath(this.attachmentBaseName, '-expected'), contentType: this.mimeType, path: this.expectedPath });
+      attachments.push({ name: addSuffixToFilePath(this.attachmentBaseName, '-expected'), contentType: this.mimeType, path: this.expectedPath });
+    }
     writeFileSync(this.actualPath, actual);
     attachments.push({ name: addSuffixToFilePath(this.attachmentBaseName, '-actual'), contentType: this.mimeType, path: this.actualPath });
     const message = `A snapshot doesn't exist at ${this.expectedPath}${isWriteMissingMode ? ', writing actual.' : '.'}`;
-    if (this.updateSnapshots === 'all' || this.updateSnapshots === 'changed') {
+    if (this.updateSnapshots === 'all' || this.updateSnapshots === 'changed' || this.updateSnapshots === 'missing') {
       /* eslint-disable no-console */
       console.log(message);
       return this.createMatcherResult(message, true, undefined, attachments);
     }
-    if (this.updateSnapshots === 'missing') {
+    if (this.updateSnapshots === 'default') {
       return {
         ...this.createMatcherResult('', true, undefined, attachments),
         softError: new Error(message),
@@ -311,7 +313,7 @@ export function toMatchSnapshot(
     return helper.handleMatching();
 
   const header = formatMatcherMessage(this.utils, { promise: this.promise, isNot: this.isNot, matcherName: 'toMatchSnapshot', receiver: isString(received) ? 'string' : 'Buffer', expectation: 'expected' });
-  return helper.handleDifferent(received, expected, undefined, result.diff, header, result.errorMessage, undefined);
+  return helper.handleDifferent(received, expected, undefined, result.diff?.(), header, result.errorMessage, undefined);
 }
 
 export function toHaveScreenshotStepTitle(
@@ -343,8 +345,9 @@ export async function toHaveScreenshot(
   const [page, locator] = (pageOrLocator as any)._apiName === 'Page' ? [(pageOrLocator as PageEx), undefined] : [(pageOrLocator as Locator).page() as PageEx, pageOrLocator as Locator];
   const configOptions = expectConfig().toHaveScreenshot || {};
   const helper = new SnapshotHelper(this, testInfo, 'toHaveScreenshot', locator, undefined, configOptions, nameOrOptions, optOptions);
-  if (!helper.expectedPath.toLowerCase().endsWith('.png'))
-    throw new Error(`Screenshot name "${path.basename(helper.expectedPath)}" must have '.png' extension`);
+  const screenshotType = ({ 'image/png': 'png', 'image/webp': 'webp' } as const)[helper.mimeType];
+  if (!screenshotType)
+    throw new Error(`Screenshot name "${path.basename(helper.expectedPath)}" must have a '.png' or '.webp' extension`);
   expectTypes(pageOrLocator, ['Page', 'Locator'], 'toHaveScreenshot');
   const style = await loadScreenshotStyles(helper.options.stylePath);
   const timeout = helper.options.timeout ?? this.timeout;
@@ -361,6 +364,9 @@ export async function toHaveScreenshot(
     style,
     isNot: !!this.isNot,
     timeout,
+    signal: helper.options.signal,
+    title: this.title,
+    type: screenshotType,
     comparator: helper.options.comparator,
     maxDiffPixels: helper.options.maxDiffPixels,
     maxDiffPixelRatio: helper.options.maxDiffPixelRatio,
@@ -428,7 +434,7 @@ export async function toHaveScreenshot(
     }
 
     if (helper.updateSnapshots === 'changed' || helper.updateSnapshots === 'all') {
-      if (actual)
+      if (actual && !(timedOut && previous))
         return writeFiles(actual);
       let header = formatMatcherMessage(this.utils, { promise: this.promise, isNot: this.isNot, matcherName: 'toHaveScreenshot', locator: locator?.toString(), expectation: 'expected', timeout, timedOut });
       header += '  Failed to re-generate expected.\n';
@@ -458,6 +464,9 @@ function determineFileExtension(file: string | Buffer): string {
     return 'png';
   if (compareMagicBytes(file, [0xff, 0xd8, 0xff]))
     return 'jpg';
+  // A WebP bitstream is a RIFF container tagged 'WEBP': "RIFF????WEBP".
+  if (file.length >= 12 && file.toString('ascii', 0, 4) === 'RIFF' && file.toString('ascii', 8, 12) === 'WEBP')
+    return 'webp';
   return 'dat';
 }
 

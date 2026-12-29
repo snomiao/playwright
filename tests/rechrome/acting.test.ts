@@ -13,7 +13,8 @@ async function connect() {
   let answer = () => {};
   (globalThis as any).chrome = {
     debugger: { onEvent: event, onDetach: event, sendCommand: () => new Promise<object>(resolve => { answer = () => resolve({}); }) },
-    tabs: { onCreated: event, onRemoved: event, onUpdated: event },
+    runtime: { getURL: (page: string) => `chrome-extension://test/${page}` },
+    tabs: { get: async (id: number) => ({ id, url: 'https://example.com/' }), onCreated: event, onRemoved: event, onUpdated: event },
   };
   const { RelayConnection } = await import('../../packages/extension/src/relayConnection');
   const ws: any = { send() {}, close() {}, readyState: 1 };

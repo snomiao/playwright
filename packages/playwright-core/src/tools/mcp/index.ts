@@ -16,7 +16,7 @@
 
 import { resolveConfig } from './config';
 import { filteredTools } from '../backend/tools';
-import { createBrowserWithInfo } from './browserFactory';
+import { bindOptionsFromConfig, createBrowserWithInfo } from './browserFactory';
 import { BrowserBackend } from '../backend/browserBackend';
 import { createServer } from '../utils/mcp/server';
 import { packageJSON } from '../../package';
@@ -34,16 +34,16 @@ export async function createConnection(userConfig: Config = {}, contextGetter?: 
     nameInConfig: 'api',
     version: packageJSON.version,
     toolSchemas: tools.map(tool => tool.schema),
+    ignoreRoots: config.ignoreRoots,
     create: async (clientInfo: ClientInfo) => {
       const browser = contextGetter
         ? new SimpleBrowser(await contextGetter())
-        : (await createBrowserWithInfo(config, clientInfo, {})).browser;
+        : (await createBrowserWithInfo(config, clientInfo, {}, bindOptionsFromConfig(config, clientInfo))).browser;
       const context = config.browser.isolated ? await browser.newContext(config.browser.contextOptions) : browser.contexts()[0];
       return new BrowserBackend(config, context, tools);
     },
-    disposed: async () => { }
   };
-  return createServer('api', packageJSON.version, backendFactory, false);
+  return createServer('api', packageJSON.version, backendFactory, Promise.resolve(), false);
 }
 
 class SimpleBrowser {

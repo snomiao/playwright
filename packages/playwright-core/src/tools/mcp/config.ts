@@ -20,6 +20,7 @@ import os from 'os';
 
 import dotenv from 'dotenv';
 import { isSystemDirectory } from '@utils/fileUtils';
+import { proxySettingsFromString } from '@utils/network';
 import { playwright } from '../../inprocess';
 import { configFromIniFile } from './configIni';
 
@@ -36,6 +37,7 @@ export type CLIOptions = {
   allowedHosts?: string[];
   allowedOrigins?: string[];
   allowUnrestrictedFileAccess?: boolean;
+  bind?: boolean | string;
   blockedOrigins?: string[];
   blockServiceWorkers?: boolean;
   browser?: string;
@@ -43,48 +45,73 @@ export type CLIOptions = {
   cdpEndpoint?: string;
   cdpHeader?: Record<string, string>;
   cdpTimeout?: number;
-  codegen?: 'typescript' | 'none';
+  closeTabsOnDisconnect?: boolean;
+  codegen?: 'typescript' | 'python' | 'java' | 'csharp' | 'none';
   config?: string;
   consoleLevel?: 'error' | 'warning' | 'info' | 'debug';
   device?: string;
   endpoint?: string;
   extension?: boolean;
   executablePath?: string;
+  filePaths?: 'relative' | 'absolute';
   grantPermissions?: string[];
   headless?: boolean;
   host?: string;
   ignoreHttpsErrors?: boolean;
+  ignoreRoots?: boolean;
   initScript?: string[];
   initPage?: string[];
   isolated?: boolean;
-  imageResponses?: 'allow' | 'omit';
+  idleTimeout?: number;
+  imageResponses?: 'allow' | 'omit' | 'only';
+  mobile?: boolean;
   sandbox?: boolean;
   outputDir?: string;
+  outputMaxSize?: number;
   port?: number;
+  profileDirName?: string;
   proxyBypass?: string;
   proxyServer?: string;
+  redactUrlParams?: string[];
+  remoteHeader?: Record<string, string>;
   saveSession?: boolean;
   secrets?: Record<string, string>;
   sharedBrowserContext?: boolean;
+  showSensitiveHeaders?: boolean;
+  snapshotBoxes?: boolean;
   snapshotMode?: 'full' | 'none';
   storageState?: string;
+  tabGroup?: boolean;
+  sessionName?: string;
+  resumeSession?: boolean;
+  sessionColor?: string;
+  background?: boolean;
   testIdAttribute?: string;
   timeoutAction?: number;
   timeoutNavigation?: number;
+  timeoutSettle?: number;
   userAgent?: string;
+  webmcp?: boolean;
   userDataDir?: string;
   viewportSize?: ViewportSize;
 };
+
+export const defaultCodegenLanguage: 'typescript' | 'python' | 'java' | 'csharp' =
+  process.env.PW_LANG_NAME === 'python' || process.env.PW_LANG_NAME === 'java' || process.env.PW_LANG_NAME === 'csharp'
+    ? process.env.PW_LANG_NAME
+    : 'typescript';
 
 const defaultConfig: MergedConfig = {
   browser: {
     launchOptions: {},
     contextOptions: {},
   },
+  codegen: defaultCodegenLanguage,
   timeouts: {
     action: 5000,
     navigation: 60000,
     expect: 5000,
+    settle: 500,
   },
 };
 
@@ -106,7 +133,7 @@ export type FullConfig = MergedConfig & {
 };
 
 export async function resolveConfig(config: Config): Promise<FullConfig> {
-  const merged = mergeConfig(defaultConfig, config);
+  const merged = withExtensionURL(mergeConfig(defaultConfig, config));
   const browser = await validateBrowserConfig(merged.browser);
   return { ...merged, browser };
 }
@@ -115,13 +142,12 @@ export async function resolveCLIConfigForMCP(cliOptions: CLIOptions, env?: NodeJ
   const envOverrides = configFromEnv(env);
   const cliOverrides = configFromCLIOptions(cliOptions);
   const configFile = cliOverrides.configFile ?? envOverrides.configFile;
-  const configInFile = await loadConfig(configFile);
-  const configDir = configFile ? path.dirname(path.resolve(configFile)) : process.cwd();
 
   let result = defaultConfig;
-  result = mergeConfig(result, resolveConfigPaths(configInFile, configDir));
+  result = mergeConfig(result, await loadConfig(configFile));
   result = mergeConfig(result, resolveConfigPaths(envOverrides, process.cwd()));
   result = mergeConfig(result, resolveConfigPaths(cliOverrides, process.cwd()));
+  result = withExtensionURL(result);
 
   const browser = await validateBrowserConfig(result.browser);
   if (browser.launchOptions.headless === undefined)
@@ -153,26 +179,28 @@ export async function resolveCLIConfigForCLI(daemonProfilesDir: string, sessionN
     cdpEndpoint: options.cdp,
     config: options.config,
     browser: options.browser,
+    device: options.device,
     headless: options.headed ? false : undefined,
+    mobile: options.mobile,
     extension: options.extension,
+    sessionName,
+    sessionColor: options.sessionColor,
+    tabGroup: options.tabGroup,
     userDataDir: options.profile,
+    idleTimeout: options.idleTimeout,
     snapshotMode: 'full',
   });
 
   const envOverrides = configFromEnv(env);
   const configFile = daemonOverrides.configFile ?? envOverrides.configFile;
-  const configInFile = await loadConfig(configFile);
-  const configDir = configFile ? path.dirname(path.resolve(configFile)) : process.cwd();
-  const globalConfigPath = path.join((env ?? process.env)['PWTEST_CLI_GLOBAL_CONFIG'] ?? os.homedir(), '.playwright', 'cli.config.json');
-  const globalConfigExists = fs.existsSync(globalConfigPath);
-  const globalConfigInFile = await loadConfig(globalConfigExists ? globalConfigPath : undefined);
-  const globalConfigDir = globalConfigExists ? path.dirname(globalConfigPath) : process.cwd();
+  const globalConfigFile = path.join((env ?? process.env)['PWTEST_CLI_GLOBAL_CONFIG'] ?? os.homedir(), '.playwright', 'cli.config.json');
 
   let result = defaultConfig;
-  result = mergeConfig(result, resolveConfigPaths(globalConfigInFile, globalConfigDir));
-  result = mergeConfig(result, resolveConfigPaths(configInFile, configDir));
+  result = mergeConfig(result, await loadConfig(fs.existsSync(globalConfigFile) ? globalConfigFile : undefined));
+  result = mergeConfig(result, await loadConfig(configFile));
   result = mergeConfig(result, resolveConfigPaths(envOverrides, process.cwd()));
   result = mergeConfig(result, resolveConfigPaths(daemonOverrides, process.cwd()));
+  result = withExtensionURL(result);
 
   if (result.browser.isolated === undefined)
     result.browser.isolated = !options.profile && !options.persistent && !result.browser.userDataDir && !result.browser.remoteEndpoint && !result.browser.cdpEndpoint && !result.extension;
@@ -194,11 +222,31 @@ export async function resolveCLIConfigForCLI(daemonProfilesDir: string, sessionN
   return { ...result, browser, configFile, skillMode: true };
 }
 
-export function resolveExtensionOptions(cliOptions: CLIOptions): { channel: string, executablePath?: string } {
-  const browser = cliOptions.browser ?? envToString(process.env.PLAYWRIGHT_MCP_BROWSER);
-  const { channel } = resolveBrowserParam(browser);
-  const executablePath = cliOptions.executablePath ?? envToString(process.env.PLAYWRIGHT_MCP_EXECUTABLE_PATH);
-  return { channel: channel ?? 'chrome', executablePath };
+export function isExtensionURL(endpoint: string | undefined): endpoint is string {
+  return !!endpoint?.startsWith('extension://');
+}
+
+// An extension URL such as extension://chrome as the CDP endpoint turns on the extension mode.
+function withExtensionURL(config: MergedConfig): MergedConfig {
+  return isExtensionURL(config.browser.cdpEndpoint) ? { ...config, extension: true } : config;
+}
+
+// The URL for connectOverCDP: extension://<channel>[/<profile directory>][?userDataDir=<path>&executablePath=<path>].
+// The options give the parts that the URL in the CDP endpoint does not have.
+export function resolveExtensionURL(config: FullConfig, cliOptions: CLIOptions): string {
+  const { channel } = resolveBrowserParam(cliOptions.browser ?? envToString(process.env.PLAYWRIGHT_MCP_BROWSER));
+  const url = new URL(isExtensionURL(config.browser.cdpEndpoint) ? config.browser.cdpEndpoint : `extension://${channel ?? 'chrome'}`);
+  const profileDirName = cliOptions.profileDirName ?? envToString(process.env.PLAYWRIGHT_MCP_PROFILE_DIR_NAME);
+  if (profileDirName && !url.pathname.replace(/^\//, ''))
+    url.pathname = `/${profileDirName}`;
+  const userDataDir = config.browser.userDataDir ?? process.env.PWTEST_EXTENSION_USER_DATA_DIR;
+  if (userDataDir && !url.searchParams.has('userDataDir'))
+    url.searchParams.set('userDataDir', userDataDir);
+  // The merged executablePath already applies cli > env > config file precedence and per-source path resolution.
+  const executablePath = config.browser.launchOptions.executablePath;
+  if (executablePath && !url.searchParams.has('executablePath'))
+    url.searchParams.set('executablePath', executablePath);
+  return url.toString();
 }
 
 async function validateBrowserConfig(browser: MergedConfig['browser']): Promise<FullConfig['browser']> {
@@ -210,11 +258,14 @@ async function validateBrowserConfig(browser: MergedConfig['browser']): Promise<
       browser.launchOptions.channel = 'chrome';
   }
 
-  if (browser.browserName === 'chromium' && browser.launchOptions.chromiumSandbox === undefined) {
-    if (process.platform === 'linux')
-      browser.launchOptions.chromiumSandbox = browser.launchOptions.channel !== 'chromium' && browser.launchOptions.channel !== 'chrome-for-testing';
-    else
+  if (browserName === 'chromium' && browser.launchOptions.chromiumSandbox === undefined) {
+    if (process.platform === 'linux') {
+      // Downloaded chromium builds (undefined channel, 'chromium', 'chrome-for-testing') lack the setuid sandbox helper on linux.
+      const { channel } = browser.launchOptions;
+      browser.launchOptions.chromiumSandbox = channel !== undefined && channel !== 'chromium' && channel !== 'chrome-for-testing';
+    } else {
       browser.launchOptions.chromiumSandbox = true;
+    }
   }
 
   if (browser.isolated && browser.userDataDir)
@@ -263,6 +314,10 @@ function resolveBrowserParam(browserOption: string | undefined): { browserName?:
       return { browserName: 'chromium', channel: 'chrome-for-testing' };
     case 'firefox':
       return { browserName: 'firefox' };
+    case 'moz-firefox':
+    case 'moz-firefox-beta':
+    case 'moz-firefox-nightly':
+      return { browserName: 'firefox', channel: browserOption };
     case 'webkit':
       return { browserName: 'webkit' };
     default:
@@ -285,14 +340,26 @@ function configFromCLIOptions(cliOptions: CLIOptions): Config & { configFile?: s
   if (cliOptions.sandbox !== undefined)
     launchOptions.chromiumSandbox = cliOptions.sandbox;
 
-  if (cliOptions.device && cliOptions.cdpEndpoint)
+  let device = cliOptions.device;
+  if (cliOptions.mobile) {
+    if (device)
+      throw new Error('Cannot use --mobile together with --device, pick one.');
+    if (browserName === 'firefox')
+      throw new Error('--mobile is not supported with the Firefox browser.');
+    device = browserName === 'webkit' ? 'iPhone 17' : 'Pixel 10';
+  }
+
+  if (device && cliOptions.cdpEndpoint)
     throw new Error('Device emulation is not supported with cdpEndpoint.');
 
+  if (device && !Object.prototype.hasOwnProperty.call(playwright.devices, device))
+    throw new Error(`Unknown device "${device}"`);
+
   // Context options
-  const contextOptions: playwrightTypes.BrowserContextOptions = cliOptions.device ? playwright.devices[cliOptions.device] : {};
+  const contextOptions: playwrightTypes.BrowserContextOptions = device ? { ...playwright.devices[device] } : {};
 
   if (cliOptions.proxyServer) {
-    const proxy: playwrightTypes.LaunchOptions['proxy'] = { server: cliOptions.proxyServer };
+    const proxy: playwrightTypes.LaunchOptions['proxy'] = proxySettingsFromString(cliOptions.proxyServer);
     if (cliOptions.proxyBypass)
       proxy.bypass = cliOptions.proxyBypass;
     // Set on both to ensure CLI takes precedence over any proxy set in the config file
@@ -332,8 +399,15 @@ function configFromCLIOptions(cliOptions: CLIOptions): Config & { configFile?: s
       initPage: cliOptions.initPage,
       initScript: cliOptions.initScript,
       remoteEndpoint: cliOptions.endpoint,
+      bind: cliOptions.bind,
     },
     extension: cliOptions.extension,
+    tabGroup: cliOptions.tabGroup === false ? false : undefined,
+    sessionName: cliOptions.sessionName,
+    resumeSession: cliOptions.resumeSession,
+    sessionColor: cliOptions.sessionColor,
+    background: cliOptions.background,
+    closeTabsOnDisconnect: cliOptions.closeTabsOnDisconnect,
     server: {
       port: cliOptions.port,
       host: cliOptions.host,
@@ -348,19 +422,35 @@ function configFromCLIOptions(cliOptions: CLIOptions): Config & { configFile?: s
       blockedOrigins: cliOptions.blockedOrigins,
     },
     allowUnrestrictedFileAccess: cliOptions.allowUnrestrictedFileAccess,
+    ignoreRoots: cliOptions.ignoreRoots,
     codegen: cliOptions.codegen,
     saveSession: cliOptions.saveSession,
     secrets: cliOptions.secrets,
+    redactUrlParams: cliOptions.redactUrlParams,
     sharedBrowserContext: cliOptions.sharedBrowserContext,
-    snapshot: cliOptions.snapshotMode ? { mode: cliOptions.snapshotMode } : undefined,
+    showSensitiveHeaders: cliOptions.showSensitiveHeaders,
+    snapshot: cliOptions.snapshotMode || cliOptions.snapshotBoxes !== undefined ? { mode: cliOptions.snapshotMode, boxes: cliOptions.snapshotBoxes } : undefined,
     outputDir: cliOptions.outputDir,
+    outputMaxSize: cliOptions.outputMaxSize,
     imageResponses: cliOptions.imageResponses,
+    filePaths: cliOptions.filePaths,
     testIdAttribute: cliOptions.testIdAttribute,
     timeouts: {
       action: cliOptions.timeoutAction,
+      idle: cliOptions.idleTimeout,
       navigation: cliOptions.timeoutNavigation,
+      settle: cliOptions.timeoutSettle,
     },
   };
+
+  // Note that cli args parser defaults to "true" when no option is passed, so only honor an explict "false".
+  if (cliOptions.webmcp === false)
+    config.webmcp = false;
+
+  // `remoteHeaders` is for back-compat, assign it here so it survives config merging.
+  if (cliOptions.remoteHeader)
+    // eslint-disable-next-line no-restricted-syntax
+    (config.browser as any).remoteHeaders = cliOptions.remoteHeader;
 
   return { ...config, configFile: cliOptions.config };
 }
@@ -371,6 +461,11 @@ export function configFromEnv(env?: NodeJS.ProcessEnv): Config & { configFile?: 
   options.allowedHosts = commaSeparatedList(e.PLAYWRIGHT_MCP_ALLOWED_HOSTS);
   options.allowedOrigins = semicolonSeparatedList(e.PLAYWRIGHT_MCP_ALLOWED_ORIGINS);
   options.allowUnrestrictedFileAccess = envToBoolean(e.PLAYWRIGHT_MCP_ALLOW_UNRESTRICTED_FILE_ACCESS);
+  options.background = envToBoolean(e.PLAYWRIGHT_MCP_BACKGROUND);
+  options.bind = envToBoolean(e.PLAYWRIGHT_MCP_BIND) ?? envToString(e.PLAYWRIGHT_MCP_BIND);
+  options.sessionName = envToString(e.PLAYWRIGHT_MCP_SESSION_NAME);
+  options.resumeSession = envToBoolean(e.PLAYWRIGHT_MCP_RESUME_SESSION);
+  options.sessionColor = envToString(e.PLAYWRIGHT_MCP_SESSION_COLOR);
   options.blockedOrigins = semicolonSeparatedList(e.PLAYWRIGHT_MCP_BLOCKED_ORIGINS);
   options.blockServiceWorkers = envToBoolean(e.PLAYWRIGHT_MCP_BLOCK_SERVICE_WORKERS);
   options.browser = envToString(e.PLAYWRIGHT_MCP_BROWSER);
@@ -378,16 +473,22 @@ export function configFromEnv(env?: NodeJS.ProcessEnv): Config & { configFile?: 
   options.cdpEndpoint = envToString(e.PLAYWRIGHT_MCP_CDP_ENDPOINT);
   options.cdpHeader = headerParser(envToString(e.PLAYWRIGHT_MCP_CDP_HEADERS));
   options.cdpTimeout = numberParser(e.PLAYWRIGHT_MCP_CDP_TIMEOUT);
+  options.closeTabsOnDisconnect = envToBoolean(e.PLAYWRIGHT_MCP_CLOSE_TABS_ON_DISCONNECT);
+  if (e.PLAYWRIGHT_MCP_CODEGEN)
+    options.codegen = enumParser<'typescript' | 'python' | 'java' | 'csharp' | 'none'>('--codegen', ['none', 'typescript', 'python', 'java', 'csharp'], e.PLAYWRIGHT_MCP_CODEGEN);
   options.config = envToString(e.PLAYWRIGHT_MCP_CONFIG);
   if (e.PLAYWRIGHT_MCP_CONSOLE_LEVEL)
     options.consoleLevel = enumParser<'error' | 'warning' | 'info' | 'debug'>('--console-level', ['error', 'warning', 'info', 'debug'], e.PLAYWRIGHT_MCP_CONSOLE_LEVEL);
   options.device = envToString(e.PLAYWRIGHT_MCP_DEVICE);
   options.executablePath = envToString(e.PLAYWRIGHT_MCP_EXECUTABLE_PATH);
   options.extension = envToBoolean(e.PLAYWRIGHT_MCP_EXTENSION);
+  if (e.PLAYWRIGHT_MCP_FILE_PATHS)
+    options.filePaths = enumParser<'relative' | 'absolute'>('--file-paths', ['relative', 'absolute'], e.PLAYWRIGHT_MCP_FILE_PATHS);
   options.grantPermissions = commaSeparatedList(e.PLAYWRIGHT_MCP_GRANT_PERMISSIONS);
   options.headless = envToBoolean(e.PLAYWRIGHT_MCP_HEADLESS);
   options.host = envToString(e.PLAYWRIGHT_MCP_HOST);
   options.ignoreHttpsErrors = envToBoolean(e.PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS);
+  options.ignoreRoots = envToBoolean(e.PLAYWRIGHT_MCP_IGNORE_ROOTS);
   const initPage = envToString(e.PLAYWRIGHT_MCP_INIT_PAGE);
   if (initPage)
     options.initPage = [initPage];
@@ -396,43 +497,85 @@ export function configFromEnv(env?: NodeJS.ProcessEnv): Config & { configFile?: 
     options.initScript = [initScript];
   options.isolated = envToBoolean(e.PLAYWRIGHT_MCP_ISOLATED);
   if (e.PLAYWRIGHT_MCP_IMAGE_RESPONSES)
-    options.imageResponses = enumParser<'allow' | 'omit'>('--image-responses', ['allow', 'omit'], e.PLAYWRIGHT_MCP_IMAGE_RESPONSES);
+    options.imageResponses = enumParser<'allow' | 'omit' | 'only'>('--image-responses', ['allow', 'omit', 'only'], e.PLAYWRIGHT_MCP_IMAGE_RESPONSES);
+  options.mobile = envToBoolean(e.PLAYWRIGHT_MCP_MOBILE);
   options.sandbox = envToBoolean(e.PLAYWRIGHT_MCP_SANDBOX);
   options.outputDir = envToString(e.PLAYWRIGHT_MCP_OUTPUT_DIR);
+  options.outputMaxSize = numberParser(e.PLAYWRIGHT_MCP_OUTPUT_MAX_SIZE);
   options.port = numberParser(e.PLAYWRIGHT_MCP_PORT);
   options.proxyBypass = envToString(e.PLAYWRIGHT_MCP_PROXY_BYPASS);
   options.proxyServer = envToString(e.PLAYWRIGHT_MCP_PROXY_SERVER);
+  options.redactUrlParams = commaSeparatedList(e.PLAYWRIGHT_MCP_REDACT_URL_PARAMS);
+  options.remoteHeader = headerParser(envToString(e.PLAYWRIGHT_MCP_REMOTE_HEADERS));
   options.secrets = dotenvFileLoader(e.PLAYWRIGHT_MCP_SECRETS_FILE);
+  options.showSensitiveHeaders = envToBoolean(e.PLAYWRIGHT_MCP_SHOW_SENSITIVE_HEADERS);
   options.storageState = envToString(e.PLAYWRIGHT_MCP_STORAGE_STATE);
   options.testIdAttribute = envToString(e.PLAYWRIGHT_MCP_TEST_ID_ATTRIBUTE);
   options.timeoutAction = numberParser(e.PLAYWRIGHT_MCP_TIMEOUT_ACTION);
+  options.idleTimeout = numberParser(e.PLAYWRIGHT_MCP_IDLE_TIMEOUT);
   options.timeoutNavigation = numberParser(e.PLAYWRIGHT_MCP_TIMEOUT_NAVIGATION);
+  options.timeoutSettle = numberParser(e.PLAYWRIGHT_MCP_TIMEOUT_SETTLE);
   options.userAgent = envToString(e.PLAYWRIGHT_MCP_USER_AGENT);
+  options.webmcp = envToBoolean(e.PLAYWRIGHT_MCP_WEBMCP);
   options.userDataDir = envToString(e.PLAYWRIGHT_MCP_USER_DATA_DIR);
   options.viewportSize = resolutionParser('--viewport-size', e.PLAYWRIGHT_MCP_VIEWPORT_SIZE);
-  return configFromCLIOptions(options);
+  const config = configFromCLIOptions(options);
+  const noTabGroup = envToBoolean(e.PLAYWRIGHT_MCP_NO_TAB_GROUP);
+  if (noTabGroup !== undefined)
+    config.tabGroup = !noTabGroup;
+  return config;
 }
 
 export async function loadConfig(configFile: string | undefined): Promise<Config> {
   if (!configFile)
     return {};
+  const config = await parseConfigFile(configFile);
+  // Relative paths are resolved against the directory of the file, or of its
+  // target when the file is a symlink.
+  const file = path.resolve(configFile);
+  const realFile = fs.lstatSync(file).isSymbolicLink() ? fs.realpathSync(file) : file;
+  return resolveConfigPaths(config, path.dirname(realFile));
+}
 
+async function parseConfigFile(configFile: string): Promise<Config> {
   if (configFile.endsWith('.ini'))
     return configFromIniFile(configFile);
 
+  const raw = await fs.promises.readFile(configFile, 'utf8');
+  const data = raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw;
   try {
-    const data = await fs.promises.readFile(configFile, 'utf8');
-    return JSON.parse(data.charCodeAt(0) === 0xFEFF ? data.slice(1) : data);
-  } catch {
+    return JSON.parse(data);
+  } catch (jsonError) {
+    // A JSON config is always an object, so JSON-looking input must surface its
+    // parse error rather than silently falling back to INI (and the default
+    // config). A leading `[` stays with INI — it is a `[section]` header there.
+    if (/^\s*\{/.test(data))
+      throw jsonError;
     return configFromIniFile(configFile);
   }
 }
 
-// initPage/initScript paths are resolved against a per-source base dir
+// File paths are resolved against a per-source base dir
 // (config-file dir for entries loaded from a --config file, cwd for entries
-// supplied via CLI flags or PLAYWRIGHT_MCP_INIT_* env vars) so they keep
+// supplied via CLI flags or PLAYWRIGHT_MCP_* env vars) so they keep
 // working when the CLI is invoked from a different cwd.
 function resolveConfigPaths(config: Config, baseDir: string): Config {
+  const resolve = <T extends object>(object: T | undefined, ...keys: (keyof T)[]) => {
+    for (const key of keys) {
+      const value = object?.[key];
+      if (value && typeof value === 'string')
+        object![key] = path.resolve(baseDir, value) as T[keyof T];
+    }
+  };
+  resolve(config, 'outputDir');
+  resolve(config.browser, 'userDataDir');
+  resolve(config.browser?.launchOptions, 'executablePath', 'tracesDir', 'downloadsPath', 'artifactsDir');
+  // An inline storage state object is kept as is.
+  resolve(config.browser?.contextOptions, 'storageState');
+  resolve(config.browser?.contextOptions?.recordHar, 'path');
+  resolve(config.browser?.contextOptions?.recordVideo, 'dir');
+  for (const certificate of config.browser?.contextOptions?.clientCertificates ?? [])
+    resolve(certificate, 'certPath', 'keyPath', 'pfxPath');
   if (config.browser?.initPage)
     config.browser.initPage = config.browser.initPage.map(p => path.resolve(baseDir, p));
   if (config.browser?.initScript)
@@ -462,7 +605,9 @@ function mergeConfig(base: MergedConfig, overrides: Config): MergedConfig {
     },
   };
 
-  if (browser.browserName !== 'chromium' && browser.launchOptions)
+  // Firefox supports the `moz-firefox*` channels via WebDriver BiDi, so keep
+  // those; otherwise channels are a Chromium-only concept and should be dropped.
+  if (browser.browserName !== 'chromium' && browser.launchOptions && !browser.launchOptions.channel?.startsWith('moz-'))
     delete browser.launchOptions.channel;
 
   return {

@@ -27,12 +27,16 @@ export class RunServer implements PlaywrightServer {
   private _process!: TestChildProcess;
   _wsEndpoint!: string;
 
-  async start(childProcess: CommonFixtures['childProcess'], options?: { mode?: 'extension' | 'default', env?: NodeJS.ProcessEnv, artifactsDir?: string }) {
+  async start(childProcess: CommonFixtures['childProcess'], options?: { mode?: 'extension' | 'default', env?: NodeJS.ProcessEnv, artifactsDir?: string, unsafe?: boolean, allowedHosts?: string[] }) {
     const command = ['node', path.join(__dirname, '..', '..', 'packages', 'playwright-core', 'cli.js'), 'run-server'];
     if (options?.mode === 'extension')
       command.push('--mode=extension');
     if (options?.artifactsDir)
       command.push(`--artifacts-dir=${options.artifactsDir}`);
+    if (options?.unsafe)
+      command.push('--unsafe');
+    if (options?.allowedHosts)
+      command.push(`--allowed-hosts=${options.allowedHosts.join(',')}`);
     this._process = childProcess({
       command,
       env: { NODE_OPTIONS: process.env.NODE_OPTIONS, ...options?.env },
@@ -69,6 +73,9 @@ export type RemoteServerOptions = {
   startStopAndRunHttp?: boolean;
   sharedBrowser?: boolean;
   artifactsDir?: string;
+  // Only supported by the 'run-server' kind.
+  unsafe?: boolean;
+  env?: NodeJS.ProcessEnv;
 };
 
 export class RemoteServer implements PlaywrightServer {
@@ -99,15 +106,16 @@ export class RemoteServer implements PlaywrightServer {
       (launchOptions as any)._sharedBrowser = true;
     if (remoteServerOptions.artifactsDir)
       launchOptions.artifactsDir = remoteServerOptions.artifactsDir;
+    const { env, ...implOptions } = remoteServerOptions;
     const options = {
       browserTypeName: browserType.name(),
       channel,
       launchOptions,
-      ...remoteServerOptions,
+      ...implOptions,
     };
     this._process = childProcess({
       command: ['node', path.join(__dirname, 'remote-server-impl.js'), JSON.stringify(options)],
-      env: { NODE_OPTIONS: process.env.NODE_OPTIONS },
+      env: { NODE_OPTIONS: process.env.NODE_OPTIONS, ...env },
     });
 
     let index = 0;
@@ -165,7 +173,12 @@ export class RemoteServer implements PlaywrightServer {
       await this._browser.close();
       this._browser = undefined;
     }
-    await this._process.kill('SIGINT');
-    await this.childExitCode();
+    void this._process.kill('SIGINT');
+    const killTimer = setTimeout(() => void this._process.kill('SIGINT'), 30000);
+    try {
+      await this.childExitCode();
+    } finally {
+      clearTimeout(killTimer);
+    }
   }
 }

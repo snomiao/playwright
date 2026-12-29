@@ -18,20 +18,19 @@ import { resolveSmartModifierString } from '../input';
 import { getBidiKeyValue } from './third_party/bidiKeyboard';
 import * as bidi from './third_party/bidiProtocol';
 
+import type { Frame } from '../frames';
 import type * as input from '../input';
 import type * as types from '../types';
 import type { BidiSession } from './bidiConnection';
+import type { BidiPage } from './bidiPage';
 import type { Progress } from '../progress';
+import type { FrameExecutionContext } from '../dom';
 
 export class RawKeyboardImpl implements input.RawKeyboard {
-  private _session: BidiSession;
+  private _page: BidiPage;
 
-  constructor(session: BidiSession) {
-    this._session = session;
-  }
-
-  setSession(session: BidiSession) {
-    this._session = session;
+  constructor(page: BidiPage) {
+    this._page = page;
   }
 
   async keydown(progress: Progress, modifiers: Set<types.KeyboardModifier>, keyName: string, description: input.KeyDescription, autoRepeat: boolean): Promise<void> {
@@ -49,18 +48,28 @@ export class RawKeyboardImpl implements input.RawKeyboard {
   }
 
   async sendText(progress: Progress, text: string): Promise<void> {
-    const actions: bidi.Input.KeySourceAction[] = [];
-    for (const char of text) {
-      const value = getBidiKeyValue(char);
-      actions.push({ type: 'keyDown', value });
-      actions.push({ type: 'keyUp', value });
+    let frame: Frame | null = this._page._page.mainFrame();
+    while (frame) {
+      const context: FrameExecutionContext = await progress.race(frame.mainContext());
+      const handle = await progress.race(context.evaluateHandle((text: string) => (window as any).__pw_bidiInsertText(text), text));
+      // insertText returns the focused frame element when the focus lives inside a nested frame,
+      // otherwise the text was inserted (if possible) and we are done.
+      const element = handle.asElement();
+      if (!element) {
+        handle.dispose();
+        return;
+      }
+      try {
+        frame = await element.contentFrame(progress);
+      } finally {
+        element.dispose();
+      }
     }
-    await this._performActions(progress, actions);
   }
 
   private async _performActions(progress: Progress, actions: bidi.Input.KeySourceAction[]) {
-    await progress.race(this._session.send('input.performActions', {
-      context: this._session.sessionId,
+    await progress.race(this._page._session.send('input.performActions', {
+      context: this._page._session.sessionId,
       actions: [
         {
           type: 'key',
@@ -89,6 +98,23 @@ export class RawMouseImpl implements input.RawMouse {
 
   async up(progress: Progress, x: number, y: number, button: types.MouseButton, buttons: Set<types.MouseButton>, modifiers: Set<types.KeyboardModifier>, clickCount: number): Promise<void> {
     await this._performActions(progress, [{ type: 'pointerUp', button: toBidiButton(button) }]);
+  }
+
+  async click(progress: Progress, x: number, y: number, options: input.RawClickOptions, buttons: Set<types.MouseButton>, modifiers: Set<types.KeyboardModifier>): Promise<void> {
+    const { fromX, fromY, steps, delay, clickCount } = options;
+    const button = toBidiButton(options.button);
+    const actions: bidi.Input.PointerSourceAction[] = [];
+    for (let i = 1; i <= steps; i++)
+      actions.push({ type: 'pointerMove', x: fromX + (x - fromX) * (i / steps), y: fromY + (y - fromY) * (i / steps) });
+    for (let cc = 1; cc <= clickCount; ++cc) {
+      actions.push({ type: 'pointerDown', button });
+      if (delay)
+        actions.push({ type: 'pause', duration: delay });
+      actions.push({ type: 'pointerUp', button });
+      if (delay && cc < clickCount)
+        actions.push({ type: 'pause', duration: delay });
+    }
+    await this._performActions(progress, actions);
   }
 
   async wheel(progress: Progress, x: number, y: number, buttons: Set<types.MouseButton>, modifiers: Set<types.KeyboardModifier>, deltaX: number, deltaY: number): Promise<void> {

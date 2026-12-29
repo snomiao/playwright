@@ -74,6 +74,7 @@ export class PageHandler {
 
     this._pageTarget = target;
     this._pageNetwork = PageNetwork.forPageTarget(target);
+    this._pendingClose = Promise.resolve();
 
     const emitProtocolEvent = eventName => {
       return (...args) => this._session.emitEvent(eventName, ...args);
@@ -91,12 +92,14 @@ export class PageHandler {
     // We'd like to avoid reporting meaningful events before the `Page.ready` since they are likely
     // to be ignored by the protocol clients.
     this._isPageReady = false;
+    this._isContentPageReady = false;
 
     this._pageEventSink = {};
     helper.decorateAsEventEmitter(this._pageEventSink);
 
     this._pendingEventWatchers = new Set();
     this._eventListeners = [
+      helper.on(this._pageTarget, PageTarget.Events.WindowMaximized, this._maybeReportPageReady.bind(this)),
       helper.on(this._pageTarget, PageTarget.Events.DialogOpened, this._onDialogOpened.bind(this)),
       helper.on(this._pageTarget, PageTarget.Events.DialogClosed, this._onDialogClosed.bind(this)),
       helper.on(this._pageTarget, PageTarget.Events.Crashed, () => {
@@ -115,7 +118,6 @@ export class PageHandler {
         pageFrameAttached: this._onFrameAttached.bind(this),
         pageFrameDetached: emitProtocolEvent('Page.frameDetached'),
         pageLinkClicked: emitProtocolEvent('Page.linkClicked'),
-        pageWillOpenNewWindowAsynchronously: emitProtocolEvent('Page.willOpenNewWindowAsynchronously'),
         pageNavigationAborted: emitProtocolEvent('Page.navigationAborted'),
         pageNavigationCommitted: emitProtocolEvent('Page.navigationCommitted'),
         pageNavigationStarted: emitProtocolEvent('Page.navigationStarted'),
@@ -160,6 +162,13 @@ export class PageHandler {
   }
 
   _onPageReady(event) {
+    this._isContentPageReady = true;
+    this._maybeReportPageReady();
+  }
+
+  _maybeReportPageReady() {
+    if (!this._isContentPageReady || this._isPageReady || this._pageTarget.waitingForWindowMaximized())
+      return;
     this._isPageReady = true;
     this._session.emitEvent('Page.ready');
     for (const dialog of this._pageTarget.dialogs())
@@ -221,14 +230,20 @@ export class PageHandler {
   }
 
   async ['Page.close']({runBeforeUnload}) {
+    let resolve;
+    this._pendingClose = new Promise(f => resolve = f);
     // Postpone target close to deliver response in session.
     Services.tm.dispatchToMainThread(() => {
-      this._pageTarget.close(runBeforeUnload);
+      try {
+        this._pageTarget.close(runBeforeUnload);
+      } finally {
+        resolve();
+      }
     });
   }
 
-  async ['Page.setViewportSize']({viewportSize}) {
-    await this._pageTarget.setViewportSize(viewportSize === null ? undefined : viewportSize);
+  async ['Page.setViewportSize']({viewportSize, deviceScaleFactor, screenSize, isMobile}) {
+    await this._pageTarget.setViewportSize(viewportSize === null ? undefined : viewportSize, deviceScaleFactor, screenSize, isMobile);
   }
 
   async ['Page.setZoom']({zoom}) {
@@ -266,9 +281,9 @@ export class PageHandler {
     this._pageNetwork.setExtraHTTPHeaders(headers);
   }
 
-  async ['Network.setRequestInterception']({enabled}) {
+  async ['Network.setRequestInterception']({enabled, bypassServiceWorker}) {
     if (enabled)
-      this._pageNetwork.enableRequestInterception();
+      this._pageNetwork.enableRequestInterception(bypassServiceWorker);
     else
       this._pageNetwork.disableRequestInterception();
   }
@@ -313,7 +328,7 @@ export class PageHandler {
     return await this._contentPage.send('adoptNode', options);
   }
 
-  async ['Page.screenshot']({ mimeType, clip, omitDeviceScaleFactor, quality = 80}) {
+  async ['Page.screenshot']({ mimeType, clip, omitDeviceScaleFactor, quality }) {
     const rect = new DOMRect(clip.x, clip.y, clip.width, clip.height);
 
     const browsingContext = this._pageTarget.linkedBrowser().browsingContext;
@@ -349,7 +364,7 @@ export class PageHandler {
       }
     }
 
-    const win = browsingContext.topChromeWindow.ownerGlobal;
+    const win = browsingContext.topChromeWindow;
     const canvas = win.document.createElementNS('http://www.w3.org/1999/xhtml', 'canvas');
     canvas.width = canvasWidth;
     canvas.height = canvasHeight;
@@ -357,7 +372,8 @@ export class PageHandler {
     ctx.drawImage(snapshot, 0, 0);
     snapshot.close();
 
-    if (mimeType === 'image/jpeg') {
+    if (mimeType === 'image/jpeg' || mimeType === 'image/webp') {
+      quality ??= mimeType === 'image/webp' ? 100 : 80;
       if (quality < 0 || quality > 100)
         throw new Error('Quality must be an integer value between 0 and 100; received ' + quality);
       quality /= 100;
@@ -462,6 +478,7 @@ export class PageHandler {
           type: 'dragover',
           x: this._lastMousePosition.x,
           y: this._lastMousePosition.y,
+          identifier: this._pageTarget._mousePointerId,
           modifiers: 0
         });
         await this._contentPage.send('dispatchDragEvent', {type: 'dragend'});
@@ -498,7 +515,7 @@ export class PageHandler {
           x + boundingBox.left,
           y + boundingBox.top,
           {
-            identifier: win.windowUtils.DEFAULT_MOUSE_POINTER_ID,
+            identifier: this._pageTarget._mousePointerId,
             button,
             buttons,
             clickCount,
@@ -537,7 +554,7 @@ export class PageHandler {
           0 /* x */,
           0 /* y */,
           {
-            identifier: win.windowUtils.DEFAULT_MOUSE_POINTER_ID,
+            identifier: this._pageTarget._mousePointerId,
             button,
             clickCount,
             modifiers,
@@ -566,7 +583,7 @@ export class PageHandler {
         this._lastMousePosition = { x, y };
         if (this._isDragging) {
           const watcher = new EventWatcher(this._pageEventSink, ['dragover'], this._pendingEventWatchers);
-          await this._contentPage.send('dispatchDragEvent', {type:'dragover', x, y, modifiers});
+          await this._contentPage.send('dispatchDragEvent', {type:'dragover', x, y, modifiers, identifier: this._pageTarget._mousePointerId});
           await watcher.ensureEventsAndDispose(['dragover']);
           return;
         }
@@ -590,8 +607,8 @@ export class PageHandler {
       if (type === 'mouseup') {
         if (this._isDragging) {
           const watcher = new EventWatcher(this._pageEventSink, ['dragover'], this._pendingEventWatchers);
-          await this._contentPage.send('dispatchDragEvent', {type: 'dragover', x, y, modifiers});
-          await this._contentPage.send('dispatchDragEvent', {type: 'drop', x, y, modifiers});
+          await this._contentPage.send('dispatchDragEvent', {type: 'dragover', x, y, modifiers, identifier: this._pageTarget._mousePointerId});
+          await this._contentPage.send('dispatchDragEvent', {type: 'drop', x, y, modifiers, identifier: this._pageTarget._mousePointerId});
           await this._contentPage.send('dispatchDragEvent', {type: 'dragend', x, y, modifiers});
           // NOTE:
           // - 'drop' event might not be dispatched at all, depending on dropAction.
@@ -655,6 +672,8 @@ export class PageHandler {
       dialog.accept(promptText);
     else
       dialog.dismiss();
+    // permitUnload spins a nested event loop; closing its dialog does not finish removeTab.
+    await this._pendingClose;
   }
 
   async ['Page.setInterceptFileChooserDialog']({ enabled }) {

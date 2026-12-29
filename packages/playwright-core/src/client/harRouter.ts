@@ -14,13 +14,27 @@
  * limitations under the License.
  */
 
+import path from 'path';
+
+import { debugLogger } from '@utils/debugLogger';
+import { kNoTimeout } from './timeoutSettings';
+
 import type { BrowserContext } from './browserContext';
 import type { LocalUtils } from './localUtils';
-import type { Route } from './network';
+import type { Route, RouteHandlerCallback } from './network';
 import type { Page } from './page';
+import type { Tracing } from './tracing';
 import type { URLMatch } from '@isomorphic/urlMatch';
 
 type HarNotFoundAction = 'abort' | 'fallback';
+
+export async function createHarUpdateHandler(tracing: Tracing, har: string, page: Page | null, options: { url?: string | RegExp, updateContent?: 'attach' | 'embed', updateMode?: 'minimal' | 'full' }): Promise<RouteHandlerCallback> {
+  const harId = await tracing._recordIntoHAR(har, page, { ...options, recordOnRoute: true });
+  return async route => {
+    await tracing._channel.harRecordRequest({ harId, request: route.request()._channel }, kNoTimeout).catch(() => {});
+    await route.fallback();
+  };
+}
 
 export class HarRouter {
   private _localUtils: LocalUtils;
@@ -29,7 +43,7 @@ export class HarRouter {
   private _options: { urlMatch?: URLMatch; baseURL?: string; };
 
   static async create(localUtils: LocalUtils, file: string, notFoundAction: HarNotFoundAction, options: { urlMatch?: URLMatch }): Promise<HarRouter> {
-    const { harId, error } = await localUtils.harOpen({ file });
+    const { harId, error } = await localUtils.harOpen({ file: path.resolve(file) });
     if (error)
       throw new Error(error);
     return new HarRouter(localUtils, harId!, notFoundAction, options);
@@ -55,7 +69,7 @@ export class HarRouter {
     });
 
     if (response.action === 'redirect') {
-      route._platform.log('api', `HAR: ${route.request().url()} redirected to ${response.redirectURL}`);
+      debugLogger.log('api', `HAR: ${route.request().url()} redirected to ${response.redirectURL}`);
       await route._redirectNavigationRequest(response.redirectURL!);
       return;
     }
@@ -96,7 +110,7 @@ export class HarRouter {
     }
 
     if (response.action === 'error')
-      route._platform.log('api', 'HAR: ' + response.message!);
+      debugLogger.log('api', 'HAR: ' + response.message!);
     // Report the error, but fall through to the default handler.
 
     if (this._notFoundAction === 'abort') {

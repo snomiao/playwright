@@ -27,7 +27,7 @@ import type { ConnectionTransport, ProtocolRequest, ProtocolResponse } from '../
 import type { Protocol } from './protocol';
 import type { RecentLogsCollector } from '@utils/debugLogger';
 import type { ProtocolLogger } from '../types';
-import type { Progress } from '@protocol/progress';
+import type { Progress } from '../progress';
 
 
 export const ConnectionEvents = {
@@ -89,8 +89,9 @@ export class CRConnection extends SdkObject {
     this._transport.onmessage = undefined;
     this._transport.onclose = undefined;
     this._browserDisconnectedLogs = helper.formatBrowserLogs(this._browserLogsCollector.recentLogs(), reason);
-    this.rootSession.dispose();
-    Promise.resolve().then(() => this.emit(ConnectionEvents.Disconnected));
+    for (const session of [...this._sessions.values()])
+      session.dispose();
+    void Promise.resolve().then(() => this.emit(ConnectionEvents.Disconnected));
   }
 
   close() {
@@ -126,12 +127,20 @@ export class CRSession extends SdkObject<Protocol.EventMap & ConnectionEventMap>
 
   _markAsCrashed() {
     this._crashed = true;
+    this._rejectPendingCallbacks(`Page crashed.`);
   }
 
   createChildSession(sessionId: string, eventListener?: SessionEventListener): CRSession {
     const session = new CRSession(this._connection, this, sessionId, eventListener);
     this._connection._sessions.set(sessionId, session);
     return session;
+  }
+
+  disposeChildSession(sessionId: string) {
+    const session = this._connection._sessions.get(sessionId);
+    if (session && session._parentSession !== this)
+      debugLogger.log('error', `Session ${sessionId} should be a child of ${this._sessionId}, but it has ${session._parentSession?._sessionId} as a parent`);
+    session?.dispose();
   }
 
   async send<T extends keyof Protocol.CommandParameters>(
@@ -162,9 +171,11 @@ export class CRSession extends SdkObject<Protocol.EventMap & ConnectionEventMap>
       }
     } else if (object.id && object.error?.code === -32001) {
       // Message to a closed session, just ignore it.
+    } else if (object.id && this._crashed) {
+      // _markAsCrashed() has already rejected all pending calls, nothing to do here.
     } else {
       assert(!object.id, object?.error?.message || undefined);
-      Promise.resolve().then(() => {
+      void Promise.resolve().then(() => {
         if (this._eventListener)
           this._eventListener(object.method!, object.params);
         (this.emit as any)(object.method as any, object.params);
@@ -179,16 +190,24 @@ export class CRSession extends SdkObject<Protocol.EventMap & ConnectionEventMap>
       throw new Error('Root session cannot be closed');
     // Ideally, detaching should resume any target, but there is a bug in the backend,
     // so we must Runtime.runIfWaitingForDebugger first.
+    // See https://issues.chromium.org/issues/578112291.
     await this._sendMayFail('Runtime.runIfWaitingForDebugger');
     await this._parentSession.send('Target.detachFromTarget', { sessionId: this._sessionId });
     this.dispose();
   }
 
   dispose() {
+    if (this._closed)
+      return;
     this._closed = true;
     this._connection._sessions.delete(this._sessionId);
+    this._rejectPendingCallbacks(`Internal server error, session closed.`);
+    this.emit(ConnectionEvents.Disconnected);
+  }
+
+  private _rejectPendingCallbacks(message: string) {
     for (const callback of this._callbacks.values()) {
-      callback.error.setMessage(`Internal server error, session closed.`);
+      callback.error.setMessage(message);
       callback.error.type = this._crashed ? 'crashed' : 'closed';
       callback.error.logs = this._connection._browserDisconnectedLogs;
       callback.reject(callback.error);
@@ -205,14 +224,18 @@ export class CDPSession extends SdkObject {
 
   private _session: CRSession;
   private _listeners: RegisteredListener[] = [];
+  private _closed = false;
 
   constructor(parentSession: CRSession, sessionId: string) {
     super(parentSession, 'cdp-session');
     this._session = parentSession.createChildSession(sessionId, (method, params) => this.emit(CDPSession.Events.Event, { method, params }));
-    this._listeners = [eventsHelper.addEventListener(parentSession, 'Target.detachedFromTarget', (event: Protocol.Target.detachedFromTargetPayload) => {
-      if (event.sessionId === sessionId)
-        this._onClose();
-    })];
+    this._listeners = [
+      eventsHelper.addEventListener(parentSession, 'Target.detachedFromTarget', (event: Protocol.Target.detachedFromTargetPayload) => {
+        if (event.sessionId === sessionId)
+          this._onClose();
+      }),
+      eventsHelper.addEventListener(this._session, ConnectionEvents.Disconnected, () => this._onClose()),
+    ];
   }
 
   async send(progress: Progress, method: string, params?: any) {
@@ -233,6 +256,9 @@ export class CDPSession extends SdkObject {
   }
 
   private _onClose() {
+    if (this._closed)
+      return;
+    this._closed = true;
     eventsHelper.removeEventListeners(this._listeners);
     this._session.dispose();
     this.emit(CDPSession.Events.Closed);

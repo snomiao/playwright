@@ -17,7 +17,7 @@
 
 import fs from 'fs';
 
-import { splitErrorMessage } from '@isomorphic/stackTrace';
+import { splitErrorMessage } from '@utils/stackTrace';
 import { mkdirIfNeeded } from '@utils/fileUtils';
 
 import type { CRSession } from './crConnection';
@@ -31,7 +31,8 @@ export function getExceptionMessage(exceptionDetails: Protocol.Runtime.Exception
   let message = exceptionDetails.text;
   if (exceptionDetails.stackTrace) {
     for (const callframe of exceptionDetails.stackTrace.callFrames) {
-      const location = callframe.url + ':' + callframe.lineNumber + ':' + callframe.columnNumber;
+      // CDP call frames are zero-based, while V8 stack traces are one-based.
+      const location = callframe.url + ':' + (callframe.lineNumber + 1) + ':' + (callframe.columnNumber + 1);
       const functionName = callframe.functionName || '<anonymous>';
       message += `\n    at ${functionName} (${location})`;
     }
@@ -47,13 +48,16 @@ export async function saveProtocolStream(client: CRSession, handle: string, path
   let eof = false;
   await mkdirIfNeeded(path);
   const fd = await fs.promises.open(path, 'w');
-  while (!eof) {
-    const response = await client.send('IO.read', { handle });
-    eof = response.eof;
-    const buf = Buffer.from(response.data, response.base64Encoded ? 'base64' : undefined);
-    await fd.write(buf);
+  try {
+    while (!eof) {
+      const response = await client.send('IO.read', { handle });
+      eof = response.eof;
+      const buf = Buffer.from(response.data, response.base64Encoded ? 'base64' : undefined);
+      await fd.write(buf);
+    }
+  } finally {
+    await fd.close().catch(() => {});
   }
-  await fd.close();
   await client.send('IO.close', { handle });
 }
 

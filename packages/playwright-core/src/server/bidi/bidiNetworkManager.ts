@@ -15,6 +15,7 @@
  */
 
 import { eventsHelper } from '@utils/eventsHelper';
+import { findMatchingHttpCredentials } from '../browserContext';
 import { parseRawCookie } from '../cookieStore';
 import * as network from '../network';
 import * as bidi from './third_party/bidiProtocol';
@@ -23,6 +24,7 @@ import type { RegisteredListener } from '@utils/eventsHelper';
 import type * as frames from '../frames';
 import type { Page } from '../page';
 import type * as types from '../types';
+import type { HttpCredentials } from '@protocol/structs';
 import type { BidiSession } from './bidiConnection';
 import type { BidiPage } from './bidiPage';
 
@@ -35,7 +37,8 @@ export class BidiNetworkManager {
   private readonly _eventListeners: RegisteredListener[];
   private _userRequestInterceptionEnabled: boolean = false;
   private _protocolRequestInterceptionEnabled: boolean = false;
-  private _credentials: types.Credentials | undefined;
+  private _credentials: HttpCredentials[] | undefined;
+  private _proxyCredentials: HttpCredentials | undefined;
   private _attemptedAuthentications = new Set<string>();
   private _intercepId: bidi.Network.Intercept | undefined;
 
@@ -82,7 +85,7 @@ export class BidiNetworkManager {
           ];
           if (requestHeaders['access-control-request-headers'])
             responseHeaders.push({ name: 'Access-Control-Allow-Headers', value: requestHeaders['access-control-request-headers'] });
-          this._session.sendMayFail('network.provideResponse', {
+          void this._session.sendMayFail('network.provideResponse', {
             request: param.request.request,
             statusCode: 204,
             headers: toBidiHeaders(responseHeaders),
@@ -108,7 +111,7 @@ export class BidiNetworkManager {
           params = toBidiRequestHeaders(headersOverride);
         }
 
-        this._session.sendMayFail('network.continueRequest', {
+        void this._session.sendMayFail('network.continueRequest', {
           request: param.request.request,
           ...params,
         });
@@ -196,17 +199,23 @@ export class BidiNetworkManager {
   }
 
   private _onAuthRequired(params: bidi.Network.AuthRequiredParameters) {
-    const isBasic = params.response.authChallenges?.some(challenge => challenge.scheme.startsWith('Basic'));
-    const credentials = this._page.browserContext._options.httpCredentials;
-    if (isBasic && credentials && (!credentials.origin || (new URL(params.request.url).origin).toLowerCase() === credentials.origin.toLowerCase())) {
-      if (this._attemptedAuthentications.has(params.request.request)) {
-        this._session.sendMayFail('network.continueWithAuth', {
+    // Don't look at params.response.authChallenges: Chromium does not report them.
+    // Proxy credentials only answer the proxy's challenge, never the website's.
+    // Chromium does not report the status either, so the challenge may come from the proxy or the website.
+    const siteCredentials = findMatchingHttpCredentials(this._credentials, params.request.url);
+    const status = params.response.status;
+    const isProxy = status === 407 || (status !== 401 && !siteCredentials);
+    const credentials = isProxy ? this._proxyCredentials : siteCredentials;
+    const attemptKey = authAttemptKey(params.request.request, isProxy);
+    if (credentials) {
+      if (this._attemptedAuthentications.has(attemptKey)) {
+        void this._session.sendMayFail('network.continueWithAuth', {
           request: params.request.request,
           action: 'cancel',
         });
       } else {
-        this._attemptedAuthentications.add(params.request.request);
-        this._session.sendMayFail('network.continueWithAuth', {
+        this._attemptedAuthentications.add(attemptKey);
+        void this._session.sendMayFail('network.continueWithAuth', {
           request: params.request.request,
           action: 'provideCredentials',
           credentials: {
@@ -217,7 +226,7 @@ export class BidiNetworkManager {
         });
       }
     } else {
-      this._session.sendMayFail('network.continueWithAuth', {
+      void this._session.sendMayFail('network.continueWithAuth', {
         request: params.request.request,
         action: 'cancel',
       });
@@ -226,7 +235,8 @@ export class BidiNetworkManager {
 
   _deleteRequest(requestId: string) {
     this._requests.delete(requestId);
-    this._attemptedAuthentications.delete(requestId);
+    this._attemptedAuthentications.delete(authAttemptKey(requestId, true));
+    this._attemptedAuthentications.delete(authAttemptKey(requestId, false));
   }
 
   async setRequestInterception(value: boolean) {
@@ -234,13 +244,14 @@ export class BidiNetworkManager {
     await this._updateProtocolRequestInterception();
   }
 
-  async setCredentials(credentials: types.Credentials | undefined) {
+  async setCredentials(credentials: HttpCredentials[] | undefined, proxyCredentials: HttpCredentials | undefined) {
     this._credentials = credentials;
+    this._proxyCredentials = proxyCredentials;
     await this._updateProtocolRequestInterception();
   }
 
   async _updateProtocolRequestInterception(initial?: boolean) {
-    const enabled = this._userRequestInterceptionEnabled || !!this._credentials;
+    const enabled = this._userRequestInterceptionEnabled || !!this._credentials?.length || !!this._proxyCredentials;
     if (enabled === this._protocolRequestInterceptionEnabled)
       return;
     this._protocolRequestInterceptionEnabled = enabled;
@@ -287,7 +298,7 @@ class BidiRequest {
     const postDataBuffer = null;
     this.request = new network.Request(frame._page.browserContext, frame, null, redirectedFrom ? redirectedFrom.request : null, payload.navigation ?? undefined,
         payload.request.url, resourceTypeFromBidi(payload.request.destination, payload.request.initiatorType, payload.initiator?.type), payload.request.method,
-        postDataBuffer, headersOverride || fromBidiHeaders(payload.request.headers));
+        postDataBuffer, headersOverride || fromBidiHeaders(payload.request.headers), payload.timestamp);
     // "raw" headers are the same as "provisional" headers in Bidi.
     this.request.setRawRequestHeaders(null);
     this.request._setBodySize(payload.request.bodySize || 0);
@@ -328,12 +339,12 @@ class BidiRouteImpl implements network.RouteDelegate {
         return header;
       });
     }
-    this._alreadyContinuedHeaders = headers;
+    this._alreadyContinuedHeaders = overrides.headers ? headers : undefined;
     await this._session.sendMayFail('network.continueRequest', {
       request: this._requestId,
       url: overrides.url,
       method: overrides.method,
-      ...toBidiRequestHeaders(this._alreadyContinuedHeaders),
+      ...toBidiRequestHeaders(headers),
       body: overrides.postData ? { type: 'base64', value: Buffer.from(overrides.postData).toString('base64') } : undefined,
     });
   }
@@ -391,7 +402,7 @@ export function bidiBytesValueToString(value: bidi.Network.BytesValue): string {
   if (value.type === 'string')
     return value.value;
   if (value.type === 'base64')
-    return Buffer.from(value.type, 'base64').toString('binary');
+    return Buffer.from(value.value, 'base64').toString('binary');
   return 'unknown value type: ' + (value as any).type;
 
 }
@@ -434,4 +445,8 @@ function resourceTypeFromBidi(requestDestination: string, requestInitiatorType: 
       }
     default: return 'other';
   }
+}
+
+function authAttemptKey(requestId: string, isProxy: boolean) {
+  return `${requestId}:${isProxy ? 'proxy' : 'server'}`;
 }

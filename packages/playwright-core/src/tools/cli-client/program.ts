@@ -14,20 +14,19 @@
  * limitations under the License.
  */
 
-/* eslint-disable no-restricted-properties */
-
-import { execSync, spawn } from 'child_process';
+import { execFileSync, execSync, spawn } from 'child_process';
 
 import crypto from 'crypto';
 import os from 'os';
 import path from 'path';
 
-import { isKnownChannel, listChannelSessions } from './channelSessions';
+import { attachTargetChannel, listChannelSessions } from './channelSessions';
 import { JsonOutput, TextOutput } from './output';
 import { clientKey, createClientInfo, explicitSessionName, Registry, resolveSessionName } from './registry';
 import { Session } from './session';
 import { libPath } from '../../package';
 import { minimist } from './minimist';
+import { processExit } from '../../bootstrap';
 
 import type { ListData, ListedBrowser, Output } from './output';
 import type { ClientInfo, SessionFile } from './registry';
@@ -46,12 +45,17 @@ type AttachOptions = {
   cdp?: string;
   endpoint?: string;
   extension?: boolean | string;
+  'profile-dir-name'?: string;
+  'session-color'?: string;
+  'tab-group'?: boolean;
 };
 
 type OpenOptions = {
   browser?: string;
   config?: string;
+  device?: string;
   headed?: boolean;
+  mobile?: boolean;
   persistent?: boolean;
   profile?: string;
 };
@@ -62,8 +66,9 @@ const globalOptions: (keyof (GlobalOptions & OpenOptions & AttachOptions))[] = [
   'session',
 ];
 
-const booleanOptions: (keyof (GlobalOptions & OpenOptions & AttachOptions & { all?: boolean }))[] = [
+const booleanOptions: (keyof (GlobalOptions & OpenOptions & AttachOptions & { all?: boolean, g?: boolean }))[] = [
   'all',
+  'g',
   'help',
   'json',
   'raw',
@@ -73,18 +78,23 @@ const booleanOptions: (keyof (GlobalOptions & OpenOptions & AttachOptions & { al
 type Help = {
   global: string,
   booleanOptions: string[],
-  commands: Record<string, { args: string[], flags: Record<string, 'boolean' | 'string'>, help: string, raw?: boolean }>,
+  commands: Record<string, { args: string[], variadicArg?: boolean, flags: Record<string, 'boolean' | 'string'>, help: string, raw?: boolean }>,
 };
 
 const loadHelp = (): Help => require(libPath('tools', 'cli-client', 'help.json'));
 
-function parseArgs(argv: string[], help: Help): MinimistArgs {
+export function parseArgs(argv: string[], help = loadHelp()): MinimistArgs {
   const boolean = [...help.booleanOptions, ...booleanOptions];
   const args: MinimistArgs = minimist(argv, { boolean, string: ['_'] });
   // Normalize -s alias to --session
   if (args.s) {
     args.session = args.s;
     delete args.s;
+  }
+  // Normalize -g alias to --global
+  if (args.g) {
+    args.global = true;
+    delete args.g;
   }
   return args;
 }
@@ -103,7 +113,7 @@ export function sessionRequest(argv: string[]): { session: string | undefined, a
   const command = Object.hasOwn(help.commands, args._[0]) ? help.commands[args._[0]] : undefined;
   if (!command || clientCommands.has(args._[0]) || args.help || args.h || args.version || args.v)
     return undefined;
-  if (unknownFlags(args, command).length || args._.length - 1 > command.args.length)
+  if (unknownFlags(args, command).length || hasTooManyArguments(args, command))
     return undefined;
   const request = { session: args.session as string | undefined, raw: !!args.raw || !!command.raw, json: !!args.json };
   for (const globalOption of globalOptions)
@@ -111,17 +121,18 @@ export function sessionRequest(argv: string[]): { session: string | undefined, a
   return { ...request, args };
 }
 
-export async function program(options?: { embedderVersion?: string}) {
+export async function program(options?: { args?: MinimistArgs, embedderVersion?: string }) {
   const clientInfo = createClientInfo();
   const help = loadHelp();
-  const args = parseArgs(process.argv.slice(2), help);
+  const args = options?.args ?? parseArgs(process.argv.slice(2), help);
 
   const output: Output = args.json ? new JsonOutput() : new TextOutput();
   const commandName = args._?.[0];
 
   if (args.version || args.v) {
     output.version(options?.embedderVersion ?? clientInfo.version);
-    process.exit(0);
+    // eslint-disable-next-line no-restricted-syntax
+    processExit(0);
   }
 
   const command = commandName && help.commands[commandName];
@@ -131,11 +142,12 @@ export async function program(options?: { embedderVersion?: string}) {
     } else {
       const lines = ['playwright-cli - run playwright mcp commands from terminal'];
       if (process.env.CLAUDECODE || process.env.COPILOT_CLI)
-        lines.push(`Agent skill: ${path.relative(process.cwd(), libPath('tools', 'cli-client', 'skill', 'SKILL.md'))}`);
+        lines.push(`Agent skill: ${path.relative(process.cwd(), libPath('tools', 'skills', 'playwright-cli', 'SKILL.md'))}`);
       lines.push(help.global);
       output.help(lines.join('\n\n'));
     }
-    process.exit(0);
+    // eslint-disable-next-line no-restricted-syntax
+    processExit(0);
   }
 
   if (!command)
@@ -202,7 +214,8 @@ export async function program(options?: { embedderVersion?: string}) {
     }
     case 'attach': {
       const attachTarget = args._[1] as string | undefined;
-      if (attachTarget && (args.cdp || args.endpoint || args.extension))
+      const targetCount = (attachTarget ? 1 : 0) + (args.cdp ? 1 : 0) + (args.endpoint ? 1 : 0) + (args.extension ? 1 : 0);
+      if (targetCount > 1)
         output.errorAttachConflict();
       if (attachTarget)
         args.endpoint = attachTarget;
@@ -212,13 +225,17 @@ export async function program(options?: { embedderVersion?: string}) {
         args.extension = true;
       }
 
-      const cdpChannel = typeof args.cdp === 'string' && isKnownChannel(args.cdp) ? args.cdp : undefined;
-      const targetName = attachTarget ?? cdpChannel ?? extensionChannel ?? args.cdp as string;
+      const cdpChannel = typeof args.cdp === 'string' ? attachTargetChannel(args.cdp) : undefined;
+      const targetName = attachTarget ?? cdpChannel ?? extensionChannel ?? args.endpoint as string ?? args.cdp as string;
       if (!targetName)
         output.errorAttachNoTarget();
       const attachSessionName = explicitSessionName(args.session as string) ?? attachTarget ?? cdpChannel ?? extensionChannel ?? sessionName;
       args.session = attachSessionName;
-      const { pid } = await startSession(attachSessionName, registry, clientInfo, args, 'attach');
+      const { pid } = await startSession(attachSessionName, registry, clientInfo, args, 'attach').catch(async (e: Error) => {
+        if (!cdpChannel && !args.extension)
+          throw e;
+        return output.errorAttachToChannel(e.message, await listChannelSessions());
+      });
       const newEntry = await registry.loadEntry(clientInfo, attachSessionName);
       const toolText = await runInSessionOrStop(newEntry, clientInfo, { _: ['snapshot'], filename: '<auto>' }, output);
       output.attach(attachSessionName, pid, targetName, toolText);
@@ -234,11 +251,13 @@ export async function program(options?: { embedderVersion?: string}) {
       const detachEntry = registry.entry(clientInfo, sessionName);
       if (detachEntry && !detachEntry.config.attached)
         output.errorDetachNotAttached(sessionName);
-      const { wasOpen } = detachEntry ? await new Session(detachEntry).stop() : { wasOpen: false };
+      const { wasOpen } = detachEntry ? await new Session(detachEntry).stop({ closeTabs: !!args['close-tabs'] }) : { wasOpen: false };
       output.detach(sessionName, wasOpen);
       return;
     }
     case 'install':
+      if (args.global && !args.skills)
+        output.errorInstallGlobalRequiresSkills();
       await runInitWorkspace(args, output);
       output.installed();
       return;
@@ -250,9 +269,16 @@ export async function program(options?: { embedderVersion?: string}) {
       const daemonScript = libPath('entry', 'dashboardApp.js');
       const daemonArgs = [
         daemonScript,
-        `--sessionName=${sessionName}`,
         `--workspaceDir=${clientInfo.workspaceDir ?? ''}`,
       ];
+      // Only pass --sessionName when the user explicitly requested a session
+      // (via -s/--session or PLAYWRIGHT_CLI_SESSION). Bare `playwright cli show`
+      // opens the dashboard generically, with no specific session to reveal,
+      // so the daemon should ack as soon as it's ready rather than waiting for
+      // a reveal that was never asked for.
+      const explicit = explicitSessionName(args.session as string);
+      if (explicit)
+        daemonArgs.push(`--sessionName=${explicit}`);
       if (args.port !== undefined)
         daemonArgs.push(`--port=${args.port}`);
       if (args.host !== undefined)
@@ -274,14 +300,36 @@ export async function program(options?: { embedderVersion?: string}) {
       const foreground = args.port !== undefined;
       const child = spawn(process.execPath, daemonArgs, {
         detached: !foreground,
-        stdio: foreground ? 'inherit' : 'ignore',
+        stdio: foreground ? 'inherit' : ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
       });
       if (foreground) {
         await new Promise<void>(resolve => child.on('exit', () => resolve()));
         return;
       }
+      const timer = setTimeout(() => child.stdin!.destroy(), 60_000);
       child.unref();
-      output.show(sessionName, child.pid);
+      let daemonPid: number;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let outLog = '';
+          child.stdout!.on('data', data => {
+            outLog += data.toString();
+            const match = outLog.match(/Dashboard is running pid=(\d+)/);
+            if (match) {
+              daemonPid = Number(match[1]);
+              resolve();
+            }
+          });
+          child.once('exit', (code, signal) => reject(new Error(`Dashboard daemon exited (code=${code}, signal=${signal}) before signaling READY${outLog ? '\n' + outLog : ''}`)));
+        });
+      } finally {
+        clearTimeout(timer);
+        child.removeAllListeners('exit');
+        child.stdin!.destroy();
+        child.stdout!.destroy();
+      }
+      output.show(sessionName, daemonPid!);
       return;
     }
     default: {
@@ -330,7 +378,11 @@ async function runInSessionOrStop(entry: SessionFile, clientInfo: ClientInfo, ar
 
 async function runInitWorkspace(args: MinimistArgs, output: Output) {
   const cliPath = libPath('entry', 'cliDaemon.js');
-  const daemonArgs: string[] = [cliPath, '--init-workspace', ...(args.skills ? ['--init-skills', String(args.skills)] : [])];
+  const daemonArgs: string[] = [
+    cliPath,
+    '--init-workspace',
+    ...(args.skills ? [args.global ? '--init-skills-global' : '--init-skills', String(args.skills)] : []),
+  ];
   await new Promise<void>((resolve, reject) => {
     const child = spawn(process.execPath, daemonArgs, {
       stdio: output.installStdio(),
@@ -364,17 +416,19 @@ async function killAllDaemons(): Promise<number[]> {
 
   try {
     if (platform === 'win32') {
-      const clauses = [`(${daemonProcessPatterns.map(p => `$_.CommandLine -like '*${p}*'`).join(' -or ')})`];
+      const clauses = [
+        '$_.ProcessId -ne $PID',
+        `(${daemonProcessPatterns.map(p => `$_.CommandLine -like '*${p}*'`).join(' -or ')})`,
+      ];
       if (pidFilter)
         clauses.push(`(${[...pidFilter].map(p => `$_.ProcessId -eq ${p}`).join(' -or ')})`);
       const whereClause = clauses.join(' -and ');
-      const result = execSync(
-          `powershell -NoProfile -NonInteractive -Command `
-          + `"Get-CimInstance Win32_Process `
+      const result = execFileSync('powershell', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        `Get-CimInstance Win32_Process `
           + `| Where-Object { ${whereClause} } `
-          + `| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $_.ProcessId }"`,
-          { encoding: 'utf-8' }
-      );
+          + `| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $_.ProcessId }`,
+      ], { encoding: 'utf-8' });
       const pids = result.split('\n')
           .map(line => line.trim())
           .filter(line => /^\d+$/.test(line));
@@ -451,7 +505,9 @@ async function collectList(registry: Registry, clientInfo: ClientInfo, all: bool
 }
 
 function unknownFlags(args: MinimistArgs, command: { flags: Record<string, 'boolean' | 'string'> }): string[] {
-  return Object.keys(args).filter(key => key !== '_' && !(globalOptions as readonly string[]).includes(key) && !(key in command.flags));
+  // Negated flags like '--no-shell' are parsed as { shell: false }.
+  const isKnown = (key: string) => key === '_' || (globalOptions as readonly string[]).includes(key) || key in command.flags || args[key] === false && `no-${key}` in command.flags;
+  return Object.keys(args).filter(key => !isKnown(key));
 }
 
 function validateFlags(args: MinimistArgs, command: { flags: Record<string, 'boolean' | 'string'>, help: string }, output: Output) {
@@ -460,10 +516,13 @@ function validateFlags(args: MinimistArgs, command: { flags: Record<string, 'boo
     output.errorUnknownOption(unknown, command.help);
 }
 
-function validateArgs(args: MinimistArgs, command: { args: string[], help: string }, output: Output) {
-  const positional = args._.slice(1);
-  if (positional.length > command.args.length)
-    output.errorTooManyArguments(command.args.length, positional.length, command.help);
+function hasTooManyArguments(args: MinimistArgs, command: { args: string[], variadicArg?: boolean }): boolean {
+  return args._.length - 1 > command.args.length && !command.variadicArg;
+}
+
+function validateArgs(args: MinimistArgs, command: { args: string[], variadicArg?: boolean, help: string }, output: Output) {
+  if (hasTooManyArguments(args, command))
+    output.errorTooManyArguments(command.args.length, args._.length - 1, command.help);
 }
 
 export function calculateSha1(buffer: Buffer | string): string {

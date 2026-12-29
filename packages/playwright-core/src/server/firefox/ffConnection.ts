@@ -86,7 +86,7 @@ export class FFConnection extends EventEmitter {
     this._transport.onclose = undefined;
     this._browserDisconnectedLogs = helper.formatBrowserLogs(this._browserLogsCollector.recentLogs(), reason);
     this.rootSession.dispose();
-    Promise.resolve().then(() => this.emit(ConnectionEvents.Disconnected));
+    void Promise.resolve().then(() => this.emit(ConnectionEvents.Disconnected));
   }
 
   close() {
@@ -120,14 +120,24 @@ export class FFSession extends EventEmitter<Protocol.EventMap> {
 
   markAsCrashed() {
     this._crashed = true;
+    this._rejectPendingCallbacks();
   }
 
   async send<T extends keyof Protocol.CommandParameters>(
     method: T,
     params?: Protocol.CommandParameters[T]
   ): Promise<Protocol.CommandReturnValues[T]> {
-    if (this._crashed || this._disposed || this._connection._closed || this._connection._browserDisconnectedLogs)
-      throw new ProtocolError(this._crashed ? 'crashed' : 'closed', undefined, this._connection._browserDisconnectedLogs);
+    if (this._crashed)
+      throw new ProtocolError('crashed', undefined, this._connection._browserDisconnectedLogs);
+    return this.sendEvenAfterCrash(method, params);
+  }
+
+  async sendEvenAfterCrash<T extends keyof Protocol.CommandParameters>(
+    method: T,
+    params?: Protocol.CommandParameters[T]
+  ): Promise<Protocol.CommandReturnValues[T]> {
+    if (this._disposed || this._connection._closed || this._connection._browserDisconnectedLogs)
+      throw new ProtocolError('closed', undefined, this._connection._browserDisconnectedLogs);
     const id = this._connection.nextMessageId();
     this._rawSend({ method, params, id });
     return new Promise((resolve, reject) => {
@@ -153,13 +163,17 @@ export class FFSession extends EventEmitter<Protocol.EventMap> {
         }
       }
     } else {
-      Promise.resolve().then(() => (this.emit as any)(object.method, object.params));
+      void Promise.resolve().then(() => (this.emit as any)(object.method, object.params));
     }
   }
 
   dispose() {
     this._disposed = true;
     this._connection._sessions.delete(this._sessionId);
+    this._rejectPendingCallbacks();
+  }
+
+  private _rejectPendingCallbacks() {
     for (const callback of this._callbacks.values()) {
       callback.error.type = this._crashed ? 'crashed' : 'closed';
       callback.error.logs = this._connection._browserDisconnectedLogs;

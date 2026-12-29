@@ -17,7 +17,8 @@
 
 import { eventsHelper } from '@utils/eventsHelper';
 import { assert } from '@isomorphic/assert';
-import { headersArrayToObject, headersObjectToArray } from '@isomorphic/headers';
+import { headersArrayToObject, headersObjectToArray, splitSetCookieHeader } from '@isomorphic/headers';
+import { findMatchingHttpCredentials } from '../browserContext';
 import { helper } from '../helper';
 import * as network from '../network';
 import { isProtocolError, isSessionClosedError } from '../protocolError';
@@ -27,8 +28,9 @@ import type { Protocol } from './protocol';
 import type { RegisteredListener } from '@utils/eventsHelper';
 import type * as contexts from '../browserContext';
 import type * as frames from '../frames';
-import type { Page } from '../page';
+import type { Page, Worker } from '../page';
 import type * as types from '../types';
+import type { HttpCredentials } from '@protocol/structs';
 import type { CRPage } from './crPage';
 import type { CRServiceWorker } from './crServiceWorker';
 
@@ -45,7 +47,8 @@ export class CRNetworkManager {
   private _serviceWorker: CRServiceWorker | null;
   private _requestIdToRequest = new Map<string, InterceptableRequest>();
   private _requestIdToRequestWillBeSentEvent = new Map<string, { sessionInfo: SessionInfo, event: Protocol.Network.requestWillBeSentPayload }>();
-  private _credentials: {origin?: string, username: string, password: string} | null = null;
+  private _credentials: HttpCredentials[] | undefined;
+  private _proxyCredentials: HttpCredentials | undefined;
   private _attemptedAuthentications = new Set<string>();
   private _userRequestInterceptionEnabled = false;
   private _protocolRequestInterceptionEnabled = false;
@@ -54,14 +57,16 @@ export class CRNetworkManager {
   private _requestIdToRequestPausedEvent = new Map<string, { sessionInfo: SessionInfo, event: Protocol.Fetch.requestPausedPayload }>();
   private _responseExtraInfoTracker = new ResponseExtraInfoTracker();
   private _sessions = new Map<CRSession, SessionInfo>();
+  private _timestampBaselineForWebSocket = new Map<string, number>();
 
   constructor(page: Page | null, serviceWorker: CRServiceWorker | null) {
     this._page = page;
     this._serviceWorker = serviceWorker;
   }
 
-  async addSession(session: CRSession, workerFrame?: frames.Frame, isMain?: boolean) {
+  async addSession(session: CRSession, workerFrame?: frames.Frame, isMain?: boolean, worker?: Worker) {
     const sessionInfo: SessionInfo = { session, isMain, workerFrame, eventListeners: [] };
+    const webSockets = this._serviceWorker?.webSockets ?? this._page!.frameManager.webSockets;
     sessionInfo.eventListeners = [
       eventsHelper.addEventListener(session, 'Fetch.requestPaused', this._onRequestPaused.bind(this, sessionInfo)),
       eventsHelper.addEventListener(session, 'Fetch.authRequired', this._onAuthRequired.bind(this, sessionInfo)),
@@ -72,18 +77,18 @@ export class CRNetworkManager {
       eventsHelper.addEventListener(session, 'Network.responseReceivedExtraInfo', this._onResponseReceivedExtraInfo.bind(this)),
       eventsHelper.addEventListener(session, 'Network.loadingFinished', this._onLoadingFinished.bind(this, sessionInfo)),
       eventsHelper.addEventListener(session, 'Network.loadingFailed', this._onLoadingFailed.bind(this, sessionInfo)),
+      eventsHelper.addEventListener(session, 'Network.webSocketCreated', e => webSockets.onWebSocketCreated(e.requestId, e.url, worker)),
+      eventsHelper.addEventListener(session, 'Network.webSocketWillSendHandshakeRequest', event => this._onWebSocketWillSendHandshakeRequest(webSockets, event)),
+      eventsHelper.addEventListener(session, 'Network.webSocketHandshakeResponseReceived', e => webSockets.onWebSocketResponse(e.requestId, {
+        status: e.response.status,
+        statusText: e.response.statusText,
+        headers: headersObjectToArray(e.response.headers, '\n'),
+      })),
+      eventsHelper.addEventListener(session, 'Network.webSocketFrameSent', e => e.response.payloadData && webSockets.onWebSocketFrameSent(e.requestId, e.response.opcode, e.response.payloadData, this._timestampToWallTimeMsForWebSocket(e.requestId, e.timestamp))),
+      eventsHelper.addEventListener(session, 'Network.webSocketFrameReceived', e => e.response.payloadData && webSockets.webSocketFrameReceived(e.requestId, e.response.opcode, e.response.payloadData, this._timestampToWallTimeMsForWebSocket(e.requestId, e.timestamp))),
+      eventsHelper.addEventListener(session, 'Network.webSocketClosed', event => this._onWebSocketClosed(webSockets, event)),
+      eventsHelper.addEventListener(session, 'Network.webSocketFrameError', e => webSockets.webSocketError(e.requestId, e.errorMessage)),
     ];
-    if (this._page) {
-      sessionInfo.eventListeners.push(...[
-        eventsHelper.addEventListener(session, 'Network.webSocketCreated', e => this._page!.frameManager.onWebSocketCreated(e.requestId, e.url)),
-        eventsHelper.addEventListener(session, 'Network.webSocketWillSendHandshakeRequest', e => this._page!.frameManager.onWebSocketRequest(e.requestId)),
-        eventsHelper.addEventListener(session, 'Network.webSocketHandshakeResponseReceived', e => this._page!.frameManager.onWebSocketResponse(e.requestId, e.response.status, e.response.statusText)),
-        eventsHelper.addEventListener(session, 'Network.webSocketFrameSent', e => e.response.payloadData && this._page!.frameManager.onWebSocketFrameSent(e.requestId, e.response.opcode, e.response.payloadData)),
-        eventsHelper.addEventListener(session, 'Network.webSocketFrameReceived', e => e.response.payloadData && this._page!.frameManager.webSocketFrameReceived(e.requestId, e.response.opcode, e.response.payloadData)),
-        eventsHelper.addEventListener(session, 'Network.webSocketClosed', e => this._page!.frameManager.webSocketClosed(e.requestId)),
-        eventsHelper.addEventListener(session, 'Network.webSocketFrameError', e => this._page!.frameManager.webSocketError(e.requestId, e.errorMessage)),
-      ]);
-    }
     this._sessions.set(session, sessionInfo);
     await Promise.all([
       session.send('Network.enable'),
@@ -98,6 +103,8 @@ export class CRNetworkManager {
     if (info)
       eventsHelper.removeEventListeners(info.eventListeners);
     this._sessions.delete(session);
+    for (const request of this._page?.networkRequests() ?? [])
+      InterceptableRequest.detachIfNeeded(request, session);
   }
 
   private async _forEachSession(cb: (sessionInfo: SessionInfo) => Promise<any>) {
@@ -113,8 +120,9 @@ export class CRNetworkManager {
     }));
   }
 
-  async authenticate(credentials: types.Credentials | null) {
+  async authenticate(credentials: HttpCredentials[] | undefined, proxyCredentials: HttpCredentials | undefined) {
     this._credentials = credentials;
+    this._proxyCredentials = proxyCredentials;
     await this._updateProtocolRequestInterception();
   }
 
@@ -128,9 +136,20 @@ export class CRNetworkManager {
   private async _setOfflineForSession(info: SessionInfo, initial?: boolean) {
     if (initial && !this._offline)
       return;
-    // Workers are affected by the owner frame's Network.emulateNetworkConditions.
-    if (info.workerFrame)
+    if (info.workerFrame) {
+      // Network.emulateNetworkConditions in the owner frame updates navigator.onLine.
+      // Network.emulateNetworkConditionsByRule in the worker applies to fetch(). It is quite new, so may fail.
+      await info.session._sendMayFail('Network.emulateNetworkConditionsByRule', {
+        matchedNetworkConditions: [{
+          urlPattern: '',
+          offline: this._offline,
+          latency: 0,
+          downloadThroughput: -1,
+          uploadThroughput: -1,
+        }],
+      });
       return;
+    }
     await info.session.send('Network.emulateNetworkConditions', {
       offline: this._offline,
       // values of 0 remove any active throttling. crbug.com/456324#c9
@@ -146,7 +165,7 @@ export class CRNetworkManager {
   }
 
   async _updateProtocolRequestInterception() {
-    const enabled = this._userRequestInterceptionEnabled || !!this._credentials;
+    const enabled = this._userRequestInterceptionEnabled || !!this._credentials?.length || !!this._proxyCredentials;
     if (enabled === this._protocolRequestInterceptionEnabled)
       return;
     this._protocolRequestInterceptionEnabled = enabled;
@@ -218,31 +237,28 @@ export class CRNetworkManager {
 
   _onAuthRequired(sessionInfo: SessionInfo, event: Protocol.Fetch.authRequiredPayload) {
     let response: 'Default' | 'CancelAuth' | 'ProvideCredentials' = 'Default';
-    const shouldProvideCredentials = this._shouldProvideCredentials(event.request.url);
-    if (this._attemptedAuthentications.has(event.requestId)) {
+    // Proxy credentials only answer the proxy's challenge, never the website's.
+    const isProxy = event.authChallenge.source === 'Proxy';
+    const credentials = isProxy ? this._proxyCredentials : findMatchingHttpCredentials(this._credentials, event.request.url);
+    const attemptKey = authAttemptKey(event.requestId, isProxy);
+    if (this._attemptedAuthentications.has(attemptKey)) {
       response = 'CancelAuth';
-    } else if (shouldProvideCredentials) {
+    } else if (credentials) {
       response = 'ProvideCredentials';
-      this._attemptedAuthentications.add(event.requestId);
+      this._attemptedAuthentications.add(attemptKey);
     }
-    const { username, password } =  shouldProvideCredentials && this._credentials ? this._credentials : { username: undefined, password: undefined };
-    sessionInfo.session._sendMayFail('Fetch.continueWithAuth', {
+    const { username, password } = credentials || { username: undefined, password: undefined };
+    void sessionInfo.session._sendMayFail('Fetch.continueWithAuth', {
       requestId: event.requestId,
       authChallengeResponse: { response, username, password },
     });
-  }
-
-  _shouldProvideCredentials(url: string): boolean {
-    if (!this._credentials)
-      return false;
-    return !this._credentials.origin || new URL(url).origin.toLowerCase() === this._credentials.origin.toLowerCase();
   }
 
   _onRequestPaused(sessionInfo: SessionInfo, event: Protocol.Fetch.requestPausedPayload) {
     if (!event.networkId) {
       // Fetch without networkId means that request was not recognized by inspector, and
       // it will never receive Network.requestWillBeSent. Continue the request to not affect it.
-      sessionInfo.session._sendMayFail('Fetch.continueRequest', { requestId: event.requestId });
+      void sessionInfo.session._sendMayFail('Fetch.continueRequest', { requestId: event.requestId });
       return;
     }
     if (event.request.url.startsWith('data:'))
@@ -266,10 +282,18 @@ export class CRNetworkManager {
         //
         // Note: make sure not to prematurely continue the redirect, which shares the
         // `networkId` between the original request and the redirect.
-        sessionInfo.session._sendMayFail('Fetch.continueRequest', {
+        void sessionInfo.session._sendMayFail('Fetch.continueRequest', {
           ...alreadyContinuedParams,
           requestId: event.requestId,
         });
+        return;
+      }
+      if (existingRequest && !existingRequest._interceptionId && !event.redirectedRequestId) {
+        // The request was reported while interception was disabled, so it has no route.
+        // It can still be paused if interception is enabled again before the request
+        // reaches the network, for example when a service worker holds it. Nothing else
+        // will continue it, so continue it now.
+        void sessionInfo.session._sendMayFail('Fetch.continueRequest', { requestId: event.requestId });
         return;
       }
       this._requestIdToRequestPausedEvent.set(requestId, { sessionInfo, event });
@@ -295,11 +319,16 @@ export class CRNetworkManager {
     if (!frame && this._page && requestPausedEvent && requestPausedEvent.frameId)
       frame = this._page.frameManager.frame(requestPausedEvent.frameId);
 
-    // Check if it's main resource request interception (targetId === main frame id).
-    if (!frame && this._page && requestWillBeSentEvent.frameId === (this._page?.delegate as CRPage)._targetId) {
-      // Main resource request for the page is being intercepted so the Frame is not created
-      // yet. Precreate it here for the purposes of request interception. It will be updated
-      // later as soon as the request continues and we receive frame tree from the page.
+    if (!frame && this._page && !this._page.frameManager.mainFrame() &&
+        requestWillBeSentEvent.frameId === (this._page.delegate as CRPage)._targetId) {
+      // Main resource request for a new page is being intercepted before we receive the frame tree,
+      // so the main frame is not created yet. Precreate it here for the purposes of request
+      // interception. It will be updated later as soon as we receive the frame tree.
+      //
+      // When we attach to a page that is already loading, a child frame request can also arrive
+      // before the frame tree, and must not be attributed to the main frame. The main frame id
+      // of a new page is equal to the target id. This is not true after a prerender activation,
+      // but then we get the main frame from the frame tree.
       frame = this._page.frameManager.frameAttached(requestWillBeSentEvent.frameId, null);
     }
 
@@ -317,7 +346,7 @@ export class CRNetworkManager {
       ];
       if (requestHeaders['Access-Control-Request-Headers'])
         responseHeaders.push({ name: 'Access-Control-Allow-Headers', value: requestHeaders['Access-Control-Request-Headers'] });
-      requestPausedSessionInfo!.session._sendMayFail('Fetch.fulfillRequest', {
+      void requestPausedSessionInfo!.session._sendMayFail('Fetch.fulfillRequest', {
         requestId: requestPausedEvent.requestId,
         responseCode: 204,
         responsePhrase: network.statusText(204),
@@ -330,7 +359,7 @@ export class CRNetworkManager {
     // Non-service-worker requests MUST have a frame—if they don't, we pretend there was no request
     if (!frame && !this._serviceWorker) {
       if (requestPausedEvent)
-        requestPausedSessionInfo!.session._sendMayFail('Fetch.continueRequest', { requestId: requestPausedEvent.requestId });
+        void requestPausedSessionInfo!.session._sendMayFail('Fetch.continueRequest', { requestId: requestPausedEvent.requestId });
       return;
     }
 
@@ -343,9 +372,9 @@ export class CRNetworkManager {
         headersOverride = redirectedFrom?._originalRequestRoute?._alreadyContinuedParams?.headers;
         if (headersOverride) {
           const originalHeaders = Object.entries(requestPausedEvent.request.headers).map(([name, value]) => ({ name, value }));
-          headersOverride = network.applyHeadersOverrides(originalHeaders, headersOverride);
+          headersOverride = removeCookieHeader(network.applyHeadersOverrides(originalHeaders, headersOverride));
         }
-        requestPausedSessionInfo!.session._sendMayFail('Fetch.continueRequest', { requestId: requestPausedEvent.requestId, headers: headersOverride });
+        void requestPausedSessionInfo!.session._sendMayFail('Fetch.continueRequest', { requestId: requestPausedEvent.requestId, headers: headersOverride });
       } else {
         route = new RouteImpl(requestPausedSessionInfo!.session, requestPausedEvent.requestId);
       }
@@ -376,32 +405,7 @@ export class CRNetworkManager {
   }
 
   _createResponse(request: InterceptableRequest, responsePayload: Protocol.Network.Response, hasExtraInfo: boolean): network.Response {
-    const getResponseBody = async () => {
-      const contentLengthHeader = Object.entries(responsePayload.headers).find(header => header[0].toLowerCase() === 'content-length');
-      const expectedLength = contentLengthHeader ? +contentLengthHeader[1] : undefined;
-
-      const session = request.session;
-      const response = await session.send('Network.getResponseBody', { requestId: request._requestId });
-      if (response.body || !expectedLength)
-        return Buffer.from(response.body, response.base64Encoded ? 'base64' : 'utf8');
-
-      // Make sure no network requests sent while reading the body for fulfilled requests.
-      if (request._originalRequestRoute?._fulfilled)
-        return Buffer.from('');
-
-      // For <link prefetch we are going to receive empty body with non-empty content-length expectation. Reach out for the actual content.
-      const resource = await session.send('Network.loadNetworkResource', { url: request.request.url(), frameId: this._serviceWorker ? undefined : request.request.frame()!._id, options: { disableCache: false, includeCredentials: true } });
-      const chunks: Buffer[] = [];
-      while (resource.resource.stream) {
-        const chunk = await session.send('IO.read', { handle: resource.resource.stream });
-        chunks.push(Buffer.from(chunk.data, chunk.base64Encoded ? 'base64' : 'utf-8'));
-        if (chunk.eof) {
-          await session.send('IO.close', { handle: resource.resource.stream });
-          break;
-        }
-      }
-      return Buffer.concat(chunks);
-    };
+    const getResponseBody = InterceptableRequest.createResponseBodyCallback(request.request);
     const timingPayload = responsePayload.timing!;
     let timing: network.ResourceTiming;
     if (timingPayload && !this._responseExtraInfoTracker.servedFromCache(request._requestId)) {
@@ -450,8 +454,10 @@ export class CRNetworkManager {
 
   _deleteRequest(request: InterceptableRequest) {
     this._requestIdToRequest.delete(request._requestId);
-    if (request._interceptionId)
-      this._attemptedAuthentications.delete(request._interceptionId);
+    if (request._interceptionId) {
+      this._attemptedAuthentications.delete(authAttemptKey(request._interceptionId, true));
+      this._attemptedAuthentications.delete(authAttemptKey(request._interceptionId, false));
+    }
   }
 
   _handleRequestRedirect(request: InterceptableRequest, responsePayload: Protocol.Network.Response, timestamp: number, hasExtraInfo: boolean) {
@@ -503,7 +509,7 @@ export class CRNetworkManager {
     const response = request.request._existingResponse();
     if (response) {
       response.setTransferSize(event.encodedDataLength);
-      response.responseHeadersSize().then(size => response.setEncodedBodySize(event.encodedDataLength - size));
+      void response.responseHeadersSize().then(size => response.setEncodedBodySize(event.encodedDataLength - size));
       response._requestFinished(helper.secondsToRoundishMillis(event.timestamp - request._timestamp));
     }
     this._deleteRequest(request);
@@ -542,8 +548,35 @@ export class CRNetworkManager {
       request.request.setRawRequestHeaders(null);
     }
     this._deleteRequest(request);
-    request.request._setFailureText(event.errorText || event.blockedReason || '');
+    // Chromium aborts 204 subresource responses, other browsers finish them.
+    // A 204 navigation never commits, so it must fail to abort the pending navigation.
+    if (response?.status() === 204 && !request.request.isNavigationRequest()) {
+      (this._page?.frameManager || this._serviceWorker)!.reportRequestFinished(request.request, response);
+      return;
+    }
+    let errorText = event.errorText || event.blockedReason || '';
+    if (event.corsErrorStatus)
+      errorText += ` (CORS: ${event.corsErrorStatus.corsError})`;
+    request.request._setFailureText(errorText);
     (this._page?.frameManager || this._serviceWorker)!.requestFailed(request.request, !!event.canceled);
+  }
+
+  private _onWebSocketWillSendHandshakeRequest(webSockets: network.WebSocketManager, event: Protocol.Network.webSocketWillSendHandshakeRequestPayload) {
+    const wallTimeMs = event.wallTime * 1000;
+    this._timestampBaselineForWebSocket.set(event.requestId, wallTimeMs - event.timestamp * 1000);
+    webSockets.onWebSocketRequest(event.requestId, {
+      headers: headersObjectToArray(event.request.headers, '\n'),
+      wallTimeMs,
+    });
+  }
+
+  private _onWebSocketClosed(webSockets: network.WebSocketManager, event: Protocol.Network.webSocketClosedPayload) {
+    this._timestampBaselineForWebSocket.delete(event.requestId);
+    webSockets.webSocketClosed(event.requestId);
+  }
+
+  _timestampToWallTimeMsForWebSocket(requestId: string, timestamp: number): number {
+    return this._timestampBaselineForWebSocket.get(requestId)! + timestamp * 1000;
   }
 
   private _maybeUpdateRequestSession(sessionInfo: SessionInfo, request: InterceptableRequest) {
@@ -561,6 +594,14 @@ export class CRNetworkManager {
   }
 }
 
+// Resource types of static subresources that are safe to fetch again. Unlike
+// Sec-Fetch-Dest, resource type is reported for plain http origins as well.
+const kRefetchSafeResourceTypes = new Set<network.ResourceType>([
+  'font', 'image', 'manifest', 'media', 'script', 'stylesheet', 'texttrack',
+]);
+
+const kInterceptableRequest = Symbol('InterceptableRequest');
+
 class InterceptableRequest {
   readonly request: network.Request;
   readonly _requestId: string;
@@ -572,6 +613,59 @@ class InterceptableRequest {
   // store the first and only Route in the chain (if any).
   readonly _originalRequestRoute: RouteImpl | undefined;
   session: CRSession;
+
+  private static from(request: network.Request): InterceptableRequest | undefined {
+    return (request as any)[kInterceptableRequest];
+  }
+
+  static detachIfNeeded(request: network.Request, session: CRSession) {
+    if (InterceptableRequest.from(request)?.session === session)
+      (request as any)[kInterceptableRequest] = undefined;
+  }
+
+  static createResponseBodyCallback(request: network.Request): () => Promise<Buffer> {
+    return async () => {
+      // Lookup the request lazily, so that the response does not retain the
+      // InterceptableRequest and its session after detachIfNeeded().
+      const interceptable = InterceptableRequest.from(request);
+      if (!interceptable)
+        throw new Error('Response body is unavailable');
+      const contentLength = request._existingResponse()?.headerValue('content-length');
+      const expectedLength = contentLength ? +contentLength : undefined;
+
+      const session = interceptable.session;
+      const response = await session.send('Network.getResponseBody', { requestId: interceptable._requestId });
+      if (response.body || !expectedLength)
+        return Buffer.from(response.body, response.base64Encoded ? 'base64' : 'utf8');
+
+      // Make sure no network requests sent while reading the body for fulfilled requests.
+      if (interceptable._originalRequestRoute?._fulfilled)
+        return Buffer.from('');
+
+      // Re-fetching the resource may produce side effects on the server, only
+      // do it for GETs of static subresources and prefetch requests.
+      if (request.method() !== 'GET')
+        return Buffer.from('');
+      if (!kRefetchSafeResourceTypes.has(request.resourceType())) {
+        const rawHeaders = await request.internalRawRequestHeaders();
+        const isPrefetch = rawHeaders.some(h => h.name.toLowerCase() === 'sec-purpose' && h.value.startsWith('prefetch'));
+        if (!isPrefetch)
+          return Buffer.from('');
+      }
+
+      const resource = await session.send('Network.loadNetworkResource', { url: request.url(), frameId: request.serviceWorker() ? undefined : request.frame()!._id, options: { disableCache: false, includeCredentials: true } });
+      const chunks: Buffer[] = [];
+      while (resource.resource.stream) {
+        const chunk = await session.send('IO.read', { handle: resource.resource.stream });
+        chunks.push(Buffer.from(chunk.data, chunk.base64Encoded ? 'base64' : 'utf-8'));
+        if (chunk.eof) {
+          await session.send('IO.close', { handle: resource.resource.stream });
+          break;
+        }
+      }
+      return Buffer.concat(chunks);
+    };
+  }
 
   constructor(options: {
     session: CRSession,
@@ -605,7 +699,8 @@ class InterceptableRequest {
     if (entries && entries.length)
       postDataBuffer = Buffer.concat(entries.map(entry => Buffer.from(entry.bytes!, 'base64')));
 
-    this.request = new network.Request(context, frame, serviceWorker, redirectedFrom?.request || null, documentId, url, toResourceType(requestWillBeSentEvent.type || 'Other'), method, postDataBuffer,  headersOverride || headersObjectToArray(headers));
+    this.request = new network.Request(context, frame, serviceWorker, redirectedFrom?.request || null, documentId, url, toResourceType(requestWillBeSentEvent.type || 'Other'), method, postDataBuffer,  headersOverride || headersObjectToArray(headers), requestWillBeSentEvent.wallTime * 1000);
+    (this.request as any)[kInterceptableRequest] = this;
   }
 }
 
@@ -624,7 +719,7 @@ class RouteImpl implements network.RouteDelegate {
     this._alreadyContinuedParams = {
       requestId: this._interceptionId!,
       url: overrides.url,
-      headers: overrides.headers,
+      headers: overrides.headers && removeCookieHeader(overrides.headers),
       method: overrides.method,
       postData: overrides.postData ? overrides.postData.toString('base64') : undefined
     };
@@ -675,18 +770,11 @@ async function catchDisallowedErrors(callback: () => Promise<void>) {
 }
 
 
-function splitSetCookieHeader(headers: types.HeadersArray): types.HeadersArray {
-  const index = headers.findIndex(({ name }) => name.toLowerCase() === 'set-cookie');
-  if (index === -1)
-    return headers;
-
-  const header = headers[index];
-  const values = header.value.split('\n');
-  if (values.length === 1)
-    return headers;
-  const result = headers.slice();
-  result.splice(index, 1, ...values.map(value => ({ name: header.name, value })));
-  return result;
+// Never forward the `cookie` header to Fetch.continueRequest: since Chromium 145 it overrides
+// the cookie store, which leaks the value captured at interception time. Omitting it lets the
+// network stack source the cookie from the store. https://github.com/microsoft/playwright/issues/41428
+function removeCookieHeader(headers: types.HeadersArray): types.HeadersArray {
+  return headers.filter(header => header.name.toLowerCase() !== 'cookie');
 }
 
 const errorReasons: { [reason: string]: Protocol.Network.ErrorReason } = {
@@ -878,4 +966,8 @@ function toResourceType(type: Protocol.Network.ResourceType): network.ResourceTy
     default:
       return 'other';
   }
+}
+
+function authAttemptKey(interceptionId: string, isProxy: boolean) {
+  return `${interceptionId}:${isProxy ? 'proxy' : 'server'}`;
 }

@@ -16,6 +16,8 @@
 
 import fs from 'fs';
 import path from 'path';
+import { spawnSync } from 'child_process';
+import { registry } from '../../packages/playwright-core/lib/coreBundle';
 import { test, expect } from './cli-fixtures';
 
 test('console', async ({ cli, server }) => {
@@ -45,6 +47,45 @@ test('console --clear', async ({ cli, server }) => {
   expect(output).not.toContain('log-level');
 });
 
+test('console --all', async ({ cli, server }) => {
+  await cli('open', server.PREFIX);
+  await cli('eval', 'console.log("before-navigation")');
+  await cli('goto', server.PREFIX);
+  const { output: defaultOutput } = await cli('console');
+  expect(defaultOutput).not.toContain('before-navigation');
+  const { output } = await cli('console', '--all');
+  expect(output).toContain('before-navigation');
+});
+
+test('console strips terminal escape sequences', async ({ cli, server }) => {
+  await cli('open', server.PREFIX);
+  await cli('eval', `console.log(String.fromCharCode(27) + ']0;PWNED' + String.fromCharCode(7) + String.fromCharCode(27) + '[31mX' + String.fromCharCode(27) + '[0m')`);
+  const { output } = await cli('console');
+  expect(output).toContain('[LOG] X @');
+});
+
+test('console --json escapes terminal escape sequences', async ({ cli, server }) => {
+  await cli('open', server.PREFIX);
+  await cli('eval', `console.log(String.fromCharCode(27) + ']0;PWNED' + String.fromCharCode(7) + String.fromCharCode(155) + '31mX' + String.fromCharCode(27) + '[0m')`);
+  const { output } = await cli('--json', 'console');
+  expect(output).toContain('[LOG] \\u001b]0;PWNED\\u0007\\u009b31mX\\u001b[0m @');
+  expect(JSON.parse(output).result).toContain('[LOG] \x1b]0;PWNED\x07\x9b31mX\x1b[0m @');
+});
+
+test('console includes service worker messages', async ({ cli, server, mcpBrowser }) => {
+  test.skip(!['chromium', 'chrome', 'msedge'].includes(mcpBrowser!), 'Service worker console messages are reported in Chromium only');
+
+  const prefix = server.PREFIX + '/serviceworkers/logging';
+  await cli('open', prefix + '/sw.html');
+  await cli('eval', '() => fetchData()');
+  const { output } = await cli('console');
+  expect(output).toContain(`Total messages: 3 (Errors: 0, Warnings: 0)
+
+[LOG] page loaded @ ${prefix}/sw.html:2
+[LOG] service worker installed @ ${prefix}/sw.js:2
+[LOG] service worker fetch data.json @ ${prefix}/sw.js:13`);
+});
+
 test('requests', async ({ cli, server }) => {
   await cli('open', server.PREFIX);
   await cli('eval', '() => fetch("/hello-world")');
@@ -52,6 +93,17 @@ test('requests', async ({ cli, server }) => {
   expect(output).not.toContain(`[GET] ${`${server.PREFIX}/`} => [200] OK`);
   expect(output).toMatch(new RegExp(String.raw`^\d+\. \[GET\] ${escapeRegExp(`${server.PREFIX}/hello-world`)} => \[200\] OK$`, 'm'));
   expect(output).toContain('Note: 1 static request not shown, run with --static option to see it.');
+});
+
+test('requests includes service worker requests', async ({ cli, server, mcpBrowser }) => {
+  test.skip(!['chromium', 'chrome', 'msedge'].includes(mcpBrowser!), 'Service worker requests are reported in Chromium only');
+
+  const prefix = server.PREFIX + '/serviceworkers/logging';
+  await cli('open', prefix + '/sw.html');
+  await cli('eval', '() => fetchData()');
+  const { output } = await cli('requests');
+  expect(output).toMatch(new RegExp(String.raw`^\d+\. \[GET\] ${escapeRegExp(`${prefix}/data.json`)} => \[200\] OK$`, 'm'));
+  expect(output).toMatch(new RegExp(String.raw`^\d+\. \[GET\] ${escapeRegExp(`${server.PREFIX}/simple.json`)} => \[200\] OK \(service worker\)$`, 'm'));
 });
 
 test('requests --static', async ({ cli, server }) => {
@@ -79,6 +131,16 @@ test('requests --clear', async ({ cli, server }) => {
   await cli('requests', '--clear');
   const { output } = await cli('requests');
   expect(output).not.toContain(`${server.PREFIX}/hello-world`);
+});
+
+test('requests --all', async ({ cli, server }) => {
+  await cli('open', server.PREFIX);
+  await cli('eval', '() => fetch("/hello-world")');
+  await cli('goto', server.PREFIX);
+  const { output: defaultOutput } = await cli('requests');
+  expect(defaultOutput).not.toContain(`${server.PREFIX}/hello-world`);
+  const { output } = await cli('requests', '--all');
+  expect(output).toMatch(new RegExp(String.raw`^\d+\. \[GET\] ${escapeRegExp(`${server.PREFIX}/hello-world`)} => \[200\] OK$`, 'm'));
 });
 
 test('request shows full request and response details', async ({ cli, server }) => {
@@ -186,15 +248,39 @@ test('response-body returns just the body', async ({ cli, server }) => {
   expect(output.trim()).toBe('{"name":"John Doe"}');
 });
 
-test('request with out-of-range index', async ({ cli, server }) => {
+test('request with out-of-range index', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-cli/issues/515' } }, async ({ cli, server }) => {
   await cli('open', server.PREFIX);
   const { output } = await cli('request', '999');
-  expect(output).toContain('Request #999 not found');
+  expect(output).toContain('Request #999 not found. Run requests to see available numbers.');
+  const { output: invalid, exitCode } = await cli('request', '0');
+  expect(invalid).toBe(`### Error\nInvalid arguments for command "request":\n'index' argument: Too small: expected number to be >=1`);
+  expect(exitCode).toBe(1);
 });
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
+
+test('recording-start-stop', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-cli/issues/515' } }, async ({ cli, server }) => {
+  server.setContent('/', `<title>Title</title><button>Submit</button>`, 'text/html');
+
+  const { snapshot } = await cli('open', server.PREFIX);
+  expect(snapshot).toContain(`- button "Submit" [ref=e2]`);
+
+  const { output } = await cli('recording-start');
+  expect(output).toContain('Recording started. Run recording-stop to retrieve the recorded actions.');
+
+  await cli('click', 'e2');
+
+  const { output: stopOutput } = await cli('recording-stop');
+  expect(stopOutput).toContain(`Recording stopped. Recorded actions:
+
+\`\`\`js
+await page.getByRole('button', { name: 'Submit' }).click();
+\`\`\``);
+
+  expect((await cli('recording-stop')).output).toContain('No recording in progress, use recording-start to start one.');
+});
 
 test('tracing-start-stop', async ({ cli, server }, testInfo) => {
   await cli('open', server.HELLO_WORLD);
@@ -214,9 +300,9 @@ test('tracing-start-stop', async ({ cli, server }, testInfo) => {
   expect(fs.existsSync(testInfo.outputPath('.playwright-cli', 'traces', `trace-${timestamp}.network`))).toBeTruthy();
 });
 
-test('video-start-stop', async ({ cli, server }) => {
+test('video-start-stop', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-cli/issues/540' } }, async ({ cli, server, mcpBrowser }, testInfo) => {
   await cli('open', server.HELLO_WORLD);
-  const { output: videoStartOutput } = await cli('video-start', 'video.webm', '--size=400x300');
+  const { output: videoStartOutput } = await cli('video-start', 'recordings/video.webm', '--size=400x300');
   expect(videoStartOutput).toContain('Video recording started.');
   const { output: tabNewOutput } = await cli('tab-new');
   expect(tabNewOutput).toContain('1: (current) [](about:blank)');
@@ -225,7 +311,47 @@ test('video-start-stop', async ({ cli, server }) => {
   const { output: tabCloseOutput } = await cli('tab-close');
   expect(tabCloseOutput).toContain(`0: (current) [](${server.EMPTY_PAGE})`);
   const { output: videoStopOutput } = await cli('video-stop');
-  expect(videoStopOutput).toContain(`### Result\n- [Video](./video.webm)\n- [Video](./video-1.webm)`);
+  expect(videoStopOutput).toContain(`### Result\n- [Video](recordings${path.sep}video.webm)\n- [Video](recordings${path.sep}video-1.webm)`);
+
+  await cli('close');
+  const emptyBrowsersPath = testInfo.outputPath('empty-browsers');
+  await fs.promises.mkdir(emptyBrowsersPath, { recursive: true });
+  await cli('open', server.HELLO_WORLD, {
+    env: {
+      PLAYWRIGHT_BROWSERS_PATH: emptyBrowsersPath,
+      PLAYWRIGHT_MCP_EXECUTABLE_PATH: registry.registry.findExecutable(mcpBrowser)!.executablePath(),
+    },
+  });
+  const { output: missingFfmpegOutput } = await cli('video-start', 'video.webm');
+  expect(missingFfmpegOutput).toContain('FFmpeg is not installed');
+  expect(missingFfmpegOutput).toContain(`expected executable at ${emptyBrowsersPath}`);
+  expect(missingFfmpegOutput).toContain('playwright-cli install-browser ffmpeg');
+  expect(missingFfmpegOutput).not.toContain('npx playwright install ffmpeg');
+});
+
+test('video-start with fps', async ({ cli, server }, testInfo) => {
+  await cli('open', server.HELLO_WORLD);
+  const { output } = await cli('video-start', 'video.webm', '--fps=60');
+  expect(output).toContain('Video recording started.');
+  await cli('video-stop');
+  const ffmpeg = registry.registry.findExecutable('ffmpeg')!.executablePath();
+  const { stderr } = spawnSync(ffmpeg, ['-i', testInfo.outputPath('video.webm')]);
+  expect(stderr.toString()).toContain(', 60 fps,');
+});
+
+test('video-start --cursor', async ({ boundBrowser, cli }) => {
+  const page = await boundBrowser.newPage();
+  await page.setContent(`<button>Submit</button>`);
+
+  await cli('attach', 'default');
+  await cli('snapshot');
+  await cli('video-start', 'video.webm', '--cursor');
+  await cli('click', 'e2');
+
+  // The cursor travels to the action point, the action title stays out of the video.
+  await expect(page.locator('x-pw-action-cursor')).toBeVisible();
+  await expect(page.locator('x-pw-title')).toBeHidden();
+  await cli('video-stop');
 });
 
 test('video-chapter', async ({ cli, server }) => {
@@ -234,6 +360,21 @@ test('video-chapter', async ({ cli, server }) => {
   const { output } = await cli('video-chapter', 'Introduction', '--description=Welcome to the demo', '--duration=100');
   expect(output).toContain(`Chapter 'Introduction' added.`);
   await cli('video-stop');
+});
+
+test('video-show-actions and video-hide-actions', async ({ cli, server }) => {
+  await cli('open', server.HELLO_WORLD);
+  const { output: showOutput } = await cli('video-show-actions', '--duration=200', '--position=bottom-right');
+  expect(showOutput).toContain('Action annotations enabled.');
+  const { output: hideOutput } = await cli('video-hide-actions');
+  expect(hideOutput).toContain('Action annotations disabled.');
+});
+
+test('video-show-actions rejects invalid position', async ({ cli, server }) => {
+  await cli('open', server.HELLO_WORLD);
+  const { error, exitCode } = await cli('video-show-actions', '--position=middle');
+  expect(exitCode).not.toBe(0);
+  expect(error).toContain('position');
 });
 
 test('generate-locator', async ({ cli, server }) => {
@@ -293,7 +434,7 @@ test('highlight --hide all', async ({ boundBrowser, cli }) => {
   await expect(page.locator('x-pw-highlight')).toHaveCount(0);
 });
 
-test('highlight --style', async ({ boundBrowser, cli, mcpBrowser }) => {
+test('highlight --style', async ({ boundBrowser, cli }) => {
   const page = await boundBrowser.newPage();
   await page.setContent(`<button>Submit</button>`);
 
@@ -305,13 +446,14 @@ test('highlight --style', async ({ boundBrowser, cli, mcpBrowser }) => {
   const highlight = page.locator('x-pw-highlight');
   await expect(highlight).toBeVisible();
   expect(await highlight.evaluate((el: HTMLElement) => ({
-    outline: el.style.outline,
+    outlineWidth: el.style.outlineWidth,
+    outlineStyle: el.style.outlineStyle,
+    outlineColor: el.style.outlineColor,
     backgroundColor: el.style.backgroundColor,
-  }))).toEqual(mcpBrowser === 'webkit' ? {
-    outline: '3px solid rgb(255, 0, 0)',
-    backgroundColor: 'rgba(0, 255, 0, 0.25)',
-  } : {
-    outline: 'rgb(255, 0, 0) solid 3px',
+  }))).toEqual({
+    outlineWidth: '3px',
+    outlineStyle: 'solid',
+    outlineColor: 'rgb(255, 0, 0)',
     backgroundColor: 'rgba(0, 255, 0, 0.25)',
   });
 });

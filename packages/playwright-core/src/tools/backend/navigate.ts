@@ -37,7 +37,7 @@ const navigate = defineTool({
     const url = await tab.checkUrlAndNavigate(params.url, { waitUntil: params.waitUntil, timeout: params.timeout });
 
     response.setIncludeSnapshot();
-    response.addCode(`await page.goto('${url}');`);
+    response.addAction({ name: 'navigate', url });
   },
 });
 

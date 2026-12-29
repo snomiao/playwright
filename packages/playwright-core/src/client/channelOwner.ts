@@ -15,17 +15,20 @@
  */
 
 import { getMetainfo } from '@isomorphic/protocolMetainfo';
-import { stringifyStackFrames } from '@isomorphic/stackTrace';
-import { EventEmitter } from './eventEmitter';
-import { ValidationError, maybeFindValidator  } from '../protocol/validator';
+import { showInternalStackFrames, stringifyStackFrames } from '@utils/stackTrace';
+import { isUnderTest } from '@utils/debug';
+import { debugLogger } from '@utils/debugLogger';
+import { currentZone } from '@utils/zones';
+import { ValidationError, maybeFindValidator } from '@protocol/validator';
+import { EventEmitter, omitsArgs } from './eventEmitter';
 import { captureLibraryStackTrace } from './clientStackTrace';
 
 import type { ClientInstrumentation } from './clientInstrumentation';
 import type { Connection } from './connection';
+import type { ListenerOptions } from './eventEmitter';
 import type { Logger } from './types';
-import type { ValidatorContext } from '../protocol/validator';
-import type { Platform } from '@isomorphic/platform';
-import type * as channels from '@protocol/channels';
+import type { ValidatorContext } from '@protocol/validator';
+import type * as channels from './channels';
 
 type Listener = (...args: any[]) => void;
 
@@ -45,7 +48,7 @@ export abstract class ChannelOwner<T extends channels.Channel = channels.Channel
 
   constructor(parent: ChannelOwner | Connection, type: string, guid: string, initializer: channels.InitializerTraits<T>) {
     const connection = parent instanceof ChannelOwner ? parent._connection : parent;
-    super(connection._platform);
+    super();
     this.setMaxListeners(0);
     this._connection = connection;
     this._type = type;
@@ -59,7 +62,7 @@ export abstract class ChannelOwner<T extends channels.Channel = channels.Channel
       this._logger = this._parent._logger;
     }
 
-    this._channel = this._createChannel(new EventEmitter(connection._platform));
+    this._channel = this._createChannel(new EventEmitter());
     this._initializer = initializer;
   }
 
@@ -67,44 +70,64 @@ export abstract class ChannelOwner<T extends channels.Channel = channels.Channel
     this._eventToSubscriptionMapping = mapping;
   }
 
-  private _updateSubscription(event: string | symbol, enabled: boolean) {
-    const protocolEvent = this._eventToSubscriptionMapping.get(String(event));
+  _updateSubscription(event: string | symbol, enabled: boolean) {
+    this._sendSubscription(this._subscriptionFor(event, false), enabled);
+  }
+
+  private _sendSubscription(protocolEvent: string | undefined, enabled: boolean) {
     if (protocolEvent)
       (this._channel as any).updateSubscription({ event: protocolEvent, enabled }).catch(() => {});
   }
 
-  override on(event: string | symbol, listener: Listener): this {
-    if (!this.listenerCount(event))
-      this._updateSubscription(event, true);
-    super.on(event, listener);
+  private _subscriptionFor(event: string | symbol, omitArgs: boolean): string | undefined {
+    const mapping = this._eventToSubscriptionMapping;
+    return (omitArgs && mapping.get(`${String(event)}:omitArgs`)) || mapping.get(String(event));
+  }
+
+  private _hasSubscribers(event: string | symbol, protocolEvent: string | undefined): boolean {
+    return this.rawListeners(event).some(listener => this._subscriptionFor(event, omitsArgs(listener)) === protocolEvent);
+  }
+
+  private _subscribe(event: string | symbol, options?: ListenerOptions) {
+    const protocolEvent = this._subscriptionFor(event, !!options?.omitArgs);
+    if (!this._hasSubscribers(event, protocolEvent))
+      this._sendSubscription(protocolEvent, true);
+  }
+
+  private _unsubscribe(event: string | symbol) {
+    for (const protocolEvent of new Set([this._subscriptionFor(event, false), this._subscriptionFor(event, true)])) {
+      if (!this._hasSubscribers(event, protocolEvent))
+        this._sendSubscription(protocolEvent, false);
+    }
+  }
+
+  override on(event: string | symbol, listener: Listener, options?: ListenerOptions): this {
+    this._subscribe(event, options);
+    super.on(event, listener, options);
     return this;
   }
 
-  override addListener(event: string | symbol, listener: Listener): this {
-    if (!this.listenerCount(event))
-      this._updateSubscription(event, true);
-    super.addListener(event, listener);
+  override addListener(event: string | symbol, listener: Listener, options?: ListenerOptions): this {
+    this._subscribe(event, options);
+    super.addListener(event, listener, options);
     return this;
   }
 
-  override prependListener(event: string | symbol, listener: Listener): this {
-    if (!this.listenerCount(event))
-      this._updateSubscription(event, true);
-    super.prependListener(event, listener);
+  override prependListener(event: string | symbol, listener: Listener, options?: ListenerOptions): this {
+    this._subscribe(event, options);
+    super.prependListener(event, listener, options);
     return this;
   }
 
   override off(event: string | symbol, listener: Listener): this {
     super.off(event, listener);
-    if (!this.listenerCount(event))
-      this._updateSubscription(event, false);
+    this._unsubscribe(event);
     return this;
   }
 
   override removeListener(event: string | symbol, listener: Listener): this {
     super.removeListener(event, listener);
-    if (!this.listenerCount(event))
-      this._updateSubscription(event, false);
+    this._unsubscribe(event);
     return this;
   }
 
@@ -112,6 +135,16 @@ export abstract class ChannelOwner<T extends channels.Channel = channels.Channel
     child._parent!._objects.delete(child._guid);
     this._objects.set(child._guid, child);
     child._parent = this;
+  }
+
+  _parentOfType(type: string): ChannelOwner<any> | undefined {
+    let parent: ChannelOwner<any> | undefined = this._parent;
+    while (parent) {
+      if (parent._type === type)
+        return parent;
+      parent = parent._parent;
+    }
+    return undefined;
   }
 
   _dispose(reason: 'gc' | undefined) {
@@ -138,7 +171,7 @@ export abstract class ChannelOwner<T extends channels.Channel = channels.Channel
     return {
       tChannelImpl: tChannelImplToWire,
       binary: this._connection.rawBuffers() ? 'buffer' : 'toBase64',
-      isUnderTest: () => this._platform.isUnderTest(),
+      isUnderTest,
     };
   }
 
@@ -149,19 +182,20 @@ export abstract class ChannelOwner<T extends channels.Channel = channels.Channel
           const validator = maybeFindValidator(this._type, prop, 'Params');
           const { internal } = getMetainfo({ type: this._type, method: prop }) || {};
           if (validator) {
-            return async (params: any) => {
+            return async (params: any, options: { signal?: AbortSignal, timeout?: number } = {}) => {
               return await this._wrapApiCall(async apiZone => {
                 const validatedParams = validator(params, '', this._validatorToWireContext());
+                const { signal, timeout = 0 } = options;
                 if (!apiZone.internal && !apiZone.reported) {
                   // Reporting/tracing/logging this api call for the first time.
                   apiZone.reported = true;
                   this._instrumentation.onApiCallBegin(apiZone, { type: this._type, method: prop, params });
-                  logApiCall(this._platform, this._logger, `=> ${apiZone.apiName} started`);
-                  return await this._connection.sendMessageToServer(this, prop, validatedParams, apiZone);
+                  logApiCall(this._logger, `=> ${apiZone.apiName} started`);
+                  return await this._connection.sendMessageToServer(this, prop, validatedParams, { ...apiZone, signal, timeout });
                 }
                 // Since this api call is either internal, or has already been reported/traced once,
                 // passing as internal.
-                return await this._connection.sendMessageToServer(this, prop, validatedParams, { internal: true });
+                return await this._connection.sendMessageToServer(this, prop, validatedParams, { internal: true, signal, timeout });
               }, { internal });
             };
           }
@@ -173,24 +207,27 @@ export abstract class ChannelOwner<T extends channels.Channel = channels.Channel
     return channel;
   }
 
-  async _wrapApiCall<R>(func: (apiZone: ApiZone) => Promise<R>, options?: { internal?: boolean, title?: string }): Promise<R> {
+  async _wrapApiCall<R>(func: (apiZone: ApiZone) => Promise<R>, options?: ApiCallOptions): Promise<R> {
     const logger = this._logger;
-    const existingApiZone = this._platform.zones.current().data<ApiZone>();
+    const existingApiZone = currentZone().data<ApiZone>('apiZone');
     if (existingApiZone)
       return await func(existingApiZone);
 
-    const stackTrace = captureLibraryStackTrace(this._platform);
-    const apiZone: ApiZone = { title: options?.title, apiName: stackTrace.apiName, frames: stackTrace.frames, internal: options?.internal ?? false, reported: false, userData: undefined, stepId: undefined };
+    const stackTrace = captureLibraryStackTrace();
+    let apiName = stackTrace.apiName;
+    if (apiName.startsWith('_') || apiName.includes('._'))
+      apiName = options?.title ?? apiName;
+    const apiZone: ApiZone = { title: options?.title, apiName, frames: stackTrace.frames, internal: options?.internal ?? false, reported: false, userData: undefined, callId: undefined };
 
     try {
-      const result = await this._platform.zones.current().push(apiZone).run(async () => await func(apiZone));
+      const result = await currentZone().with('apiZone', apiZone).run(async () => await func(apiZone));
       if (!options?.internal) {
-        logApiCall(this._platform, logger, `<= ${apiZone.apiName} succeeded`);
+        logApiCall(logger, `<= ${apiZone.apiName} succeeded`);
         this._instrumentation.onApiCallEnd(apiZone);
       }
       return result;
     } catch (e) {
-      const innerError = ((this._platform.showInternalStackFrames() || this._platform.isUnderTest()) && e.stack) ? '\n<inner error>\n' + e.stack : '';
+      const innerError = ((showInternalStackFrames() || isUnderTest()) && e.stack) ? '\n<inner error>\n' + e.stack : '';
       if (apiZone.apiName && !apiZone.apiName.includes('<anonymous>'))
         e.message = apiZone.apiName + ': ' + e.message;
       const stackFrames = '\n' + stringifyStackFrames(stackTrace.frames).join('\n') + innerError;
@@ -200,7 +237,7 @@ export abstract class ChannelOwner<T extends channels.Channel = channels.Channel
         e.stack = '';
       if (!options?.internal) {
         apiZone.error = e;
-        logApiCall(this._platform, logger, `<= ${apiZone.apiName} failed`);
+        logApiCall(logger, `<= ${apiZone.apiName} failed`);
         this._instrumentation.onApiCallEnd(apiZone);
       }
       throw e;
@@ -219,10 +256,31 @@ export abstract class ChannelOwner<T extends channels.Channel = channels.Channel
   }
 }
 
-function logApiCall(platform: Platform, logger: Logger | undefined, message: string) {
+export type ApiCallOptions = { title?: string, internal?: boolean };
+type ApiCallScope = { _wrapApiCall<R>(func: () => Promise<R>, options?: ApiCallOptions): Promise<R> };
+type ApiCallMethod<This> = (this: This, ...args: any[]) => Promise<any>;
+
+export function apiCall(options?: { title?: string }) {
+  return wrapApiCallDecorator(options);
+}
+
+export const internal = wrapApiCallDecorator({ internal: true });
+
+function wrapApiCallDecorator(options: ApiCallOptions | undefined) {
+  return function<This extends ApiCallScope, T extends ApiCallMethod<This>>(method: T, context: ClassMethodDecoratorContext<This, T>): T {
+    const wrapper = function(this: This, ...args: any[]) {
+      return this._wrapApiCall(() => method.apply(this, args), options);
+    };
+    // Stack traces name the wrapper after the method, api name is derived from the stack.
+    Object.defineProperty(wrapper, 'name', { value: context.name });
+    return wrapper as T;
+  };
+}
+
+function logApiCall(logger: Logger | undefined, message: string) {
   if (logger && logger.isEnabled('api', 'info'))
     logger.log('api', 'info', message, [], { color: 'cyan' });
-  platform.log('api', message);
+  debugLogger.log('api', message);
 }
 
 function tChannelImplToWire(names: '*' | string[], arg: any, path: string, context: ValidatorContext) {
@@ -238,6 +296,6 @@ type ApiZone = {
   internal?: boolean;
   reported: boolean;
   userData: any;
-  stepId?: string;
+  callId?: string;
   error?: Error;
 };

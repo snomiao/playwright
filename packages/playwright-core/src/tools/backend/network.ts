@@ -19,6 +19,8 @@ import fs from 'fs';
 import * as z from 'zod';
 
 import { getExtensionForMimeType, isTextualMimeType } from '@isomorphic/mimeType';
+import { isRegexString } from '@isomorphic/rtti';
+import { truncateDataUrl } from '@isomorphic/stringUtils';
 
 import { defineTool, defineTabTool } from './tool';
 
@@ -31,22 +33,22 @@ const requests = defineTabTool({
   schema: {
     name: 'browser_network_requests',
     title: 'List network requests',
-    description: 'Returns a numbered list of network requests since loading the page. Use browser_network_request with the number to get full details.',
+    description: 'Returns a numbered list of up to 1000 most recent network requests of the page and of its service workers since loading the page. Use browser_network_request with the number to get full details.',
     inputSchema: z.object({
       static: z.boolean().default(false).describe('Whether to include successful static resources like images, fonts, scripts, etc. Defaults to false.'),
-      filter: z.string().optional().describe('Only return requests whose URL matches this regexp (e.g. "/api/.*user").'),
-      filename: z.string().optional().describe('Filename to save the network requests to. If not provided, requests are returned as text.'),
+      filter: z.string().optional().refine(v => !v || isRegexString(v), { message: 'Invalid regular expression' }).describe('Only return requests whose URL matches this regexp (e.g. "/api/.*user").'),
+      all: z.boolean().optional().describe('Include retained network requests from earlier navigations, not just since the last navigation. Defaults to false.'),
+      filename: z.string().optional().describe('File name to save the network requests to. Relative file names are resolved against the workspace root. If not provided, requests are returned as text.'),
     }),
     type: 'readOnly',
   },
 
   handle: async (tab, params, response) => {
-    const allRequests = await tab.requests();
+    const entries = await tab.requests(params.all);
     const filter = params.filter ? new RegExp(params.filter) : undefined;
     const lines: string[] = [];
     let hiddenStaticCount = 0;
-    for (let i = 0; i < allRequests.length; i++) {
-      const request = allRequests[i];
+    for (const { index, request } of entries) {
       if (!params.static && !isFetch(request) && isSuccessfulResponse(request)) {
         hiddenStaticCount++;
         continue;
@@ -56,7 +58,7 @@ const requests = defineTabTool({
         if (!filter.test(request.url()))
           continue;
       }
-      lines.push(`${i + 1}. ${renderRequestLine(request)}`);
+      lines.push(`${index}. ${renderRequestLine(request)}`);
     }
     if (hiddenStaticCount > 0) {
       const optionName = tab.context.config.skillMode ? '--static' : '"static"';
@@ -79,16 +81,16 @@ const request = defineTabTool({
     inputSchema: z.object({
       index: z.number().int().min(1).describe('1-based index of the request, as printed by browser_network_requests.'),
       part: z.enum(REQUEST_PARTS).optional().describe('Return only this part of the request. Omit to return full details.'),
-      filename: z.string().optional().describe('Filename to save the result to. If not provided, output is returned as text.'),
+      filename: z.string().optional().describe('File name to save the result to. Relative file names are resolved against the workspace root. If not provided, output is returned as text.'),
     }),
     type: 'readOnly',
   },
 
   handle: async (tab, params, response) => {
-    const allRequests = await tab.requests();
-    const request = allRequests[params.index - 1];
+    const request = await tab.request(params.index);
     if (!request) {
-      response.addError(`Request #${params.index} not found. Use browser_network_requests to see available indexes.`);
+      const hint = tab.context.config.skillMode ? 'Run requests to see available numbers.' : 'Use browser_network_requests to see available indexes.';
+      response.addError(`Request #${params.index} not found. ${hint}`);
       return;
     }
     if (params.part) {
@@ -127,11 +129,13 @@ export function isFetch(request: playwright.Request): boolean {
 
 export function renderRequestLine(request: playwright.Request): string {
   const response = request.existingResponse();
-  let line = `[${request.method().toUpperCase()}] ${request.url()}`;
+  let line = `[${request.method().toUpperCase()}] ${truncateDataUrl(request.url())}`;
   if (response)
     line += ` => [${response.status()}] ${response.statusText()}`;
   else if (request.failure())
     line += ` => [FAILED] ${request.failure()?.errorText ?? 'Unknown error'}`;
+  if (request.serviceWorker())
+    line += ' (service worker)';
   return line;
 }
 
@@ -139,7 +143,7 @@ function renderRequestDetails(index: number, request: playwright.Request, skillM
   const httpResponse = request.existingResponse();
   const responseHeaders = httpResponse?.headers();
   const lines: string[] = [];
-  lines.push(`#${index} [${request.method().toUpperCase()}] ${request.url()}`);
+  lines.push(`#${index} [${request.method().toUpperCase()}] ${truncateDataUrl(request.url())}`);
 
   lines.push('');
   lines.push('  General');
@@ -163,7 +167,7 @@ function renderRequestDetails(index: number, request: playwright.Request, skillM
   const hints: string[] = [];
   if (request.postData())
     hints.push(partHint(skillMode, 'request-body', index));
-  if (canHaveResponseBody(httpResponse))
+  if (canHaveResponseBody(httpResponse) && !isOpenEventStream(request))
     hints.push(partHint(skillMode, 'response-body', index));
   if (hints.length)
     lines.push('', ...hints);
@@ -176,6 +180,12 @@ function partHint(skillMode: boolean, part: 'request-body' | 'response-body', in
   return skillMode
     ? `Run \`${part} ${index}\` to read the ${subject}.`
     : `Call browser_network_request with part="${part}" to read the ${subject}.`;
+}
+
+// An event stream can stay open forever, reading its body would block.
+function isOpenEventStream(request: playwright.Request): boolean {
+  const contentType = request.existingResponse()?.headers()['content-type']?.toLowerCase();
+  return contentType?.split(';')[0].trim() === 'text/event-stream' && request.timing().responseEnd < 0;
 }
 
 function canHaveResponseBody(httpResponse: playwright.Response | null): httpResponse is playwright.Response {
@@ -209,9 +219,12 @@ async function renderRequestPart(request: playwright.Request, part: RequestPart,
     return;
   }
   if (part === 'request-body') {
-    const data = request.postData();
-    if (data !== null)
-      await response.addResult('Request body', data, { prefix: 'request', ext: 'txt', suggestedFilename });
+    const data = request.postDataBuffer();
+    if (data === null)
+      return;
+    const contentType = request.headers()['content-type'];
+    const isTextual = isTextualMimeType(contentType ?? '');
+    await response.addResult('Request body', isTextual ? data.toString('utf-8') : data, { prefix: 'request', ext: getExtensionForMimeType(contentType), suggestedFilename });
     return;
   }
   const httpResponse = request.existingResponse();
@@ -222,6 +235,10 @@ async function renderRequestPart(request: playwright.Request, part: RequestPart,
     return;
   }
   // response-body
+  if (isOpenEventStream(request)) {
+    response.addError('Response body is not available while the text/event-stream response is open.');
+    return;
+  }
   const contentType = httpResponse.headers()['content-type'];
   if (isTextualMimeType(contentType ?? '')) {
     let text: string;
@@ -255,7 +272,7 @@ async function saveResponseBody(request: playwright.Request, response: ToolRespo
   if (!body.length)
     return undefined;
   const ext = getExtensionForMimeType(httpResponse.headers()['content-type']);
-  const resolved = await response.resolveClientFile({ prefix: 'response', ext, suggestedFilename }, 'Response body');
+  const resolved = await response.resolveClientOutputFile({ prefix: 'response', ext, suggestedFilename }, 'Response body');
   await fs.promises.writeFile(resolved.fileName, body);
   return resolved.relativeName;
 }
@@ -274,7 +291,7 @@ const networkStateSet = defineTool({
   },
 
   handle: async (context, params, response) => {
-    const browserContext = await context.ensureBrowserContext();
+    const browserContext = await context.currentBrowserContext();
     const offline = params.state === 'offline';
     await browserContext.setOffline(offline);
     response.addTextResult(`Network is now ${params.state}`);

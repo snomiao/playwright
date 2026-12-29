@@ -99,11 +99,27 @@ test('open without url opens about:blank', async ({ cli }) => {
   expect(output).toContain('- Page URL: about:blank');
 });
 
+test('open with bare 127.0.0.1 and port', async ({ cli, server }) => {
+  const { output } = await cli('open', '127.0.0.1:' + server.PORT);
+  expect(output).toContain(`- Page URL: http://127.0.0.1:${server.PORT}/`);
+});
+
+test('open with bare localhost and port', async ({ cli, server }) => {
+  const { output } = await cli('open', 'localhost:' + server.PORT);
+  expect(output).toContain(`- Page URL: http://localhost:${server.PORT}/`);
+});
+
 test('tab-new with url', async ({ cli, server }) => {
   await cli('open');
   const { output } = await cli('tab-new', server.HELLO_WORLD);
   expect(output).toContain(`- 0: [](about:blank)`);
   expect(output).toContain(`- 1: (current) [Title](${server.HELLO_WORLD})`);
+});
+
+test('tab-new with isolated context', async ({ cli, server }) => {
+  await cli('open');
+  const { output } = await cli('tab-new', server.HELLO_WORLD, '--isolated-context=alice');
+  expect(output).toContain(`- 1: (current) [Title](${server.HELLO_WORLD}) [isolatedContext: alice]`);
 });
 
 test('run-code', async ({ cli, server }) => {

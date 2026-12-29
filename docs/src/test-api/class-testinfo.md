@@ -9,7 +9,7 @@ import { test, expect } from '@playwright/test';
 
 test('basic test', async ({ page }, testInfo) => {
   expect(testInfo.title).toBe('basic test');
-  await page.screenshot(testInfo.outputPath('screenshot.png'));
+  await page.screenshot({ path: testInfo.outputPath('screenshot.png') });
 });
 ```
 
@@ -135,7 +135,7 @@ Errors thrown during test execution, if any.
 
 ## property: TestInfo.expectedStatus
 * since: v1.10
-- type: <[TestStatus]<"passed"|"failed"|"timedOut"|"skipped"|"interrupted">>
+- type: "TestStatus" <"passed"|"failed"|"timedOut"|"skipped"|"interrupted">
 
 Expected status for the currently running test. This is usually `'passed'`, except for a few cases:
 * `'skipped'` for skipped tests, e.g. with [`method: Test.skip`];
@@ -220,6 +220,12 @@ Tags that apply to the test. Learn more about [tags](../test-annotations.md#tag-
 :::note
 Any changes made to this list while the test is running will not be visible to test reporters.
 :::
+
+## property: TestInfo.locks
+* since: v1.66
+- type: <[Array]<[string]>>
+
+List of locks declared for the test, including locks declared directly on the test and those inherited from enclosing scopes. This property only reflects declared locks and does not indicate whether a lock is currently held. Learn more about [test locks](../test-parallel.md#test-locks).
 
 ## property: TestInfo.testId
 * since: v1.32
@@ -423,7 +429,7 @@ When passing [`option: kind`], multiple name segments are not supported.
 
 ### option: TestInfo.snapshotPath.kind
 * since: v1.53
-- `kind` <[SnapshotKind]<"snapshot"|"screenshot"|"aria">>
+- `kind` "SnapshotKind" <"snapshot"|"screenshot"|"aria">
 
 The snapshot kind controls which snapshot path template is used. See [`property: TestConfig.snapshotPathTemplate`] for more details. Defaults to `'snapshot'`.
 
@@ -440,7 +446,7 @@ Suffix used to differentiate snapshots between multiple test configurations. For
 
 ## property: TestInfo.status
 * since: v1.10
-- type: ?<[TestStatus]<"passed"|"failed"|"timedOut"|"skipped"|"interrupted">>
+- type: "TestStatus" ?<"passed"|"failed"|"timedOut"|"skipped"|"interrupted">
 
 Actual status for the currently running test. Available after the test has finished in [`method: Test.afterEach`] hook and fixtures.
 

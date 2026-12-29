@@ -3,69 +3,45 @@
   "browsers": [
     {
       "name": "chromium",
-      "revision": "1223",
+      "revision": "1260",
       "installByDefault": true,
-      "browserVersion": "148.0.7778.96",
+      "browserVersion": "161.0.8219.4",
       "title": "Chrome for Testing"
     },
     {
       "name": "chromium-headless-shell",
-      "revision": "1223",
+      "revision": "1260",
       "installByDefault": true,
-      "browserVersion": "148.0.7778.96",
+      "browserVersion": "161.0.8219.4",
       "title": "Chrome Headless Shell"
     },
     {
-      "name": "chromium-tip-of-tree",
-      "revision": "1427",
-      "installByDefault": false,
-      "browserVersion": "149.0.7827.0",
-      "title": "Chrome Canary for Testing"
-    },
-    {
-      "name": "chromium-tip-of-tree-headless-shell",
-      "revision": "1427",
-      "installByDefault": false,
-      "browserVersion": "149.0.7827.0",
-      "title": "Chrome Canary Headless Shell"
-    },
-    {
       "name": "firefox",
-      "revision": "1522",
+      "revision": "1589",
       "installByDefault": true,
-      "browserVersion": "150.0.2",
+      "browserVersion": "162.0.1",
       "title": "Firefox"
     },
     {
-      "name": "firefox-beta",
-      "revision": "1512",
-      "installByDefault": false,
-      "browserVersion": "151.0b5",
-      "title": "Firefox Beta"
-    },
-    {
       "name": "webkit",
-      "revision": "2287",
+      "revision": "2417",
       "installByDefault": true,
       "revisionOverrides": {
         "mac14": "2251",
-        "mac14-arm64": "2251",
-        "debian11-x64": "2105",
-        "debian11-arm64": "2105",
-        "ubuntu20.04-x64": "2092",
-        "ubuntu20.04-arm64": "2092"
+        "mac14-arm64": "2251"
       },
-      "browserVersion": "26.4",
+      "browserVersion": "27.2",
+      "repository": "https://github.com/WebKit/WebKit",
+      "baseHash": "d0e8a3a41a4bcd70b457466fa332d8ec11a5502e",
+      "canonicalRevision": "331545",
       "title": "WebKit"
     },
     {
       "name": "ffmpeg",
-      "revision": "1011",
+      "revision": "1014",
       "installByDefault": true,
-      "revisionOverrides": {
-        "mac12": "1010",
-        "mac12-arm64": "1010"
-      }
+      "repository": "https://github.com/FFmpeg/FFmpeg",
+      "baseHash": "74e4393595cf2b5857f0da925c4e0dd74ea306e5"
     },
     {
       "name": "winldd",

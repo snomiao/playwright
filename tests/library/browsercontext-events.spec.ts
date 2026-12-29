@@ -15,9 +15,52 @@
  */
 
 import { browserTest as test, expect } from '../config/browserTest';
-import type { ElementHandle } from 'playwright-core';
+import type { ConsoleMessage, ElementHandle } from 'playwright-core';
 
-test('console event should work @smoke', async ({ page }) => {
+test('BC-090 should omit context console arguments with a regular page listener', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/45032' } }, async ({ context, page }) => {
+  const textMessages: ConsoleMessage[] = [];
+  context.on('console', message => textMessages.push(message), { omitArgs: true });
+  const [message] = await Promise.all([
+    page.waitForEvent('console'),
+    page.evaluate(() => console.log({ foo: 'bar' })),
+  ]);
+  expect(textMessages).toHaveLength(1);
+  expect(textMessages[0].text()).toBe(message.text());
+  expect(textMessages[0].args()).toEqual([]);
+  expect(await message.args()[0].jsonValue()).toEqual({ foo: 'bar' });
+});
+
+test('BC-091 should not transfer omitted console arguments from unrelated pages', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/45032' } }, async ({ context, page }) => {
+  const otherPage = await context.newPage();
+  const messages: ConsoleMessage[] = [];
+  page.on('console', message => messages.push(message), { omitArgs: true });
+  const channel = (context as typeof context & { _channel: { on(event: string, listener: (message: unknown) => void): void } })._channel;
+  const events: unknown[] = [];
+  channel.on('console', message => events.push(message));
+  await otherPage.evaluate(() => console.log({ unrelated: true }));
+  expect(events).toHaveLength(0);
+  expect(messages).toHaveLength(0);
+  await page.evaluate(() => console.log({ related: true }));
+  expect(events).toHaveLength(1);
+  expect(messages).toHaveLength(1);
+  expect(messages[0].args()).toEqual([]);
+});
+
+test('BC-092 should omit console arguments with a regular listener on another page', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/45032' } }, async ({ context, page }) => {
+  const otherPage = await context.newPage();
+  otherPage.on('console', () => {});
+  const messages: ConsoleMessage[] = [];
+  page.on('console', message => messages.push(message), { omitArgs: true });
+  const channel = (context as typeof context & { _channel: { on(event: string, listener: (message: { args?: unknown[] }) => void): void } })._channel;
+  const events: { args?: unknown[] }[] = [];
+  channel.on('console', message => events.push(message));
+  await page.evaluate(() => console.log({ foo: 'bar' }));
+  expect(messages).toHaveLength(1);
+  expect(events).toHaveLength(1);
+  expect(events[0].args).toBe(undefined);
+});
+
+test('BC-032 console event should work @smoke', async ({ page }) => {
   const [, message] = await Promise.all([
     page.evaluate(() => console.log('hello')),
     page.context().waitForEvent('console'),
@@ -27,7 +70,7 @@ test('console event should work @smoke', async ({ page }) => {
   expect(message.page()).toBe(page);
 });
 
-test('console event should work with element handles', async ({ page }) => {
+test('BC-033 console event should work with element handles', async ({ page }) => {
   await page.setContent('<body>hello</body>');
   const [message] = await Promise.all([
     page.context().waitForEvent('console'),
@@ -38,7 +81,7 @@ test('console event should work with element handles', async ({ page }) => {
   await (body as ElementHandle).click();
 });
 
-test('console event should work in popup', async ({ page }) => {
+test('BC-034 console event should work in popup', async ({ page }) => {
   const [, message, popup] = await Promise.all([
     page.evaluate(() => {
       const win = window.open('');
@@ -52,7 +95,7 @@ test('console event should work in popup', async ({ page }) => {
   expect(message.page()).toBe(popup);
 });
 
-test('console event should work in popup 2', async ({ page, browserName, isBidi }) => {
+test('BC-035 console event should work in popup 2', async ({ page, browserName, isBidi }) => {
   test.fixme(browserName === 'firefox' && !isBidi, 'console message from javascript: url is not reported at all');
 
   const [, message, popup] = await Promise.all([
@@ -69,7 +112,7 @@ test('console event should work in popup 2', async ({ page, browserName, isBidi 
   expect(message.page()).toBe(popup);
 });
 
-test('console event should work in immediately closed popup', async ({ page, browserName, isBidi }) => {
+test('BC-036 console event should work in immediately closed popup', async ({ page, browserName, isBidi }) => {
   test.fixme(browserName === 'firefox' && !isBidi, 'console message is not reported at all');
 
   const [, message, popup] = await Promise.all([
@@ -86,7 +129,7 @@ test('console event should work in immediately closed popup', async ({ page, bro
   expect(message.page()).toBe(popup);
 });
 
-test('dialog event should work @smoke', async ({ page }) => {
+test('BC-037 dialog event should work @smoke', async ({ page }) => {
   const promise = page.evaluate(() => prompt('hey?'));
   const [dialog1, dialog2] = await Promise.all([
     page.context().waitForEvent('dialog'),
@@ -100,7 +143,20 @@ test('dialog event should work @smoke', async ({ page }) => {
   expect(await promise).toBe('hello');
 });
 
-test('dialog event should work in popup', async ({ page }) => {
+test('BC-038 dialogclosed event should work', async ({ page }) => {
+  const promise = page.evaluate(() => prompt('hey?'));
+  const dialog = await page.context().waitForEvent('dialog');
+  const [closed1, closed2] = await Promise.all([
+    page.context().waitForEvent('dialogclosed'),
+    page.waitForEvent('dialogclosed'),
+    dialog.accept('hello'),
+  ]);
+  expect(closed1).toBe(dialog);
+  expect(closed2).toBe(dialog);
+  expect(await promise).toBe('hello');
+});
+
+test('BC-039 dialog event should work in popup', async ({ page }) => {
   const promise = page.evaluate(() => {
     const win = window.open('');
     return (win as any).prompt('hey?');
@@ -117,8 +173,8 @@ test('dialog event should work in popup', async ({ page }) => {
   expect(await promise).toBe('hello');
 });
 
-test('dialog event should work in popup 2', async ({ page, browserName }) => {
-  test.fixme(browserName === 'firefox', 'dialog from javascript: url is not reported at all');
+test('BC-040 dialog event should work in popup 2', async ({ page, browserName, isBidi }) => {
+  test.fixme(browserName === 'firefox' && !isBidi, 'dialog from javascript: url is not reported at all');
 
   const promise = page.evaluate(async () => {
     window.open('javascript:prompt("hey?")');
@@ -132,7 +188,7 @@ test('dialog event should work in popup 2', async ({ page, browserName }) => {
   await promise;
 });
 
-test('dialog event should work in immediately closed popup', async ({ page }) => {
+test('BC-041 dialog event should work in immediately closed popup', async ({ page }) => {
   const promise = page.evaluate(async () => {
     const win = window.open()!;
     const result = (win as any).prompt('hey?');
@@ -151,7 +207,7 @@ test('dialog event should work in immediately closed popup', async ({ page }) =>
   expect(await promise).toBe('hello');
 });
 
-test('dialog event should work with inline script tag', async ({ page, server }) => {
+test('BC-042 dialog event should work with inline script tag', async ({ page, server }) => {
   server.setRoute('/popup.html', (req, res) => {
     res.setHeader('content-type', 'text/html');
     res.end(`<script>window.result = prompt('hey?')</script>`);
@@ -173,7 +229,7 @@ test('dialog event should work with inline script tag', async ({ page, server })
   await expect.poll(() => popup.evaluate('window.result')).toBe('hello');
 });
 
-test('weberror event should work', async ({ page }) => {
+test('BC-043 weberror event should work', async ({ page }) => {
   const [webError] = await Promise.all([
     page.context().waitForEvent('weberror'),
     page.setContent('<script>throw new Error("boom")</script>'),
@@ -182,7 +238,7 @@ test('weberror event should work', async ({ page }) => {
   expect(webError.error().stack).toContain('boom');
 });
 
-test('weberror event should include location', async ({ page, server }) => {
+test('BC-044 weberror event should include location', async ({ page, server }) => {
   server.setRoute('/error.js', (req, res) => {
     res.setHeader('content-type', 'application/javascript');
     res.end(`
@@ -209,7 +265,7 @@ test('weberror event should include location', async ({ page, server }) => {
   expect(location.column).toBeGreaterThan(0); // column is not consistent across browsers
 });
 
-test('pageload event should work @smoke', async ({ page, server }) => {
+test('BC-045 pageload event should work @smoke', async ({ page, server }) => {
   const [eventPage] = await Promise.all([
     page.context().waitForEvent('pageload'),
     page.goto(server.EMPTY_PAGE),
@@ -217,7 +273,7 @@ test('pageload event should work @smoke', async ({ page, server }) => {
   expect(eventPage).toBe(page);
 });
 
-test('framenavigated event should work @smoke', async ({ page, server }) => {
+test('BC-046 framenavigated event should work @smoke', async ({ page, server }) => {
   const [frame] = await Promise.all([
     page.context().waitForEvent('framenavigated'),
     page.goto(server.EMPTY_PAGE),
@@ -226,7 +282,7 @@ test('framenavigated event should work @smoke', async ({ page, server }) => {
   expect(frame.url()).toBe(server.EMPTY_PAGE);
 });
 
-test('pageclose event should work @smoke', async ({ context }) => {
+test('BC-047 pageclose event should work @smoke', async ({ context }) => {
   const page = await context.newPage();
   const [closed] = await Promise.all([
     context.waitForEvent('pageclose'),
@@ -235,7 +291,7 @@ test('pageclose event should work @smoke', async ({ context }) => {
   expect(closed).toBe(page);
 });
 
-test('frameattached event should work @smoke', async ({ page, server }) => {
+test('BC-048 frameattached event should work @smoke', async ({ page, server }) => {
   await page.goto(server.EMPTY_PAGE);
   const [frame] = await Promise.all([
     page.context().waitForEvent('frameattached'),
@@ -248,7 +304,7 @@ test('frameattached event should work @smoke', async ({ page, server }) => {
   expect(frame.parentFrame()).toBe(page.mainFrame());
 });
 
-test('framedetached event should work @smoke', async ({ page, server }) => {
+test('BC-049 framedetached event should work @smoke', async ({ page, server }) => {
   await page.goto(server.EMPTY_PAGE);
   await page.evaluate(() => {
     const iframe = document.createElement('iframe');
@@ -264,7 +320,7 @@ test('framedetached event should work @smoke', async ({ page, server }) => {
   expect(frame.parentFrame()).toBe(page.mainFrame());
 });
 
-test('download event should work @smoke', async ({ page, server }) => {
+test('BC-050 download event should work @smoke', async ({ page, server }) => {
   server.setRoute('/download', (req, res) => {
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Disposition', 'attachment; filename=file.txt');

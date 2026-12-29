@@ -43,7 +43,7 @@ const __testHookLookup = (hostname: string): LookupAddress[] => {
     throw new Error(`Failed to resolve hostname: ${hostname}`);
 };
 
-it('should store cookie from Set-Cookie header', async ({ request, server }) => {
+it('FE-054 should store cookie from Set-Cookie header', async ({ request, server }) => {
   server.setRoute('/setcookie.html', (req, res) => {
     res.setHeader('Set-Cookie', ['a=b', 'c=d; max-age=3600; domain=b.one.com; path=/input', 'e=f; domain=b.one.com; path=/input/subfolder']);
     res.end();
@@ -56,7 +56,178 @@ it('should store cookie from Set-Cookie header', async ({ request, server }) => 
   expect(serverRequest.headers.cookie).toBe('c=d');
 });
 
-it('should filter outgoing cookies by path', async ({ request, server }) => {
+it('FE-055 addCookies should add cookies to the cookie jar', async ({ request, server }) => {
+  await request.addCookies([
+    { name: 'a', value: 'b', url: server.EMPTY_PAGE },
+    { name: 'c', value: 'd', domain: 'localhost', path: '/input', httpOnly: true, sameSite: 'Strict' },
+    { name: 'e', value: 'f', domain: 'other.com', path: '/' },
+  ]);
+  const [serverRequest] = await Promise.all([
+    server.waitForRequest('/input/button.html'),
+    request.get(`${server.PREFIX}/input/button.html`)
+  ]);
+  expect(serverRequest.headers.cookie).toBe('c=d; a=b');
+  const state = await request.storageState();
+  expect(state.cookies).toEqual([
+    { name: 'a', value: 'b', domain: 'localhost', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' },
+    { name: 'c', value: 'd', domain: 'localhost', path: '/input', expires: -1, httpOnly: true, secure: false, sameSite: 'Strict' },
+    { name: 'e', value: 'f', domain: 'other.com', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' },
+  ]);
+});
+
+it('FE-056 addCookies should validate cookies', async ({ request }) => {
+  const error = await request.addCookies([{ name: 'a', value: 'b' }]).catch(e => e);
+  expect(error.message).toContain('Cookie should have a url or a domain/path pair');
+});
+
+it('FE-057 cookies should return cookies filtered by urls', async ({ request, server }) => {
+  await request.addCookies([
+    { name: 'a', value: 'b', domain: 'localhost', path: '/' },
+    { name: 'c', value: 'd', domain: 'localhost', path: '/input' },
+    { name: 'e', value: 'f', domain: '.one.com', path: '/' },
+    { name: 'g', value: 'h', domain: 'two.com', path: '/', secure: true },
+  ]);
+  expect((await request.cookies()).map(c => c.name)).toEqual(['a', 'c', 'e', 'g']);
+  expect((await request.cookies(server.EMPTY_PAGE)).map(c => c.name)).toEqual(['a']);
+  expect((await request.cookies(`${server.PREFIX}/input/button.html`)).map(c => c.name)).toEqual(['a', 'c']);
+  expect((await request.cookies(['http://sub.one.com/', 'http://two.com/'])).map(c => c.name)).toEqual(['e']);
+  expect((await request.cookies(['http://sub.one.com/', 'https://two.com/'])).map(c => c.name)).toEqual(['e', 'g']);
+  expect(await request.cookies('http://other.com/')).toEqual([]);
+});
+
+it('FE-058 cookies should only return cookies that apply to the url', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43078' },
+}, async ({ request }) => {
+  await request.addCookies([
+    { name: 'hostonly', value: 'v', domain: 'one.com', path: '/api' },
+    { name: 'subdomains', value: 'v', domain: '.one.com', path: '/api' },
+    { name: 'slash', value: 'v', domain: 'one.com', path: '/foo/' },
+  ]);
+  const names = async (url: string) => (await request.cookies(url)).map(c => c.name);
+  expect(await names('http://one.com/api')).toEqual(['hostonly', 'subdomains']);
+  expect(await names('http://one.com/api/x')).toEqual(['hostonly', 'subdomains']);
+  expect(await names('http://one.com/apiv2')).toEqual([]);
+  expect(await names('http://sub.one.com/api')).toEqual(['subdomains']);
+  expect(await names('http://notone.com/api')).toEqual([]);
+  expect(await names('http://one.com/foo')).toEqual([]);
+  expect(await names('http://one.com/foo/')).toEqual(['slash']);
+  expect(await names('http://one.com/foo/bar')).toEqual(['slash']);
+});
+
+it('FE-059 should only send cookies that apply to the url', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43078' },
+}, async ({ request, server }) => {
+  server.setRoute('/setcookie.html', (req, res) => {
+    res.setHeader('Set-Cookie', ['hostonly=v; path=/api', 'subdomains=v; domain=one.com; path=/api', 'slash=v; path=/foo/']);
+    res.end();
+  });
+  await request.get(`http://one.com:${server.PORT}/setcookie.html`, { __testHookLookup } as any);
+  const sent = async (host: string, path: string) => {
+    const [serverRequest] = await Promise.all([
+      server.waitForRequest(path),
+      request.get(`http://${host}:${server.PORT}${path}`, { __testHookLookup } as any),
+    ]);
+    return serverRequest.headers.cookie;
+  };
+  expect(await sent('one.com', '/api')).toBe('hostonly=v; subdomains=v');
+  expect(await sent('one.com', '/api/x')).toBe('hostonly=v; subdomains=v');
+  expect(await sent('one.com', '/apiv2')).toBe(undefined);
+  expect(await sent('sub.one.com', '/api')).toBe('subdomains=v');
+  expect(await sent('one.com', '/foo')).toBe(undefined);
+  expect(await sent('one.com', '/foo/')).toBe('slash=v');
+  expect(await sent('one.com', '/foo/bar')).toBe('slash=v');
+});
+
+it('FE-060 cookies should include cookies from Set-Cookie header', async ({ request, server }) => {
+  server.setRoute('/setcookie.html', (req, res) => {
+    res.setHeader('Set-Cookie', ['a=b; HttpOnly; SameSite=Strict', 'c=d; path=/input']);
+    res.end();
+  });
+  await request.get(`${server.PREFIX}/setcookie.html`);
+  expect(await request.cookies()).toEqual([
+    { name: 'a', value: 'b', domain: 'localhost', path: '/', expires: -1, httpOnly: true, secure: false, sameSite: 'Strict' },
+    { name: 'c', value: 'd', domain: 'localhost', path: '/input', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' },
+  ]);
+});
+
+it('FE-061 clearCookies should remove all cookies', async ({ request, server }) => {
+  await request.addCookies([
+    { name: 'a', value: 'b', url: server.EMPTY_PAGE },
+    { name: 'c', value: 'd', domain: 'one.com', path: '/' },
+  ]);
+  await request.clearCookies();
+  expect(await request.cookies()).toEqual([]);
+  const [serverRequest] = await Promise.all([
+    server.waitForRequest('/empty.html'),
+    request.get(server.EMPTY_PAGE),
+  ]);
+  expect(serverRequest.headers.cookie).toBeUndefined();
+});
+
+it('FE-062 clearCookies should filter by name, domain and path', async ({ request }) => {
+  await request.addCookies([
+    { name: 'session', value: '1', domain: 'one.com', path: '/' },
+    { name: 'session', value: '2', domain: 'two.com', path: '/' },
+    { name: 'session', value: '3', domain: 'two.com', path: '/api' },
+    { name: 'other', value: '4', domain: 'one.com', path: '/' },
+  ]);
+  const values = async () => (await request.cookies()).map(c => c.value).sort();
+
+  await request.clearCookies({ name: 'session', domain: 'two.com', path: '/api' });
+  expect(await values()).toEqual(['1', '2', '4']);
+
+  await request.clearCookies({ domain: /one\.com$/ });
+  expect(await values()).toEqual(['2']);
+
+  await request.clearCookies({ name: /^sess/ });
+  expect(await values()).toEqual([]);
+});
+
+it('FE-063 clearCookies should remove nameless cookies by empty name', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43112' },
+}, async ({ request }) => {
+  await request.addCookies([
+    { name: '', value: 'nameless', domain: 'one.com', path: '/' },
+    { name: 'session', value: 'secret', domain: 'one.com', path: '/' },
+  ]);
+  await request.clearCookies({ name: '' });
+  expect((await request.cookies()).map(c => c.name)).toEqual(['session']);
+});
+
+it('FE-064 should send nameless cookies as value only', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43155' },
+}, async ({ request, server }) => {
+  await request.addCookies([
+    { name: '', value: 'nameless', url: server.EMPTY_PAGE },
+    { name: 'a', value: 'b', url: server.EMPTY_PAGE },
+  ]);
+  const [serverRequest] = await Promise.all([
+    server.waitForRequest('/empty.html'),
+    request.get(server.EMPTY_PAGE),
+  ]);
+  expect(serverRequest.headers.cookie).toBe('nameless; a=b');
+});
+
+it('FE-065 should store Set-Cookie without equals sign as nameless cookie', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43155' },
+}, async ({ request, server }) => {
+  server.setRoute('/setcookie.html', (req, res) => {
+    res.setHeader('Set-Cookie', ['token; path=/', 'a=; path=/']);
+    res.end();
+  });
+  await request.get(`${server.PREFIX}/setcookie.html`);
+  expect((await request.cookies()).map(c => ({ name: c.name, value: c.value }))).toEqual([
+    { name: '', value: 'token' },
+    { name: 'a', value: '' },
+  ]);
+  const [serverRequest] = await Promise.all([
+    server.waitForRequest('/empty.html'),
+    request.get(server.EMPTY_PAGE),
+  ]);
+  expect(serverRequest.headers.cookie).toBe('token; a=');
+});
+
+it('FE-066 should filter outgoing cookies by path', async ({ request, server }) => {
   server.setRoute('/setcookie.html', (req, res) => {
     res.setHeader('Set-Cookie', ['a=v; path=/input/subfolder', 'b=v; path=/input', 'c=v;']);
     res.end();
@@ -69,7 +240,22 @@ it('should filter outgoing cookies by path', async ({ request, server }) => {
   expect(serverRequest.headers.cookie).toBe('b=v; c=v');
 });
 
-it('should filter outgoing cookies by domain', async ({ request, server }) => {
+it('FE-191 should send cookies with longer paths first', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44683' },
+}, async ({ request, server }) => {
+  server.setRoute('/setcookie.html', (req, res) => {
+    res.setHeader('Set-Cookie', ['sid=site; path=/', 'sid=input; path=/input', 'theme=dark; path=/', 'sid=subfolder; path=/input/subfolder']);
+    res.end();
+  });
+  await request.get(`${server.PREFIX}/setcookie.html`);
+  const [serverRequest] = await Promise.all([
+    server.waitForRequest('/input/subfolder/page.html'),
+    request.get(`${server.PREFIX}/input/subfolder/page.html`)
+  ]);
+  expect(serverRequest.headers.cookie).toBe('sid=subfolder; sid=input; sid=site; theme=dark');
+});
+
+it('FE-067 should filter outgoing cookies by domain', async ({ request, server }) => {
   server.setRoute('/setcookie.html', (req, res) => {
     res.setHeader('Set-Cookie', ['a=v; domain=one.com', 'b=v; domain=.b.one.com', 'c=v; domain=other.com']);
     res.end();
@@ -88,7 +274,7 @@ it('should filter outgoing cookies by domain', async ({ request, server }) => {
   expect(serverRequest2.headers.cookie).toBeFalsy();
 });
 
-it('should do case-insensitive match of cookie domain', async ({ request, server }) => {
+it('FE-068 should do case-insensitive match of cookie domain', async ({ request, server }) => {
   server.setRoute('/setcookie.html', (req, res) => {
     res.setHeader('Set-Cookie', ['a=v; domain=One.com', 'b=v; domain=.B.oNe.com']);
     res.end();
@@ -101,7 +287,7 @@ it('should do case-insensitive match of cookie domain', async ({ request, server
   expect(serverRequest.headers.cookie).toBe('a=v; b=v');
 });
 
-it('should do case-insensitive match of request domain', async ({ request, server }) => {
+it('FE-069 should do case-insensitive match of request domain', async ({ request, server }) => {
   server.setRoute('/setcookie.html', (req, res) => {
     res.setHeader('Set-Cookie', ['a=v; domain=one.com', 'b=v; domain=.b.one.com']);
     res.end();
@@ -114,7 +300,7 @@ it('should do case-insensitive match of request domain', async ({ request, serve
   expect(serverRequest.headers.cookie).toBe('a=v; b=v');
 });
 
-it('should send secure cookie over https', async ({ request, server, httpsServer }) => {
+it('FE-070 should send secure cookie over https', async ({ request, server, httpsServer }) => {
   server.setRoute('/setcookie.html', (req, res) => {
     res.setHeader('Set-Cookie', ['a=v; secure', 'b=v']);
     res.end();
@@ -127,7 +313,7 @@ it('should send secure cookie over https', async ({ request, server, httpsServer
   expect(serverRequest.headers.cookie).toBe('a=v; b=v');
 });
 
-it('should send secure cookie over http for localhost', async ({ request, server }) => {
+it('FE-071 should send secure cookie over http for localhost', async ({ request, server }) => {
   server.setRoute('/setcookie.html', (req, res) => {
     res.setHeader('Set-Cookie', ['a=v; secure', 'b=v']);
     res.end();
@@ -140,7 +326,7 @@ it('should send secure cookie over http for localhost', async ({ request, server
   expect(serverRequest.headers.cookie).toBe('a=v; b=v');
 });
 
-it('should send secure cookie over http for subdomains of localhost', async ({ request, server }) => {
+it('FE-072 should send secure cookie over http for subdomains of localhost', async ({ request, server }) => {
   server.setRoute('/setcookie.html', (req, res) => {
     res.setHeader('Set-Cookie', ['a=v; secure', 'b=v']);
     res.end();
@@ -154,7 +340,24 @@ it('should send secure cookie over http for subdomains of localhost', async ({ r
   expect(serverRequest.headers.cookie).toBe('a=v; b=v');
 });
 
-it('should send not expired cookies', async ({ request, server }) => {
+for (const host of ['127.0.0.1', '[::1]']) {
+  it(`FE-073 should send secure cookie over http for ${host}`, { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43115' } }, async ({ request, server }) => {
+    server.setRoute('/setcookie.html', (req, res) => {
+      res.setHeader('Set-Cookie', ['a=v; secure', 'b=v']);
+      res.end();
+    });
+    const prefix = `http://${host}:${server.PORT}`;
+    await request.get(`${prefix}/setcookie.html`);
+    const [serverRequest] = await Promise.all([
+      server.waitForRequest('/empty.html'),
+      request.get(`${prefix}/empty.html`)
+    ]);
+    expect(serverRequest.headers.cookie).toBe('a=v; b=v');
+    expect((await request.cookies(`${prefix}/`)).map(c => c.name)).toEqual(['a', 'b']);
+  });
+}
+
+it('FE-074 should send not expired cookies', async ({ request, server }) => {
   server.setRoute('/setcookie.html', (req, res) => {
     const tomorrow = new Date();
     tomorrow.setDate(tomorrow.getDate() + 1);
@@ -169,7 +372,7 @@ it('should send not expired cookies', async ({ request, server }) => {
   expect(serverRequest.headers.cookie).toBe('a=v; b=v');
 });
 
-it('should remove expired cookies', async ({ request, server }) => {
+it('FE-075 should remove expired cookies', async ({ request, server }) => {
   server.setRoute('/setcookie.html', (req, res) => {
     res.setHeader('Set-Cookie', ['a=v', `b=v; expires=${new Date().toUTCString()}`]);
     res.end();
@@ -182,7 +385,7 @@ it('should remove expired cookies', async ({ request, server }) => {
   expect(serverRequest.headers.cookie).toBe('a=v');
 });
 
-it('should remove cookie with negative max-age', async ({ request, server }) => {
+it('FE-076 should remove cookie with negative max-age', async ({ request, server }) => {
   server.setRoute('/setcookie.html', (req, res) => {
     res.setHeader('Set-Cookie', ['a=v; max-age=100000', `b=v; max-age=100000`, 'c=v']);
     res.end();
@@ -201,7 +404,46 @@ it('should remove cookie with negative max-age', async ({ request, server }) => 
   expect(serverRequest.headers.cookie).toBe('c=v');
 });
 
-it('should remove cookie with expires far in the past', async ({ request, server }) => {
+it('FE-077 should prefer max-age over expires regardless of the order', async ({ request, server }) => {
+  it.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43077' });
+
+  const past = 'Thu, 01 Jan 1970 00:00:00 GMT';
+  const future = new Date(Date.now() + 3600_000).toUTCString();
+  server.setRoute('/setcookie.html', (req, res) => {
+    res.setHeader('Set-Cookie', [
+      `a=v; max-age=3600; expires=${past}`,
+      `b=v; expires=${past}; max-age=3600`,
+      `c=v; max-age=-1; expires=${future}`,
+      `d=v; expires=${future}; max-age=-1`,
+    ]);
+    res.end();
+  });
+  await request.get(`${server.PREFIX}/setcookie.html`);
+  const [serverRequest] = await Promise.all([
+    server.waitForRequest('/empty.html'),
+    request.get(server.EMPTY_PAGE)
+  ]);
+  expect(serverRequest.headers.cookie).toBe('a=v; b=v');
+});
+
+it('FE-078 should ignore max-age that is not a number', async ({ request, server }) => {
+  it.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43077' });
+
+  server.setRoute('/setcookie.html', (req, res) => {
+    res.setHeader('Set-Cookie', ['a=v; max-age=-1abc', 'b=v; max-age=3600abc', 'c=v; max-age=']);
+    res.end();
+  });
+  await request.get(`${server.PREFIX}/setcookie.html`);
+  const [serverRequest] = await Promise.all([
+    server.waitForRequest('/empty.html'),
+    request.get(server.EMPTY_PAGE)
+  ]);
+  expect(serverRequest.headers.cookie).toBe('a=v; b=v; c=v');
+  const { cookies } = await request.storageState();
+  expect(cookies.map(c => c.expires)).toEqual([-1, -1, -1]);
+});
+
+it('FE-079 should remove cookie with expires far in the past', async ({ request, server }) => {
   server.setRoute('/setcookie.html', (req, res) => {
     res.setHeader('Set-Cookie', ['a=v; max-age=1000000']);
     res.end();
@@ -219,7 +461,19 @@ it('should remove cookie with expires far in the past', async ({ request, server
   expect(serverRequest.headers.cookie).toBeFalsy();
 });
 
-it('should store cookie from Set-Cookie header even if it contains equal signs', async ({ request, server }) => {
+it('FE-189 should read two-digit expires years 0-69 as 2000-2069', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44682' },
+}, async ({ request, server }) => {
+  server.setRoute('/setcookie.html', (req, res) => {
+    res.setHeader('Set-Cookie', ['a=v; expires=Thu, 21 Oct 60 07:28:00 GMT', 'b=v; expires=Thu, 21 Oct 99 07:28:00 GMT']);
+    res.end();
+  });
+  await request.get(`${server.PREFIX}/setcookie.html`);
+  const { cookies } = await request.storageState();
+  expect(cookies.map(c => [c.name, c.expires])).toEqual([['a', Date.UTC(2060, 9, 21, 7, 28, 0) / 1000]]);
+});
+
+it('FE-080 should store cookie from Set-Cookie header even if it contains equal signs', async ({ request, server }) => {
   it.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/11612' });
 
   server.setRoute('/setcookie.html', (req, res) => {
@@ -246,7 +500,7 @@ it('should store cookie from Set-Cookie header even if it contains equal signs',
   });
 });
 
-it('should override cookie from Set-Cookie header', async ({ request, server }) => {
+it('FE-081 should override cookie from Set-Cookie header', async ({ request, server }) => {
   const tomorrow = new Date();
   tomorrow.setDate(tomorrow.getDate() + 1);
 
@@ -274,7 +528,7 @@ it('should override cookie from Set-Cookie header', async ({ request, server }) 
   expect(state.cookies[0].expires).toBe(dayAfterTomorrowInSeconds);
 });
 
-it('should override cookie from Set-Cookie header even if it expired', async ({ request, server }) => {
+it('FE-082 should override cookie from Set-Cookie header even if it expired', async ({ request, server }) => {
   const tomorrow = new Date();
   tomorrow.setDate(tomorrow.getDate() + 1);
 
@@ -300,7 +554,7 @@ it('should override cookie from Set-Cookie header even if it expired', async ({ 
   expect(serverRequest.headers.cookie).toBeFalsy();
 });
 
-it('should export cookies to storage state', async ({ request, server }) => {
+it('FE-083 should export cookies to storage state', async ({ request, server }) => {
   const expires = new Date('12/31/2100 PST');
   server.setRoute('/setcookie.html', (req, res) => {
     res.setHeader('Set-Cookie', ['a=b', `c=d; expires=${expires.toUTCString()}; domain=b.one.com; path=/input`, 'e=f; domain=b.one.com; path=/input/subfolder']);
@@ -345,7 +599,7 @@ it('should export cookies to storage state', async ({ request, server }) => {
   });
 });
 
-it('should preserve local storage on import/export of storage state', async ({ playwright, server }) => {
+it('FE-084 should preserve origin storage on import/export of storage state', async ({ playwright, server }) => {
   const storageState: StorageStateType = {
     cookies: [
       {
@@ -367,6 +621,17 @@ it('should preserve local storage on import/export of storage state', async ({ p
           value: 'value1'
         }],
         ...{
+          opfs: [
+            {
+              path: 'hello.txt',
+              type: 'file',
+              base64: 'SGVsbG8sIHdvcmxkIQ==',
+            },
+            {
+              path: 'empty',
+              type: 'directory',
+            },
+          ],
           indexedDB: [
             {
               name: 'db',
@@ -392,12 +657,12 @@ it('should preserve local storage on import/export of storage state', async ({ p
   };
   const request = await playwright.request.newContext({ storageState });
   await request.get(server.EMPTY_PAGE);
-  const exportedState = await request.storageState({ indexedDB: true });
+  const exportedState = await request.storageState({ indexedDB: true, opfs: true });
   expect(exportedState).toEqual(storageState);
   await request.dispose();
 });
 
-it('should send cookies from storage state', async ({ playwright, server }) => {
+it('FE-085 should send cookies from storage state', async ({ playwright, server }) => {
   const expires = new Date('12/31/2099 PST');
   const storageState: StorageStateType = {
     'cookies': [
@@ -439,10 +704,10 @@ it('should send cookies from storage state', async ({ playwright, server }) => {
     server.waitForRequest('/first/second/third/not_found.html'),
     request.get(`http://www.a.b.one.com:${server.PORT}/first/second/third/not_found.html`, {  __testHookLookup } as any)
   ]);
-  expect(serverRequest.headers.cookie).toBe('c=d; e=f');
+  expect(serverRequest.headers.cookie).toBe('e=f; c=d');
 });
 
-it('storage state should round-trip through file', async ({ playwright, server }, testInfo) => {
+it('FE-086 storage state should round-trip through file', async ({ playwright, server }, testInfo) => {
   const storageState: StorageStateType = {
     'cookies': [
       {
@@ -472,7 +737,7 @@ it('storage state should round-trip through file', async ({ playwright, server }
   expect(state2).toEqual(storageState);
 });
 
-it('should work with empty storage state', async ({ playwright, server }, testInfo) => {
+it('FE-087 should work with empty storage state', async ({ playwright, server }, testInfo) => {
   const storageState = testInfo.outputPath('storage-state.json');
   await fs.promises.writeFile(storageState, '{}');
   const request1 = await playwright.request.newContext({ storageState });

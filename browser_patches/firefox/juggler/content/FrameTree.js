@@ -44,7 +44,7 @@ export class FrameTree {
       Ci.nsISupportsWeakReference,
     ]);
 
-    this._wdm = Cc["@mozilla.org/dom/workers/workerdebuggermanager;1"].createInstance(Ci.nsIWorkerDebuggerManager);
+    this._wdm = Cc["@mozilla.org/dom/workers/workerdebuggermanager;1"].getService(Ci.nsIWorkerDebuggerManager);
     this._wdmListener = {
       QueryInterface: ChromeUtils.generateQI([Ci.nsIWorkerDebuggerManagerListener]),
       onRegister: this._onWorkerCreated.bind(this),
@@ -57,7 +57,8 @@ export class FrameTree {
     const flags = Ci.nsIWebProgress.NOTIFY_STATE_DOCUMENT |
                   Ci.nsIWebProgress.NOTIFY_LOCATION;
     this._eventListeners = [
-      helper.addObserver((docShell, topic, loadIdentifier) => {
+      helper.addObserver((subject, topic, loadIdentifier) => {
+        const docShell = subject.QueryInterface(Ci.nsIDocShell);
         const frame = this.frameForDocShell(docShell);
         if (!frame)
           return;
@@ -65,7 +66,6 @@ export class FrameTree {
         this.emit(FrameTree.Events.NavigationStarted, frame);
       }, 'juggler-navigation-started-renderer'),
       helper.addObserver(this._onDOMWindowCreated.bind(this), 'content-document-global-created'),
-      helper.addObserver(this._onDOMWindowCreated.bind(this), 'juggler-dom-window-reused'),
       helper.addObserver((browsingContext, topic, why) => {
         this._onBrowsingContextAttached(browsingContext);
       }, 'browsing-context-attached'),
@@ -79,7 +79,7 @@ export class FrameTree {
   }
 
   workers() {
-    return [...this._workers.values()];
+    return [...this._workers.values()].filter(worker => worker.isInitialized());
   }
 
   runtime() {
@@ -141,9 +141,11 @@ export class FrameTree {
     const frame = this._frameForWorker(workerDebugger);
     if (!frame)
       return;
-    const worker = new Worker(frame, workerDebugger);
+    const worker = new Worker(frame, workerDebugger, () => {
+      if (this._workers.has(workerDebugger))
+        this.emit(FrameTree.Events.WorkerCreated, worker);
+    });
     this._workers.set(workerDebugger, worker);
-    this.emit(FrameTree.Events.WorkerCreated, worker);
   }
 
   _onWorkerDestroyed(workerDebugger) {
@@ -152,7 +154,8 @@ export class FrameTree {
       return;
     worker.dispose();
     this._workers.delete(workerDebugger);
-    this.emit(FrameTree.Events.WorkerDestroyed, worker);
+    if (worker.isInitialized())
+      this.emit(FrameTree.Events.WorkerDestroyed, worker);
   }
 
   allFramesInBrowsingContextGroup(group) {
@@ -236,10 +239,10 @@ export class FrameTree {
   }
 
   onWindowEvent(event) {
-    if (event.type !== 'DOMDocElementInserted' || !event.target.ownerGlobal)
+    if (event.type !== 'DOMDocElementInserted' || !event.target.documentGlobal)
       return;
 
-    const docShell = event.target.ownerGlobal.docShell;
+    const docShell = event.target.documentGlobal.docShell;
     const frame = this.frameForDocShell(docShell);
     if (!frame) {
       dump(`WARNING: ${event.type} for unknown frame ${helper.browsingContextToFrameId(docShell.browsingContext)}\n`);
@@ -249,7 +252,6 @@ export class FrameTree {
       docShell.QueryInterface(Ci.nsIWebNavigation);
       this._frameNavigationCommitted(frame, docShell.currentURI.spec);
     }
-
     if (frame === this._mainFrame) {
       helper.removeListeners(this._dragEventListeners);
       const chromeEventHandler = docShell.chromeEventHandler;
@@ -273,6 +275,7 @@ export class FrameTree {
     frame._lastCommittedNavigationId = navigationId;
     frame._url = url;
     this.emit(FrameTree.Events.NavigationCommitted, frame);
+    frame._initializeExecutionContexts();
     if (frame === this._mainFrame)
       this.forcePageReady();
   }
@@ -422,15 +425,18 @@ class Frame {
       wsid: webSocketSerialID + '',
       opcode: frame.opCode,
       data: frame.opCode !== 1 ? btoa(frame.payload) : frame.payload,
+      timestamp: frame.timeStamp / 1_000_000,
     });
     this._webSocketListener = {
       QueryInterface: ChromeUtils.generateQI([Ci.nsIWebSocketEventListener, ]),
 
-      webSocketCreated: (webSocketSerialID, uri, protocols) => {
+      webSocketCreated: (webSocketSerialID, uri, protocols, workerId) => {
+        const worker = [...this._frameTree._workers.values()].find(worker => worker._workerDebugger.id === workerId);
         this._frameTree.emit(FrameTree.Events.WebSocketCreated, {
           frameId: this._frameId,
           wsid: webSocketSerialID + '',
           requestURL: uri,
+          workerId: worker?.id(),
         });
         this._webSocketInfos.set(webSocketSerialID, {
           opened: false,
@@ -455,7 +461,7 @@ class Frame {
         // We don't use this event.
       },
 
-      webSocketClosed: (webSocketSerialID, wasClean, code, reason) => {
+      webSocketClosed: (webSocketSerialID, httpChannelId, wasClean, code, reason) => {
         this._webSocketInfos.delete(webSocketSerialID);
         let error = '';
         if (!wasClean) {
@@ -472,7 +478,7 @@ class Frame {
         });
       },
 
-      frameReceived: (webSocketSerialID, frame) => {
+      frameReceived: (webSocketSerialID, httpChannelId, frame) => {
         // Report only text and binary frames.
         if (frame.opCode !== 1 && frame.opCode !== 2)
           return;
@@ -483,7 +489,7 @@ class Frame {
           info.pendingIncomingFrames.push(frame);
       },
 
-      frameSent: (webSocketSerialID, frame) => {
+      frameSent: (webSocketSerialID, httpChannelId, frame) => {
         // Report only text and binary frames.
         if (frame.opCode !== 1 && frame.opCode !== 2)
           return;
@@ -492,14 +498,14 @@ class Frame {
           wsid: webSocketSerialID + '',
           opcode: frame.opCode,
           data: frame.opCode !== 1 ? btoa(frame.payload) : frame.payload,
+          timestamp: frame.timeStamp / 1_000_000,
         });
       },
     };
   }
 
   _createIsolatedContext(name) {
-    const principal = [this.domWindow()]; // extended principal
-    const sandbox = Cu.Sandbox(principal, {
+    const sandbox = Cu.Sandbox(this.domWindow(), {
       sandboxPrototype: this.domWindow(),
       wantComponents: false,
       wantExportHelpers: false,
@@ -547,6 +553,21 @@ class Frame {
       this._runtime.destroyExecutionContext(context);
     this._worldNameToContext.clear();
 
+    if (this.domWindow().document?.documentElement) {
+      // Sometimes FrameTree is created too early, before the location has been set.
+      this._url = this.domWindow().location?.href;
+      this._frameTree.emit(FrameTree.Events.NavigationCommitted, this);
+      this._initializeExecutionContexts();
+    }
+
+    this._updateJavaScriptDisabled();
+  }
+
+  _initializeExecutionContexts() {
+    // A global object may see multiple document element insertions and/or commits
+    // (document.open/write, initial about:blank) - only initialize once.
+    if (this._worldNameToContext.has(''))
+      return;
     this._worldNameToContext.set('', this._runtime.createExecutionContext(this.domWindow(), this.domWindow(), {
       frameId: this._frameId,
       name: '',
@@ -561,15 +582,6 @@ class Frame {
       for (const script of world._scriptsToEvaluateOnNewDocument)
         executionContext.evaluateScriptSafely(script);
     }
-
-    const url = this.domWindow().location?.href;
-    if (url === 'about:blank' && !this._url) {
-      // Sometimes FrameTree is created too early, before the location has been set.
-      this._url = url;
-      this._frameTree.emit(FrameTree.Events.NavigationCommitted, this);
-    }
-
-    this._updateJavaScriptDisabled();
   }
 
   _updateJavaScriptDisabled() {
@@ -628,10 +640,11 @@ class Frame {
 }
 
 class Worker {
-  constructor(frame, workerDebugger) {
+  constructor(frame, workerDebugger, onReady) {
     this._frame = frame;
     this._workerId = helper.generateId();
     this._workerDebugger = workerDebugger;
+    this._initialized = false;
 
     workerDebugger.initialize('chrome://juggler/content/content/WorkerMain.js');
 
@@ -639,6 +652,12 @@ class Worker {
     this._channel.setTransport({
       sendMessage: obj => workerDebugger.postMessage(JSON.stringify(obj)),
       dispose: () => {},
+    });
+    this._channel.register('worker', {
+      ready: () => {
+        this._initialized = true;
+        onReady();
+      },
     });
     this._workerDebuggerListener = {
       QueryInterface: ChromeUtils.generateQI([Ci.nsIWorkerDebuggerListener]),
@@ -649,6 +668,10 @@ class Worker {
       },
     };
     workerDebugger.addListener(this._workerDebuggerListener);
+  }
+
+  isInitialized() {
+    return this._initialized;
   }
 
   channel() {

@@ -3,7 +3,7 @@ remote/
 server/
 @utils/**
 @isomorphic/**
-protocol/validatorPrimitives.ts
+@protocol/**
 
 [androidServerImpl.ts]
 remote/
@@ -16,6 +16,7 @@ server/
 [inprocess.ts]
 **
 @utils/**
+@isomorphic/**
 
 [outofprocess.ts]
 client/
@@ -47,6 +48,9 @@ node_modules/source-map-support
 node_modules/stoppable
 node_modules/ws
 node_modules/yaml
+
+[bootstrap.ts]
+"strict"
 
 [package.ts]
 "strict"

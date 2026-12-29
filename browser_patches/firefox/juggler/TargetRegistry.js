@@ -4,9 +4,11 @@
 
 const {Helper} = ChromeUtils.importESModule('chrome://juggler/content/Helper.js');
 const {Preferences} = ChromeUtils.importESModule("resource://gre/modules/Preferences.sys.mjs");
-const {ContextualIdentityService} = ChromeUtils.importESModule("resource://gre/modules/ContextualIdentityService.sys.mjs");
+const {ContextualIdentityService} = ChromeUtils.importESModule("moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs");
 const {NetUtil} = ChromeUtils.importESModule('resource://gre/modules/NetUtil.sys.mjs');
+const {Downloads} = ChromeUtils.importESModule('resource://gre/modules/Downloads.sys.mjs');
 const {AppConstants} = ChromeUtils.importESModule("resource://gre/modules/AppConstants.sys.mjs");
+const {windowManager} = ChromeUtils.importESModule("chrome://remote/content/shared/WindowManager.sys.mjs");
 
 const Cr = Components.results;
 
@@ -17,6 +19,8 @@ const IDENTITY_NAME = 'JUGGLER ';
 const ALL_PERMISSIONS = [
   'geo',
   'desktop-notification',
+  'local-network',
+  'loopback-network',
 ];
 
 let globalTabAndWindowActivationChain = Promise.resolve();
@@ -24,80 +28,168 @@ let globalTabAndWindowActivationChain = Promise.resolve();
 let didCreateFirstPage = false;
 let globalNewPageChain = Promise.resolve();
 
-class DownloadInterceptor {
+let globalContextCloseCounter = 0;
+let lastMousePointerId = 0;
+
+const HELPER_APP_DIALOG_CONTRACT_ID = '@mozilla.org/helperapplauncherdialog;1';
+
+// See also BiDi implementation at
+// - remote/webdriver-bidi/HelperAppDialogHandler.sys.mjs
+// - remote/shared/listeners/DownloadListener.sys.mjs
+class DownloadManager {
   constructor(registry) {
-    this._registry = registry
-    this._handlerToUuid = new Map();
-    this._uuidToHandler = new Map();
+    this._registry = registry;
+    this._pendingInfos = new Map();  // path -> info, until Download object is created
+    this._downloads = new Map();  // Download -> { info, finished, finishedPromise, finishedCallback }
+    this._uuidToDownload = new Map();
+    this._registeredPromise = null;
   }
 
-  //
-  // nsIDownloadInterceptor implementation.
-  //
-  interceptDownloadRequest(externalAppHandler, request, browsingContext, outFile) {
-    if (!(request instanceof Ci.nsIChannel))
-      return false;
-    const channel = request.QueryInterface(Ci.nsIChannel);
-    let pageTarget = this._registry._browserIdToTarget.get(channel.loadInfo.browsingContext.top.browserId);
-    if (!pageTarget)
-      return false;
+  register() {
+    if (!this._registeredPromise)
+      this._registeredPromise = this._register();
+    return this._registeredPromise;
+  }
 
-    const browserContext = pageTarget.browserContext();
-    const options = browserContext.downloadOptions;
-    if (!options)
-      return false;
+  async _register() {
+    this._registrar = Components.manager.QueryInterface(Ci.nsIComponentRegistrar);
+    this._originalCID = this._registrar.contractIDToCID(HELPER_APP_DIALOG_CONTRACT_ID);
+    this._cid = Services.uuid.generateUUID();
+    this._factory = {
+      createInstance: iid => this._createDialog().QueryInterface(iid),
+      QueryInterface: ChromeUtils.generateQI(['nsIFactory']),
+    };
+    this._registrar.registerFactory(this._cid, 'Juggler helper app dialog', HELPER_APP_DIALOG_CONTRACT_ID, this._factory);
+    // Closing the last window or quitting with downloads in progress shows a synchronous
+    // "Cancel all downloads?" prompt that blocks the main thread. Skip it and let the
+    // downloads be canceled instead, the same way RemoteAgent.sys.mjs does.
+    Services.obs.addObserver({
+      observe: subject => { subject.QueryInterface(Ci.nsISupportsPRBool).data = false; },
+    }, 'before-cancel-download-prompt');
+    const list = await Downloads.getList(Downloads.ALL);
+    list.addView({
+      onDownloadAdded: download => this._onDownloadAdded(list, download),
+      onDownloadChanged: download => this._onDownloadChanged(list, download),
+    });
+  }
 
-    const uuid = helper.generateId();
-    let file = null;
-    if (options.behavior === 'saveToDisk') {
-      file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
-      file.initWithPath(options.downloadsDir);
-      file.append(uuid);
-
-      try {
-        file.create(Ci.nsIFile.NORMAL_FILE_TYPE, 0o600);
-      } catch (e) {
-        dump(`WARNING: interceptDownloadRequest failed to create file: ${e}\n`);
-        return false;
-      }
+  _createOriginalDialog() {
+    this._registrar.registerFactory(this._originalCID, 'Original helper app dialog', HELPER_APP_DIALOG_CONTRACT_ID, null);
+    try {
+      return Cc[HELPER_APP_DIALOG_CONTRACT_ID].createInstance(Ci.nsIHelperAppLauncherDialog);
+    } finally {
+      this._registrar.registerFactory(this._cid, 'Juggler helper app dialog', HELPER_APP_DIALOG_CONTRACT_ID, null);
     }
-    outFile.value = file;
-    this._handlerToUuid.set(externalAppHandler, uuid);
-    this._uuidToHandler.set(uuid, externalAppHandler);
-    const downloadInfo = {
-      uuid,
-      browserContextId: browserContext.browserContextId,
-      pageTargetId: pageTarget.id(),
-      frameId: helper.browsingContextToFrameId(channel.loadInfo.browsingContext),
-      url: request.name,
-      suggestedFileName: externalAppHandler.suggestedFileName,
-    };
-    this._registry.emit(TargetRegistry.Events.DownloadCreated, downloadInfo);
-    return true;
   }
 
-  onDownloadComplete(externalAppHandler, canceled, errorName) {
-    const uuid = this._handlerToUuid.get(externalAppHandler);
-    if (!uuid)
-      return;
-    this._handlerToUuid.delete(externalAppHandler);
-    this._uuidToHandler.delete(uuid);
-    const downloadInfo = {
-      uuid,
-      error: errorName,
+  _pageTargetForLauncher(launcher) {
+    const browsingContext = launcher.browsingContextId ? BrowsingContext.get(launcher.browsingContextId) : null;
+    if (!browsingContext)
+      return undefined;
+    return this._registry._browserIdToTarget.get(browsingContext.top.browserId);
+  }
+
+  _createDialog() {
+    let original = null;
+    return {
+      QueryInterface: ChromeUtils.generateQI(['nsIHelperAppLauncherDialog']),
+
+      show: (launcher, context, reason) => {
+        const pageTarget = this._pageTargetForLauncher(launcher);
+        const options = pageTarget?.browserContext().downloadOptions;
+        if (!options) {
+          original ||= this._createOriginalDialog();
+          original.show(launcher, context, reason);
+          return;
+        }
+        launcher.promptForSaveDestination();
+      },
+
+      promptForSaveToFileAsync: (launcher, context, defaultFileName, suggestedFileExtension, forcePrompt) => {
+        const pageTarget = this._pageTargetForLauncher(launcher);
+        const options = pageTarget?.browserContext().downloadOptions;
+        if (!options) {
+          original ||= this._createOriginalDialog();
+          original.promptForSaveToFileAsync(launcher, context, defaultFileName, suggestedFileExtension, forcePrompt);
+          return;
+        }
+
+        const info = {
+          uuid: helper.generateId(),
+          browserContextId: pageTarget.browserContext().browserContextId,
+          pageTargetId: pageTarget.id(),
+          frameId: helper.browsingContextToFrameId(BrowsingContext.get(launcher.browsingContextId)),
+          url: launcher.source.spec,
+          suggestedFileName: launcher.suggestedFileName,
+        };
+        if (options.behavior !== 'saveToDisk') {
+          this._registry.emit(TargetRegistry.Events.DownloadCreated, info);
+          this._registry.emit(TargetRegistry.Events.DownloadFinished, { uuid: info.uuid, canceled: true });
+          launcher.saveDestinationAvailable(null);
+          return;
+        }
+
+        const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+        file.initWithPath(options.downloadsDir);
+        file.append(info.uuid);
+        this._pendingInfos.set(file.path, info);
+        // Pretend that a dialog was shown to keep the downloads panel closed.
+        launcher.saveDestinationAvailable(file, true);
+      },
     };
-    if (canceled === 'NS_BINDING_ABORTED') {
+  }
+
+  _onDownloadAdded(downloadList, download) {
+    const info = this._pendingInfos.get(download.target.path);
+    if (!info)
+      return;
+    this._pendingInfos.delete(download.target.path);
+    const state = { info, finished: false };
+    state.finishedPromise = new Promise(f => state.finishedCallback = f);
+    this._downloads.set(download, state);
+    this._uuidToDownload.set(info.uuid, download);
+    this._registry.emit(TargetRegistry.Events.DownloadCreated, info);
+    this._onDownloadChanged(downloadList, download);
+  }
+
+  async _onDownloadChanged(downloadList, download) {
+    const state = this._downloads.get(download);
+    if (!state || state.finished || !download.stopped)
+      return;
+    state.finished = true;
+    this._uuidToDownload.delete(state.info.uuid);
+
+    const downloadInfo = { uuid: state.info.uuid };
+    if (download.succeeded) {
+      await download.whenSucceeded();
+    } else if (download.canceled || !download.error || download.error.result === Cr.NS_BINDING_ABORTED) {
       downloadInfo.canceled = true;
+    } else {
+      downloadInfo.error = ChromeUtils.getXPCOMErrorName(download.error.result) || download.error.message;
     }
     this._registry.emit(TargetRegistry.Events.DownloadFinished, downloadInfo);
+
+    this._downloads.delete(download);
+    downloadList.remove(download);
+    state.finishedCallback();
   }
 
   async cancelDownload(uuid) {
-    const externalAppHandler = this._uuidToHandler.get(uuid);
-    if (!externalAppHandler) {
+    const download = this._uuidToDownload.get(uuid);
+    if (!download)
       return;
+    await download.finalize(true);
+  }
+
+  async cancelDownloadsForContext(browserContext) {
+    const promises = [];
+    for (const [download, state] of this._downloads) {
+      if (state.finished || state.info.browserContextId !== browserContext.browserContextId)
+        continue;
+      download.finalize(true).catch(() => {});
+      promises.push(state.finishedPromise);
     }
-    await externalAppHandler.cancel(Cr.NS_BINDING_ABORTED);
+    await Promise.all(promises);
   }
 }
 
@@ -117,8 +209,11 @@ export class TargetRegistry {
     this._browserToTarget = new Map();
     this._browserIdToTarget = new Map();
 
+    this._browserIdToActor = new Map();
+
     this._proxiesWithClashingAuthCacheKeys = new Set();
     this._browserProxy = null;
+    this._downloadManager = new DownloadManager(this);
 
     // Cleanup containers from previous runs (if any)
     for (const identity of ContextualIdentityService.getPublicIdentities()) {
@@ -139,7 +234,6 @@ export class TargetRegistry {
         if (!target)
           return;
         target.emit(PageTarget.Events.Crashed);
-        target.dispose();
       }
     }, 'oop-frameloader-crashed');
 
@@ -160,7 +254,7 @@ export class TargetRegistry {
       }
       if (!browserContext)
         throw new Error(`Internal error: cannot find context for userContextId=${userContextId}`);
-      const target = new PageTarget(this, window, tab, browserContext, openerTarget);
+      const target = new PageTarget(this, window, tab, browserContext, openerTarget, hasExplicitSize);
       target.updateOverridesForBrowsingContext(tab.linkedBrowser.browsingContext);
       if (!hasExplicitSize)
         target.updateViewportSize();
@@ -192,7 +286,7 @@ export class TargetRegistry {
       //
       // In this case, we want to keep this callback synchronous so that we will call
       // `onTabOpenListener` synchronously and before the sync IPc message `juggler:content-ready`.
-      if (domWindow.document.readyState === 'uninitialized' || domWindow.document.readyState === 'loading') {
+      if (domWindow.document.readyState === 'uninitialized' || domWindow.document.readyState === 'loading' || domWindow.document.isUncommittedInitialDocument) {
         // For non-initialized windows, DOMContentLoaded initializes gBrowser
         // and starts tab loading (see //browser/base/content/browser.js), so we
         // are guaranteed to call `onTabOpenListener` before the sync IPC message
@@ -225,14 +319,31 @@ export class TargetRegistry {
         onTabCloseListener({ target: tab });
     };
 
-    const extHelperAppSvc = Cc["@mozilla.org/uriloader/external-helper-app-service;1"].getService(Ci.nsIExternalHelperAppService);
-    this._downloadInterceptor = new DownloadInterceptor(this);
-    extHelperAppSvc.setDownloadInterceptor(this._downloadInterceptor);
-
     Services.wm.addListener({ onOpenWindow, onCloseWindow });
     for (const win of Services.wm.getEnumerator(null))
       onOpenWindow(win);
   }
+
+  onActorCreated(actor) {
+    // Only interested in main frames for now.
+    if (actor.browsingContext.parent)
+      return;
+
+    const browserId = actor.browsingContext.browserId;
+    this._browserIdToActor.set(browserId, actor);
+
+    const target = this._browserIdToTarget.get(browserId);
+    target?.setActor(actor);
+  }
+
+  onActorDestroyed(actor) {
+    const browserId = actor.browsingContext.browserId;
+    const target = this._browserIdToTarget.get(browserId);
+    target?.removeActor(actor);
+    if (this._browserIdToActor.get(browserId) === actor)
+      this._browserIdToActor.delete(browserId);
+  }
+
 
   // Firefox uses nsHttpAuthCache to cache authentication to the proxy.
   // If we're provided with a single proxy with a multiple different authentications, then
@@ -272,7 +383,7 @@ export class TargetRegistry {
   }
 
   async cancelDownload(options) {
-    this._downloadInterceptor.cancelDownload(options.uuid);
+    await this._downloadManager.cancelDownload(options.uuid);
   }
 
   setBrowserProxy(proxy) {
@@ -306,18 +417,34 @@ export class TargetRegistry {
     return this._userContextIdToBrowserContext.get(userContextId);
   }
 
-  async newPage({browserContextId}) {
+  async newPage({browserContextId, background}) {
     // When creating the very first page, we cannot create multiple in parallel.
     // See https://github.com/microsoft/playwright/issues/34586.
     if (didCreateFirstPage)
-      return this._newPageInternal({browserContextId});
-    const result = globalNewPageChain.then(() => this._newPageInternal({browserContextId}));
+      return this._newPageInternal({browserContextId, background});
+    const result = globalNewPageChain.then(() => this._newPageInternal({browserContextId, background}));
     globalNewPageChain = result.catch(error => { /* swallow errors to keep chain running */ });
     return result;
   }
 
-  async _newPageInternal({browserContextId}) {
+  async _newPageInternal({browserContextId, background}) {
     const browserContext = this.browserContextForId(browserContextId);
+    if (background) {
+      const window = this._windowForBackgroundPage(browserContext);
+      if (window) {
+        await waitForWindowReady(window);
+        const tab = window.gBrowser.addTab('about:blank', {
+          userContextId: browserContext.userContextId,
+          triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+          skipAnimation: true,
+        });
+        const target = await this._waitForTarget(tab.linkedBrowser);
+        didCreateFirstPage = true;
+        return target.id();
+      }
+      // The browser context has no window to add a tab to, so the page gets a window
+      // of its own. The window manager activates it, there is no tab to keep selected.
+    }
     const features = "chrome,dialog=no,all";
     // See _callWithURIToLoad in browser.js for the structure of window.arguments
     // window.arguments[1]: unused (bug 871161)
@@ -355,14 +482,36 @@ export class TargetRegistry {
     if (window.gBrowser.browsers.length !== 1)
       throw new Error(`Unexpected number of tabs in the new window: ${window.gBrowser.browsers.length}`);
     const browser = window.gBrowser.browsers[0];
+    const target = await this._waitForTarget(browser);
+    if (!background)
+      browser.focus();
+    didCreateFirstPage = true;
+    return target.id();
+  }
+
+  async _waitForTarget(browser) {
     let target = this._browserToTarget.get(browser);
     while (!target) {
       await helper.awaitEvent(this, TargetRegistry.Events.TargetCreated);
       target = this._browserToTarget.get(browser);
     }
-    browser.focus();
-    didCreateFirstPage = true;
-    return target.id();
+    return target;
+  }
+
+  // A background page is a tab next to the pages of its browser context: in the most
+  // recent window if it shows this context, otherwise in the window of its newest page.
+  // Popup windows have no tab strip and are skipped.
+  _windowForBackgroundPage(browserContext) {
+    const windows = new Set();
+    for (const page of browserContext.pages) {
+      const window = page._window;
+      if (!window.closed && window.toolbar.visible)
+        windows.add(window);
+    }
+    const mostRecent = Services.wm.getMostRecentWindow('navigator:browser');
+    if (windows.has(mostRecent))
+      return mostRecent;
+    return [...windows].pop();
   }
 
   targets() {
@@ -379,23 +528,29 @@ export class TargetRegistry {
 }
 
 export class PageTarget {
-  constructor(registry, win, tab, browserContext, opener) {
+  constructor(registry, win, tab, browserContext, opener, hasExplicitSize) {
     helper.decorateAsEventEmitter(this);
 
     this._targetId = helper.generateId();
+    // Pointer capture is keyed by pointer ID across tabs, but each page has its own mouse.
+    this._mousePointerId = ++lastMousePointerId;
     this._registry = registry;
     this._window = win;
     this._gBrowser = win.gBrowser;
     this._tab = tab;
     this._linkedBrowser = tab.linkedBrowser;
     this._browserContext = browserContext;
+    this._hasExplicitSize = hasExplicitSize;
+    this._windowMaximized = false;
     this._viewportSize = undefined;
+    this._deviceScaleFactor = undefined;
+    this._screenSize = undefined;
+    this._isMobile = undefined;
     this._zoom = 1;
     this._initialDPPX = this._linkedBrowser.browsingContext.overrideDPPX;
     this._url = 'about:blank';
     this._openerId = opener ? opener.id() : undefined;
     this._actor = undefined;
-    this._actorSequenceNumber = 0;
     this._channel = new SimpleChannel(`browser::page[${this._targetId}]`, 'target-' + this._targetId);
     this._screencastId = undefined;
     this._dialogs = new Map();
@@ -417,18 +572,25 @@ export class PageTarget {
       helper.addProgressListener(tab.linkedBrowser, navigationListener, Ci.nsIWebProgress.NOTIFY_LOCATION),
       helper.addEventListener(this._linkedBrowser, 'DOMModalDialogClosed', event => this._updateModalDialogs()),
       helper.addEventListener(this._linkedBrowser, 'WillChangeBrowserRemoteness', event => this._willChangeBrowserRemoteness()),
+      helper.addEventListener(this._linkedBrowser, 'DidChangeBrowserRemoteness', event => this._didChangeBrowserRemoteness()),
     ];
 
     this._disposed = false;
     browserContext.pages.add(this);
     this._registry._browserToTarget.set(this._linkedBrowser, this);
-    this._registry._browserIdToTarget.set(this._linkedBrowser.browsingContext.browserId, this);
+
+    const browserId = this._linkedBrowser.browsingContext.browserId;
+    this._browserId = browserId;
+    this._registry._browserIdToTarget.set(browserId, this);
+    const actor = this._registry._browserIdToActor.get(browserId);
+    if (actor)
+      this.setActor(actor);
 
     this._registry.emit(TargetRegistry.Events.TargetCreated, this);
   }
 
   async activateAndRun(callback = () => {}, { muteNotificationsPopup = false } = {}) {
-    const ownerWindow = this._tab.linkedBrowser.ownerGlobal;
+    const ownerWindow = this._tab.linkedBrowser.documentGlobal;
     const tabBrowser = ownerWindow.gBrowser;
     // Serialize all tab-switching commands per tabbed browser
     // to disallow concurrent tab switching.
@@ -455,10 +617,6 @@ export class PageTarget {
     return helper.collectAllBrowsingContexts(this._linkedBrowser.browsingContext).find(bc => helper.browsingContextToFrameId(bc) === frameId);
   }
 
-  nextActorSequenceNumber() {
-    return ++this._actorSequenceNumber;
-  }
-
   setActor(actor) {
     this._actor = actor;
     this._channel.bindToActor(actor);
@@ -475,6 +633,15 @@ export class PageTarget {
 
   _willChangeBrowserRemoteness() {
     this.removeActor(this._actor);
+  }
+
+  _didChangeBrowserRemoteness() {
+    // The top-level browsing context might have been replaced, e.g. by a cross-origin-opener-policy
+    // navigation, and CanonicalBrowsingContext::ReplacedBy() does not carry emulation overrides
+    // over to the new context. This event is dispatched synchronously during the process switch,
+    // before the load is resumed in the new process, so the re-applied overrides reach the new
+    // document before any of its scripts run.
+    this.updateOverridesForBrowsingContext();
   }
 
   dialog(dialogId) {
@@ -504,6 +671,7 @@ export class PageTarget {
     this.updateLanguageOverride(browsingContext);
     this.updatePlatform(browsingContext);
     this.updateDPPXOverride(browsingContext);
+    this.updateScreenEmulation(browsingContext);
     this.updateZoom(browsingContext);
     this.updateEmulatedMedia(browsingContext);
     this.updateColorSchemeOverride(browsingContext);
@@ -512,6 +680,13 @@ export class PageTarget {
     this.updateForcedColorsOverride(browsingContext);
     this.updateForceOffline(browsingContext);
     this.updateCacheDisabled(browsingContext);
+    this.updateDownloadFolderOverride(browsingContext);
+  }
+
+  updateDownloadFolderOverride(browsingContext = undefined) {
+    // The helper app service writes the partial download to this folder before the destination
+    // is known, see GetInitialDownloadDirectory in nsExternalHelperAppService.cpp.
+    (browsingContext || this._linkedBrowser.browsingContext).downloadFolderOverride = this._browserContext.downloadOptions?.downloadsDir || '';
   }
 
   updateForceOffline(browsingContext = undefined) {
@@ -525,8 +700,7 @@ export class PageTarget {
 
   updateCacheDisabled(browsingContext = this._linkedBrowser.browsingContext) {
     const enableFlags = Ci.nsIRequest.LOAD_NORMAL;
-    const disableFlags = Ci.nsIRequest.LOAD_BYPASS_CACHE |
-                  Ci.nsIRequest.INHIBIT_CACHING;
+    const disableFlags = Ci.nsIRequest.LOAD_BYPASS_CACHE;
 
     browsingContext.defaultLoadFlags = (this._browserContext.disableCache || this.disableCache) ? disableFlags : enableFlags;
   }
@@ -544,7 +718,8 @@ export class PageTarget {
   }
 
   updateLanguageOverride(browsingContext = undefined) {
-    (browsingContext || this._linkedBrowser.browsingContext).languageOverride = this._browserContext.languageOverride;
+    browsingContext ||= this._linkedBrowser.browsingContext;
+    browsingContext.languageOverride = this._browserContext.languageOverride || '';
   }
 
   updatePlatform(browsingContext = undefined) {
@@ -553,8 +728,35 @@ export class PageTarget {
 
   updateDPPXOverride(browsingContext = undefined) {
     browsingContext ||= this._linkedBrowser.browsingContext;
-    const dppx = this._zoom * (this._browserContext.deviceScaleFactor || this._initialDPPX);
+    const deviceScaleFactor = this._deviceScaleFactor ?? this._browserContext.deviceScaleFactor;
+    const dppx = this._zoom * (deviceScaleFactor || this._initialDPPX);
     browsingContext.overrideDPPX = dppx;
+  }
+
+  updateScreenEmulation(browsingContext = undefined) {
+    browsingContext ||= this._linkedBrowser.browsingContext;
+    const screenSize = this._screenSize || this._browserContext.screenSize;
+    const isMobile = this._isMobile ?? this._browserContext.isMobile;
+
+    // `isRDMPane` is a "mobile mode": viewport media queries, touch/pointer
+    // support, viewport media queries.
+    browsingContext.inRDMPane = !!isMobile;
+
+    // Set window.screen.width and window.screen.height
+    if (screenSize) {
+      browsingContext.setScreenAreaOverride(screenSize.width, screenSize.height);
+    } else {
+      browsingContext.resetScreenAreaOverride();
+    }
+
+    // Derive the orientation from the emulated screen size and keep it in sync
+    // with the screen area override.
+    if (screenSize && isMobile) {
+      const isPortrait = screenSize.height >= screenSize.width;
+      browsingContext.setOrientationOverride(isPortrait ? 'portrait-primary' : 'landscape-primary', isPortrait ? 0 : 90);
+    } else {
+      browsingContext.resetOrientationOverride();
+    }
   }
 
   async updateZoom(browsingContext = undefined) {
@@ -583,9 +785,14 @@ export class PageTarget {
     }
   }
 
+  waitingForWindowMaximized() {
+    return this._browserContext.viewportMaximized && !this._hasExplicitSize && !this._windowMaximized;
+  }
+
   async updateViewportSize() {
     await waitForWindowReady(this._window);
     this.updateDPPXOverride();
+    this.updateScreenEmulation();
 
     // Viewport size is defined by three arguments:
     // 1. default size. Could be explicit if set as part of `window.open` call, e.g.
@@ -598,6 +805,10 @@ export class PageTarget {
     // default viewport.
     const viewportSize = this._viewportSize || this._browserContext.defaultViewportSize;
     if (viewportSize) {
+      if (this._windowMaximized) {
+        await windowManager.restoreWindow(this._window);
+        this._windowMaximized = false;
+      }
       const {width, height} = viewportSize;
       this._linkedBrowser.style.setProperty('width', width + 'px');
       this._linkedBrowser.style.setProperty('height', height + 'px');
@@ -605,13 +816,12 @@ export class PageTarget {
       this._linkedBrowser.closest('.browserStack').style.setProperty('overflow', 'auto');
       this._linkedBrowser.closest('.browserStack').style.setProperty('contain', 'size');
       this._linkedBrowser.closest('.browserStack').style.setProperty('scrollbar-width', 'none');
-      this._linkedBrowser.browsingContext.inRDMPane = true;
 
       const stackRect = this._linkedBrowser.closest('.browserStack').getBoundingClientRect();
       const toolbarTop = stackRect.y;
       this._window.resizeBy(width - this._window.innerWidth, height + toolbarTop - this._window.innerHeight);
 
-      await this._channel.connect('').send('awaitViewportDimensions', { width: width / this._zoom, height: height / this._zoom });
+      await this._activateDocShellAndRun(() => this._channel.connect('').send('awaitViewportDimensions', { width: width / this._zoom, height: height / this._zoom }));
     } else {
       this._linkedBrowser.style.removeProperty('width');
       this._linkedBrowser.style.removeProperty('height');
@@ -619,13 +829,33 @@ export class PageTarget {
       this._linkedBrowser.closest('.browserStack').style.removeProperty('overflow');
       this._linkedBrowser.closest('.browserStack').style.removeProperty('contain');
       this._linkedBrowser.closest('.browserStack').style.removeProperty('scrollbar-width');
-      this._linkedBrowser.browsingContext.inRDMPane = false;
+
+      if (this.waitingForWindowMaximized()) {
+        await windowManager.maximizeWindow(this._window);
+        this._windowMaximized = true;
+        this.emit(PageTarget.Events.WindowMaximized);
+      }
 
       const actualSize = this._linkedBrowser.getBoundingClientRect();
-      await this._channel.connect('').send('awaitViewportDimensions', {
+      await this._activateDocShellAndRun(() => this._channel.connect('').send('awaitViewportDimensions', {
         width: actualSize.width / this._zoom,
         height: actualSize.height / this._zoom,
-      });
+      }));
+    }
+  }
+
+  // The document of a tab that is not selected is inactive and puts a resize off until
+  // the tab is selected. Activate it for the time of the resize.
+  async _activateDocShellAndRun(callback) {
+    const browsingContext = this._linkedBrowser.browsingContext;
+    if (browsingContext.isActive)
+      return await callback();
+    browsingContext.isActive = true;
+    try {
+      return await callback();
+    } finally {
+      if (!this._disposed && this._gBrowser.selectedTab !== this._tab)
+        this._linkedBrowser.browsingContext.isActive = false;
     }
   }
 
@@ -681,8 +911,11 @@ export class PageTarget {
     await this._channel.connect('').send('setInterceptFileChooserDialog', enabled).catch(e => {});
   }
 
-  async setViewportSize(viewportSize) {
+  async setViewportSize(viewportSize, deviceScaleFactor, screenSize, isMobile) {
     this._viewportSize = viewportSize;
+    this._deviceScaleFactor = deviceScaleFactor;
+    this._screenSize = screenSize;
+    this._isMobile = isMobile;
     await this.updateViewportSize();
   }
 
@@ -723,7 +956,7 @@ export class PageTarget {
   }
 
   _updateCrossProcessCookie() {
-    Services.ppmm.sharedData.set('juggler:page-cookie-' + this._linkedBrowser.browsingContext.browserId, this.crossProcessCookie);
+    Services.ppmm.sharedData.set('juggler:page-cookie-' + this._browserId, this.crossProcessCookie);
     Services.ppmm.sharedData.flush();
   }
 
@@ -761,7 +994,7 @@ export class PageTarget {
     if (width < 10 || width > 10000 || height < 10 || height > 10000)
       throw new Error("Invalid size");
 
-    const docShell = this._gBrowser.ownerGlobal.docShell;
+    const docShell = this._gBrowser.documentGlobal.docShell;
     // Exclude address bar and navigation control from the video.
     const rect = this.linkedBrowser().getBoundingClientRect();
     const devicePixelRatio = this._window.devicePixelRatio;
@@ -815,7 +1048,9 @@ export class PageTarget {
     this.stopScreencast();
     this._browserContext.pages.delete(this);
     this._registry._browserToTarget.delete(this._linkedBrowser);
-    this._registry._browserIdToTarget.delete(this._linkedBrowser.browsingContext.browserId);
+    this._registry._browserIdToTarget.delete(this._browserId);
+    Services.ppmm.sharedData.delete('juggler:page-cookie-' + this._browserId);
+    Services.ppmm.sharedData.flush();
     try {
       helper.removeListeners(this._eventListeners);
     } catch (e) {
@@ -831,6 +1066,7 @@ export class PageTarget {
 PageTarget.Events = {
   ScreencastFrame: Symbol('PageTarget.ScreencastFrame'),
   Crashed: Symbol('PageTarget.Crashed'),
+  WindowMaximized: Symbol('PageTarget.WindowMaximized'),
   DialogOpened: Symbol('PageTarget.DialogOpened'),
   DialogClosed: Symbol('PageTarget.DialogClosed'),
 };
@@ -891,6 +1127,9 @@ class BrowserContext {
     this.downloadOptions = undefined;
     this.defaultViewportSize = undefined;
     this.deviceScaleFactor = undefined;
+    this.screenSize = undefined;
+    this.isMobile = undefined;
+    this.viewportMaximized = false;
     this.defaultUserAgent = null;
     this.timezoneOverride = undefined;
     this.languageOverride = undefined;
@@ -941,6 +1180,7 @@ class BrowserContext {
 
   async destroy() {
     if (this.userContextId !== 0) {
+      await this._registry._downloadManager.cancelDownloadsForContext(this);
       ContextualIdentityService.remove(this.userContextId);
       for (const page of this.pages)
         page.close();
@@ -957,7 +1197,18 @@ class BrowserContext {
     }
     this._registry._browserContextIdToBrowserContext.delete(this.browserContextId);
     this._registry._userContextIdToBrowserContext.delete(this.userContextId);
+    Services.ppmm.sharedData.delete('juggler:context-cookie-' + this.userContextId);
+    Services.ppmm.sharedData.flush();
     this._registry._updateProxiesWithSameAuthCacheAndDifferentCredentials();
+    // Clean the memory. on every 10'th context closure. On M1 Max, this method
+    // takes ~150ms, so we spread them out.
+    if (++globalContextCloseCounter % 10 === 0) {
+      await new Promise(x => {
+        Cc["@mozilla.org/memory-reporter-manager;1"]
+          .getService(Ci.nsIMemoryReporterManager)
+          .minimizeMemoryUsage(x);
+      });
+    }
   }
 
   setProxy(proxy) {
@@ -1021,6 +1272,14 @@ class BrowserContext {
       page.updateForceOffline();
   }
 
+  async setDownloadOptions(downloadOptions) {
+    this.downloadOptions = downloadOptions;
+    for (const page of this.pages)
+      page.updateDownloadFolderOverride();
+    if (downloadOptions)
+      await this._registry._downloadManager.register();
+  }
+
   setCacheDisabled(disabled) {
     this.disableCache = disabled;
     for (const page of this.pages)
@@ -1028,8 +1287,12 @@ class BrowserContext {
   }
 
   async setDefaultViewport(viewport) {
-    this.defaultViewportSize = viewport ? viewport.viewportSize : undefined;
-    this.deviceScaleFactor = viewport ? viewport.deviceScaleFactor : undefined;
+    this.viewportMaximized = viewport === 'maximized';
+    const metrics = this.viewportMaximized ? undefined : viewport;
+    this.defaultViewportSize = metrics ? metrics.viewportSize : undefined;
+    this.deviceScaleFactor = metrics ? metrics.deviceScaleFactor : undefined;
+    this.screenSize = metrics ? metrics.screenSize : undefined;
+    this.isMobile = metrics ? metrics.isMobile : undefined;
     await Promise.all(Array.from(this.pages).map(page => page.updateViewportSize()));
   }
 

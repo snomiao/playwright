@@ -18,7 +18,7 @@
 import { assert } from '@isomorphic/assert';
 
 import type { BidiSession } from './bidiConnection';
-import type * as channels from '@protocol/channels';
+import type * as channels from '../channels';
 
 const PagePaperFormats: { [key: string]: { width: number, height: number }} = {
   letter: { width: 8.5, height: 11 },
@@ -88,19 +88,20 @@ export class BidiPDF {
       paperHeight = convertPrintParameterToInches(options.height) || paperHeight;
     }
 
+    // BiDi expects paper dimensions and margins in centimeters.
     const { data } = await this._session.send('browsingContext.print', {
       context: this._session.sessionId,
       background: printBackground,
       margin: {
-        bottom: convertPrintParameterToInches(margin.bottom) || 0,
-        left: convertPrintParameterToInches(margin.left) || 0,
-        right: convertPrintParameterToInches(margin.right) || 0,
-        top: convertPrintParameterToInches(margin.top) || 0
+        bottom: (convertPrintParameterToInches(margin.bottom) || 0) * 2.54,
+        left: (convertPrintParameterToInches(margin.left) || 0) * 2.54,
+        right: (convertPrintParameterToInches(margin.right) || 0) * 2.54,
+        top: (convertPrintParameterToInches(margin.top) || 0) * 2.54
       },
       orientation: landscape ? 'landscape' : 'portrait',
       page: {
-        width: paperWidth,
-        height: paperHeight
+        width: paperWidth * 2.54,
+        height: paperHeight * 2.54
       },
       pageRanges: pageRanges ? pageRanges.split(',').map(r => r.trim()) : undefined,
       scale,

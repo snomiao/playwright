@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+import { debugLogger } from '@utils/debugLogger';
 import { Worker } from '../page';
 import { createHandle, CRExecutionContext } from './crExecutionContext';
 import { CRNetworkManager } from './crNetworkManager';
@@ -20,6 +21,7 @@ import { BrowserContext } from '../browserContext';
 import * as network from '../network';
 import { ConsoleMessage } from '../console';
 import { stackTraceToLocation } from './crProtocolHelper';
+import { calculateUserAgentMetadata, emulateTimezone } from './crPage';
 
 import type { CRBrowserContext } from './crBrowser';
 import type { CRSession } from './crConnection';
@@ -27,6 +29,7 @@ import type { Protocol } from './protocol';
 
 export class CRServiceWorker extends Worker {
   readonly browserContext: CRBrowserContext;
+  readonly webSockets = new network.WebSocketManager(this, webSocket => this.emit(Worker.Events.WebSocket, webSocket));
   private readonly _networkManager?: CRNetworkManager;
   private _session: CRSession;
 
@@ -49,10 +52,11 @@ export class CRServiceWorker extends Worker {
       session.on('Inspector.workerScriptLoaded', () => this.workerScriptLoaded());
 
     if (this._networkManager && this._isNetworkInspectionEnabled()) {
-      this.updateRequestInterception();
-      this.updateExtraHTTPHeaders();
-      this.updateHttpCredentials();
-      this.updateOffline();
+      void this.updateRequestInterception();
+      void this.updateExtraHTTPHeaders();
+      void this.updateHttpCredentials();
+      void this.updateOffline();
+      void this.updateUserAgent();
       this._networkManager.addSession(session, undefined, true /* isMain */).catch(() => {});
     }
 
@@ -65,16 +69,20 @@ export class CRServiceWorker extends Worker {
     });
 
     session.send('Runtime.enable', {}).catch(e => {});
+    void session._sendMayFail('Runtime.setMaxCallStackSizeToCapture', { size: 10 });
+    if (browserContext._options.timezoneId)
+      emulateTimezone(session, browserContext._options.timezoneId).catch(error => debugLogger.log('error', error));
     session.send('Runtime.runIfWaitingForDebugger').catch(e => {});
     session.on('Inspector.targetReloadedAfterCrash', () => {
       // Resume service worker after restart.
-      session._sendMayFail('Runtime.runIfWaitingForDebugger', {});
+      void session._sendMayFail('Runtime.runIfWaitingForDebugger', {});
     });
   }
 
   override didClose() {
     this._networkManager?.removeSession(this._session);
     this._session.dispose();
+    this.webSockets.clear();
     super.didClose();
   }
 
@@ -87,13 +95,22 @@ export class CRServiceWorker extends Worker {
   async updateHttpCredentials(): Promise<void> {
     if (!this._isNetworkInspectionEnabled())
       return;
-    await this._networkManager?.authenticate(this.browserContext._options.httpCredentials || null).catch(() => {});
+    await this._networkManager?.authenticate(this.browserContext._options.httpCredentials, this.browserContext.proxyCredentials()).catch(() => {});
   }
 
   async updateExtraHTTPHeaders(): Promise<void> {
     if (!this._isNetworkInspectionEnabled())
       return;
     await this._networkManager?.setExtraHTTPHeaders(this.browserContext._options.extraHTTPHeaders || []).catch(() => {});
+  }
+
+  async updateUserAgent(): Promise<void> {
+    const options = this.browserContext._options;
+    await this._session.send('Emulation.setUserAgentOverride', {
+      userAgent: options.userAgent || '',
+      acceptLanguage: options.locale,
+      userAgentMetadata: calculateUserAgentMetadata(options),
+    }).catch(() => {});
   }
 
   async updateRequestInterception(): Promise<void> {

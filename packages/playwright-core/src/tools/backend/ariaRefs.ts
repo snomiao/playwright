@@ -30,9 +30,11 @@ export function selectorFor(command: string, selector: string): string {
   return selector.replace(/(^|>>\s*)aria-ref=/g, `$&${command}:`);
 }
 
-// A script may put its refs together, so this can't look for them.
+// A script may put its refs together, so this can't look for them. page.getByRef(ref) makes a selector of `ref`.
 export function scriptFor(command: string, code: string): string {
-  return code.replace(/(?<![\w[-])aria-ref\s*=/g, `$&${command}:`);
+  return code
+      .replace(/(?<![\w[-])aria-ref\s*=/g, `$&${command}:`)
+      .replace(/(\.getByRef\s*\(\s*)((?:[^()]|\([^()]*\))+?)(\s*,?\s*\))/g, `$1'${command}:' + ($2)$3`);
 }
 
 export function withoutCommand(text: string): string {

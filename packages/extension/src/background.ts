@@ -106,7 +106,7 @@ export class PlaywrightExtension {
   // rechrome: where the files go that the sessions' pages download. Chrome has no such list without the permission.
   private _downloads = chrome.downloads ? new Downloads() : undefined;
   // rechrome: while the first window of the profile opens: other sessions that start meanwhile go there.
-  private _firstWindow: Promise<chrome.windows.Window> | undefined;
+  private _firstWindow: Promise<chrome.windows.Window | undefined> | undefined;
   // rechrome: when the last window closed, and whether it may have had pinned tabs. If only its last tab closed, Chrome
   // notes that there are none.
   private _lastClosed = { at: 0, pinned: false };
@@ -336,14 +336,14 @@ export class PlaywrightExtension {
     if ((await chrome.windows.getAll({ windowTypes: ['normal'] })).length) {
       tab = await chrome.tabs.create({ url, active });
     } else if (this._firstWindow) {
-      tab = await chrome.tabs.create({ url, active, windowId: (await this._firstWindow).id });
+      tab = await chrome.tabs.create({ url, active, windowId: (await this._firstWindow)!.id });
     } else if (!firstWindow || this._lastClosed.pinned && Date.now() < this._lastClosed.at + SAVED_MS) {
       return undefined;
     } else {
       // Chrome may be running without a window, as it does on macOS.
       const openedAt = Date.now();
       this._firstWindow = chrome.windows.create({ url, focused: active }).finally(() => this._firstWindow = undefined);
-      tab = (await this._firstWindow).tabs![0];
+      tab = (await this._firstWindow)!.tabs![0];
       this._cleanUpAt = Date.now() + RESTORED_MS;
       if (!active)
         this._frontTabs.giveWay(tab as TabWithId, openedAt);

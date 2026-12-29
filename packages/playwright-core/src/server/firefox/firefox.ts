@@ -30,8 +30,8 @@ import type { ConnectionTransport } from '../transport';
 import type * as types from '../types';
 import type { RecentLogsCollector } from '@utils/debugLogger';
 import type { BrowserContext } from '../browserContext';
-import type * as channels from '@protocol/channels';
-import type { Progress } from '@protocol/progress';
+import type * as channels from '../channels';
+import type { Progress } from '../progress';
 
 export class Firefox extends BrowserType {
   private _bidiFirefox: BrowserType;
@@ -69,6 +69,14 @@ export class Firefox extends BrowserType {
   override amendEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     if (!path.isAbsolute(os.homedir()))
       throw new Error(`Cannot launch Firefox with relative home directory. Did you set ${os.platform() === 'win32' ? 'USERPROFILE' : 'HOME'} to a relative path?`);
+    env = {
+      'MOZ_DISABLE_SAFE_MODE_KEY': '1',
+      // Turn off Remote Settings: no polling, no sync, no startup bundle, no sync attachments.
+      // See https://github.com/microsoft/playwright/issues/29601.
+      'MOZ_REMOTE_SETTINGS_DISABLED': '1',
+      'MOZ_REMOTE_SETTINGS_DEVTOOLS': '1',
+      ...env,
+    };
     if (os.platform() === 'linux') {
       // Always remove SNAP_NAME and SNAP_INSTANCE_NAME env variables since they
       // confuse Firefox: in our case, builds never come from SNAP.

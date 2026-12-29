@@ -41,7 +41,7 @@ const test = baseTest.extend<{ serverEndpoint: (options?: { args?: string[], noP
       ], {
         stdio: 'pipe',
         env: inheritAndCleanEnv({
-          DEBUG: 'pw:mcp:test',
+          DEBUG: 'pw:mcp:test,pw:browser',
           DEBUG_COLORS: '0',
           DEBUG_HIDE_DATE: '1',
         }),
@@ -111,8 +111,25 @@ test('sse transport browser lifecycle (isolated)', async ({ serverEndpoint, serv
     'delete SSE session': 2,
     'create context': 2,
     'create browser (isolated)': 2,
+    'close context': 2,
     'close browser': 2,
   });
+});
+
+test('sse transport should write output to a client directory', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44720' } }, async ({ serverEndpoint, server }) => {
+  const { url } = await serverEndpoint({ args: ['--isolated'] });
+
+  const transport = new SSEClientTransport(new URL('/sse', url));
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  await client.connect(transport);
+  const response = await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  });
+  await client.close();
+
+  const text = response.content[0].text as string;
+  expect(text).toMatch(/\[Snapshot\]\(\.playwright-mcp[\\/][0-9a-f]{6}[\\/]page-[^/\\)]+\)/);
 });
 
 test('sse transport browser lifecycle (isolated, multiclient)', async ({ serverEndpoint, server }) => {
@@ -161,6 +178,7 @@ test('sse transport browser lifecycle (isolated, multiclient)', async ({ serverE
     'delete SSE session': 3,
     'create context': 3,
     'create browser (isolated)': 1,
+    'close context': 3,
     'close browser': 1,
   });
 });
@@ -200,11 +218,22 @@ test('sse transport browser lifecycle (persistent)', async ({ serverEndpoint, se
     name: 'browser_navigate',
     arguments: { url: server.HELLO_WORLD },
   });
-  await client1.callTool({
+  // Chrome saves localStorage a few seconds after the write, and can lose it when the browser closes earlier.
+  // IndexedDB reports success only after the data is saved.
+  expect(await client1.callTool({
     name: 'browser_evaluate',
-    arguments: { function: '() => { localStorage.a = 42; }' },
+    arguments: { function: `() => new Promise((resolve, reject) => {
+      const request = indexedDB.open('db', 42);
+      request.onsuccess = () => resolve('saved');
+      request.onerror = () => reject(request.error);
+    })` },
+  })).toHaveResponse({
+    result: '"saved"',
   });
   await client1.close();
+  // The server closes the browser after the session is gone. Wait for the browser process to exit,
+  // so that the next session does not start a browser on the same profile too early.
+  await expect.poll(() => stderr()).toContain('<gracefully close end>');
 
   const transport2 = new SSEClientTransport(new URL('/sse', url));
   const client2 = new Client({ name: 'test', version: '1.0.0' });
@@ -215,9 +244,9 @@ test('sse transport browser lifecycle (persistent)', async ({ serverEndpoint, se
   });
   expect(await client2.callTool({
     name: 'browser_evaluate',
-    arguments: { function: '() => localStorage.a' },
+    arguments: { function: `async () => (await indexedDB.databases()).find(db => db.name === 'db')?.version` },
   })).toHaveResponse({
-    result: '"42"',
+    result: '42',
   });
   await client2.close();
 

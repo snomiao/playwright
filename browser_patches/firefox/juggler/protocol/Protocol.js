@@ -77,6 +77,8 @@ pageTypes.Size = {
 pageTypes.Viewport = {
   viewportSize: pageTypes.Size,
   deviceScaleFactor: t.Optional(t.Number),
+  screenSize: t.Optional(pageTypes.Size),
+  isMobile: t.Optional(t.Boolean),
 };
 
 pageTypes.DOMQuad = {
@@ -228,6 +230,7 @@ const Browser = {
     'newPage': {
       params: {
         browserContextId: t.Optional(t.String),
+        background: t.Optional(t.Boolean),
       },
       returns: {
         targetId: t.String,
@@ -271,7 +274,7 @@ const Browser = {
     'setHTTPCredentials': {
       params: {
         browserContextId: t.Optional(t.String),
-        credentials: t.Nullable(networkTypes.HTTPCredentials),
+        credentials: t.Nullable(t.Array(networkTypes.HTTPCredentials)),
       },
     },
     'setRequestInterception': {
@@ -349,7 +352,7 @@ const Browser = {
     'setDefaultViewport': {
       params: {
         browserContextId: t.Optional(t.String),
-        viewport: t.Nullable(pageTypes.Viewport),
+        viewport: t.Nullable(t.Either(t.Enum(['maximized']), pageTypes.Viewport)),
       }
     },
     'setInitScripts': {
@@ -503,6 +506,7 @@ const Network = {
     'setRequestInterception': {
       params: {
         enabled: t.Boolean,
+        bypassServiceWorker: t.Optional(t.Boolean),
       },
     },
     'setExtraHTTPHeaders': {
@@ -573,6 +577,8 @@ const Runtime = {
         executionContextId: t.String,
         expression: t.String,
         returnByValue: t.Optional(t.Boolean),
+        // Defaults to false.
+        userGesture: t.Optional(t.Boolean),
       },
 
       returns: {
@@ -586,6 +592,8 @@ const Runtime = {
         executionContextId: t.String,
         functionDeclaration: t.String,
         returnByValue: t.Optional(t.Boolean),
+        // Defaults to false.
+        userGesture: t.Optional(t.Boolean),
         args: t.Array(runtimeTypes.CallFunctionArgument),
       },
 
@@ -631,6 +639,7 @@ const Page = {
       frameId: t.String,
       message: t.String,
       stack: t.String,
+      location: runtimeTypes.ScriptLocation,
     },
     'frameAttached': {
       frameId: t.String,
@@ -677,7 +686,6 @@ const Page = {
     'linkClicked': {
       phase: t.Enum(['before', 'after']),
     },
-    'willOpenNewWindowAsynchronously': {},
     'fileChooserOpened': {
       executionContextId: t.String,
       element: runtimeTypes.RemoteObject
@@ -698,6 +706,7 @@ const Page = {
       frameId: t.String,
       wsid: t.String,
       requestURL: t.String,
+      workerId: t.Optional(t.String),
     },
     'webSocketOpened': {
       frameId: t.String,
@@ -715,12 +724,14 @@ const Page = {
       wsid: t.String,
       opcode: t.Number,
       data: t.String,
+      timestamp: t.Number,
     },
     'webSocketFrameReceived': {
       frameId: t.String,
       wsid: t.String,
       opcode: t.Number,
       data: t.String,
+      timestamp: t.Number,
     },
     'screencastFrame': {
       data: t.String,
@@ -753,6 +764,9 @@ const Page = {
     'setViewportSize': {
       params: {
         viewportSize: t.Nullable(pageTypes.Size),
+        deviceScaleFactor: t.Optional(t.Number),
+        screenSize: t.Optional(pageTypes.Size),
+        isMobile: t.Optional(t.Boolean),
       },
     },
     'setZoom': {
@@ -841,7 +855,7 @@ const Page = {
     },
     'screenshot': {
       params: {
-        mimeType: t.Enum(['image/png', 'image/jpeg']),
+        mimeType: t.Enum(['image/png', 'image/jpeg', 'image/webp']),
         clip: pageTypes.Clip,
         quality: t.Optional(t.Number),
         omitDeviceScaleFactor: t.Optional(t.Boolean),

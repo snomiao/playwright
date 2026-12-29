@@ -68,9 +68,10 @@ export const WorkbenchLoader: React.FunctionComponent<{
     return () => document.removeEventListener('paste', listener);
   });
   React.useEffect(() => {
+    // Only a hosted viewer takes a trace from the page that embeds or opens it.
+    if (new URL(window.location.href).searchParams.has('localServer'))
+      return;
     const listener = (e: MessageEvent) => {
-      if (e.origin !== window.location.origin)
-        return;
       const { method, params } = e.data;
 
       if (method !== 'load' || !(params?.trace instanceof Blob))
@@ -84,8 +85,11 @@ export const WorkbenchLoader: React.FunctionComponent<{
       processTraceFiles(dataTransfer.files);
     };
     window.addEventListener('message', listener);
+    window.opener?.postMessage({ method: 'ready' }, '*');
+    if (window.parent !== window)
+      window.parent.postMessage({ method: 'ready' }, '*');
     return () => window.removeEventListener('message', listener);
-  });
+  }, [processTraceFiles]);
 
   const handleDropEvent = React.useCallback((event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -111,8 +115,7 @@ export const WorkbenchLoader: React.FunctionComponent<{
     }
 
     if (params.has('isServer')) {
-      const guid = new URLSearchParams(window.location.search).get('ws');
-      const wsURL = new URL(`../${guid}`, window.location.toString());
+      const wsURL = new URL('../ws', window.location.toString());
       wsURL.protocol = (window.location.protocol === 'https:' ? 'wss:' : 'ws:');
       const testServerConnection = new TestServerConnection(new WebSocketTestServerTransport(wsURL));
       testServerConnection.onLoadTraceRequested(async params => {
@@ -202,7 +205,7 @@ export const WorkbenchLoader: React.FunctionComponent<{
       {model.title && <div className='title'>{model.title}</div>}
       <div className='spacer'></div>
       <DialogToolbarButton icon='settings-gear' title='Settings' dialogDataTestId='settings-toolbar-dialog'>
-        <DefaultSettingsView location='trace-viewer' />
+        <DefaultSettingsView location='trace-viewer' model={model} />
       </DialogToolbarButton>
     </div>
     <Workbench model={model} inert={showFileUploadDropArea} />

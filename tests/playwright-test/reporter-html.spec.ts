@@ -18,8 +18,9 @@ import fs from 'fs';
 import path from 'path';
 import url from 'url';
 import * as yazl from 'yazl';
-import { test as baseTest, expect as baseExpect, cliEntrypoint, createImage } from './playwright-test-fixtures';
+import { test as baseTest, expect as baseExpect, cliCommand, createImage } from './playwright-test-fixtures';
 import { iso, utils } from '../../packages/playwright-core/lib/coreBundle';
+import { mergeServiceWorkerCoverage } from '../config/serviceWorkerCoverage';
 
 type HttpServer = utils.HttpServer;
 
@@ -27,6 +28,11 @@ const { msToString } = iso;
 const { spawnAsync } = utils;
 
 const test = baseTest.extend<{ showReport: (reportFolder?: string) => Promise<void> }>({
+  page: async ({ page }, use) => {
+    await use(page);
+    // Before the page is collected.
+    await mergeServiceWorkerCoverage(page);
+  },
   showReport: async ({ page }, use, testInfo) => {
     let server: HttpServer | undefined;
     await use(async (reportFolder?: string) => {
@@ -53,7 +59,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
     test('should generate report', async ({ runInlineTest, showReport, page }) => {
       await runInlineTest({
         'playwright.config.ts': `
-          module.exports = { name: 'project-name' };
+          export default { name: 'project-name' };
         `,
         'a.test.js': `
           import { test, expect } from '@playwright/test';
@@ -89,6 +95,30 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       await expect(page.getByTestId('metadata-view')).not.toBeVisible();
     });
 
+    test('speedboard "Show more" button should show the remaining test count', async ({ runInlineTest, showReport, page }) => {
+      const tests: string[] = [];
+      for (let i = 1; i <= 57; ++i)
+        tests.push(`test('test ${String(i).padStart(2, '0')}', async () => { await new Promise(f => setTimeout(f, ${i})); });`);
+      await runInlineTest({
+        'a.spec.ts': `
+          import { test } from '@playwright/test';
+          ${tests.join('\n          ')}
+        `,
+      }, { reporter: 'dot,html' }, { PLAYWRIGHT_HTML_OPEN: 'never' });
+
+      await showReport();
+      await page.getByRole('link', { name: 'Speedboard' }).click();
+
+      // 57 tests with the initial page size of 50 → exactly 7 remain.
+      const button = page.locator('button', { hasText: /Show \d+ more/ });
+      await expect(button).toHaveCount(1);
+      await expect(button).toContainText('Show 7 more');
+
+      // Revealing the remaining tests removes the button.
+      await button.click();
+      await expect(page.locator('button', { hasText: /Show \d+ more/ })).toHaveCount(0);
+    });
+
     test('should allow navigating to testId=test.id', async ({ runInlineTest, page, showReport }) => {
       const result = await runInlineTest({
         'a.test.js': `
@@ -121,7 +151,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       const invalidOption = 'invalid-option';
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = { preserveOutput: 'failures-only' };
+          export default { preserveOutput: 'failures-only' };
         `,
         'a.test.js': `
           import { test, expect } from '@playwright/test';
@@ -137,7 +167,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
     test('should not throw when attachment is missing', async ({ runInlineTest, page, showReport }, testInfo) => {
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = { preserveOutput: 'failures-only' };
+          export default { preserveOutput: 'failures-only' };
         `,
         'a.test.js': `
           import { test, expect } from '@playwright/test';
@@ -160,7 +190,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       const expected = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAMgAAADICAYAAACtWK6eAAAAAXNSR0IArs4c6QAAAhVJREFUeJzt07ERwCAQwLCQ/Xd+FuDcQiFN4MZrZuYDjv7bAfAyg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAiEDVPZBYx6ffy+AAAAAElFTkSuQmCC', 'base64');
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = { use: { viewport: { width: 200, height: 200 }} };
+          export default { use: { viewport: { width: 200, height: 200 }} };
         `,
         'a.test.js-snapshots/expected-linux.png': expected,
         'a.test.js-snapshots/expected-darwin.png': expected,
@@ -182,12 +212,13 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       await expect(page.locator('text=Image mismatch')).toBeVisible();
       await expect(page.locator('text=Snapshot mismatch')).toHaveCount(0);
 
-      await expect(page.getByTestId('test-screenshot-error-view').getByTestId('test-result-image-mismatch-tabs').locator('div')).toHaveText([
+      await expect(page.getByTestId('test-screenshot-error-view').getByTestId('test-result-image-mismatch-tabs').getByRole('tab')).toHaveText([
         'Diff',
         'Actual',
         'Expected',
         'Side by side',
         'Slider',
+        'Blink',
       ]);
 
       for (const testId of ['test-results-image-diff', 'test-screenshot-error-view']) {
@@ -222,6 +253,12 @@ for (const useIntermediateMergeReport of [true, false] as const) {
             await expect(imageDiff.locator('img').first()).toHaveAttribute('alt', 'Expected');
             await expect(imageDiff.locator('img').last()).toHaveAttribute('alt', 'Actual');
           });
+
+          await test.step('Blink', async () => {
+            await imageDiff.getByRole('tab', { name: 'Blink' }).click();
+            await expect.poll(() => imageDiff.locator('img').getAttribute('alt')).toBe('Actual');
+            await expect.poll(() => imageDiff.locator('img').getAttribute('alt')).toBe('Expected');
+          });
         });
       }
     });
@@ -234,7 +271,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
 
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = {
+          export default {
             snapshotPathTemplate: '__screenshots__/{testFilePath}/{arg}{ext}',
             use: { viewport: { width: ${IMG_WIDTH}, height: ${IMG_HEIGHT} }}
           };
@@ -271,7 +308,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       const expected = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAMgAAADICAYAAACtWK6eAAAAAXNSR0IArs4c6QAAAhVJREFUeJzt07ERwCAQwLCQ/Xd+FuDcQiFN4MZrZuYDjv7bAfAyg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAiEDVPZBYx6ffy+AAAAAElFTkSuQmCC', 'base64');
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = { use: { viewport: { width: 200, height: 200 }} };
+          export default { use: { viewport: { width: 200, height: 200 }} };
         `,
         'a.test.js-snapshots/expected-linux.png': expected,
         'a.test.js-snapshots/expected-darwin.png': expected,
@@ -308,7 +345,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       const expected = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAMgAAADICAYAAACtWK6eAAAAAXNSR0IArs4c6QAAAhVJREFUeJzt07ERwCAQwLCQ/Xd+FuDcQiFN4MZrZuYDjv7bAfAyg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAgEg0AwCASDQDAIBINAMAiEDVPZBYx6ffy+AAAAAElFTkSuQmCC', 'base64');
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = { use: { viewport: { width: 200, height: 200 }} };
+          export default { use: { viewport: { width: 200, height: 200 }} };
         `,
         'a.test.js-snapshots/expected-linux': expected,
         'a.test.js-snapshots/expected-darwin': expected,
@@ -336,7 +373,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
     test('should include screenshot on failure', async ({ runInlineTest, page, showReport }) => {
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = {
+          export default {
             use: {
               viewport: { width: 200, height: 200 },
               screenshot: 'only-on-failure',
@@ -365,7 +402,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
     test('should use different path if attachments base url option is provided', async ({ runInlineTest, page, showReport }, testInfo) => {
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = {
+          export default {
             use: {
               viewport: { width: 200, height: 200 },
               screenshot: 'on',
@@ -401,7 +438,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
     test('should display report title if provided', async ({ runInlineTest, page, showReport }, testInfo) => {
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = {
+          export default {
             reporter: [['html', { title: 'Custom report title' }], ['line']]
           };
         `,
@@ -422,7 +459,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
     test('should process URLs as links in report title', async ({ runInlineTest, page, showReport }, testInfo) => {
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = {
+          export default {
             reporter: [['html', { title: 'Custom report title https://playwright.dev separator http://microsoft.com end' }], ['line']]
           };
         `,
@@ -449,7 +486,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
 
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = {
+          export default {
             globalTeardown: './global-teardown.js',
           };
         `,
@@ -568,6 +605,28 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       await showReport();
       await page.getByRole('link', { name: 'fails' }).click();
       await expect(page.locator('.test-error-view span:has-text("true")').first()).toHaveCSS('color', 'rgb(205, 49, 49)');
+    });
+
+    test('should render compound ANSI SGR codes', {
+      annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/40826' },
+    }, async ({ runInlineTest, page, showReport }) => {
+      const result = await runInlineTest({
+        'a.test.js': `
+          import { test, expect } from '@playwright/test';
+          test('fails', async () => {
+            throw new Error('\\x1b[1;31mBOLD RED\\x1b[0m \\x1b[0;32mRESET GREEN\\x1b[0m');
+          });
+        `,
+      }, { reporter: 'dot,html' }, { PLAYWRIGHT_HTML_OPEN: 'never' });
+      expect(result.exitCode).toBe(1);
+      expect(result.failed).toBe(1);
+
+      await showReport();
+      await page.getByRole('link', { name: 'fails' }).click();
+      const boldRed = page.locator('.test-error-view span:has-text("BOLD RED")').first();
+      await expect(boldRed).toHaveCSS('color', 'rgb(205, 49, 49)');
+      await expect(boldRed).toHaveCSS('font-weight', '700');
+      await expect(page.locator('.test-error-view span:has-text("RESET GREEN")').first()).toHaveCSS('color', 'rgb(0, 188, 0)');
     });
 
     test('should show trace source', async ({ runInlineTest, page, showReport }) => {
@@ -692,6 +751,45 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       await expect(page.locator('.source-line-running')).toContainText('request.get');
     });
 
+    test('should show a thumbnail for every trace attachment', async ({ runInlineTest, page, server, showReport }) => {
+      const result = await runInlineTest({
+        'a.test.js': `
+          import { test, expect } from '@playwright/test';
+          test('passes', async ({ browser }, testInfo) => {
+            for (const index of [1, 2]) {
+              const context = await browser.newContext();
+              await context.tracing.start({ screenshots: true, snapshots: true });
+              const page = await context.newPage();
+              await page.goto('${server.EMPTY_PAGE}');
+              const tracePath = testInfo.outputPath('trace' + index + '.zip');
+              await context.tracing.stop({ path: tracePath });
+              await testInfo.attach('trace', { path: tracePath, contentType: 'application/zip' });
+              await context.close();
+            }
+          });
+        `,
+      }, { reporter: 'dot,html' }, { PLAYWRIGHT_HTML_OPEN: 'never' });
+      expect(result.exitCode).toBe(0);
+      expect(result.passed).toBe(1);
+
+      await showReport();
+      await page.getByRole('link', { name: 'passes' }).click();
+
+      const traces = page.locator('.chip').filter({ hasText: 'Traces' });
+      await expect(traces.locator('img')).toHaveCount(2);
+      await expect(traces.getByRole('link', { name: 'trace-1', exact: true })).toBeVisible();
+      await expect(traces.getByRole('link', { name: 'trace-2', exact: true })).toBeVisible();
+
+      const hrefs = await traces.locator('a').filter({ has: page.locator('img') }).evaluateAll(links => links.map(link => link.getAttribute('href')));
+      expect(hrefs).toHaveLength(2);
+      for (const href of hrefs)
+        expect(href!.match(/trace=/g)).toHaveLength(1);
+      expect(hrefs[0]).not.toBe(hrefs[1]);
+
+      await traces.locator('img').first().click();
+      await expect(page.locator('.action-title').first()).toBeVisible();
+    });
+
     test('trace should not hang when showing parallel api requests', async ({ runInlineTest, page, server, showReport }) => {
       const result = await runInlineTest({
         'playwright.config.js': `
@@ -718,10 +816,12 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       await page.getByRole('link', { name: 'View Trace' }).click();
 
       // Trace viewer should not hang here when displaying parallal requests.
-      await expect(page.getByTestId('actions-tree')).toContainText('GET');
-      await page.getByText('GET "/empty.html"').nth(2).click();
-      await page.getByText('GET "/empty.html"').nth(1).click();
-      await page.getByText('GET "/empty.html"').nth(0).click();
+      const getActions = page.getByTestId('actions-tree').getByRole('treeitem', { name: /GET/ });
+      await expect(getActions).toHaveCount(4);
+      await expect(getActions.first()).toContainText('/empty.html');
+      await getActions.nth(2).click();
+      await getActions.nth(1).click();
+      await getActions.nth(0).click();
     });
 
     test('should warn user when viewing via file:// protocol', async ({ runInlineTest, page, showReport }, testInfo) => {
@@ -871,6 +971,49 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       // children are collapsed again after clearing the filter
       await expect(page.locator('.tree-item-title', { hasText: 'fill username' })).toBeHidden();
       await expect(page.locator('.tree-item-title', { hasText: 'fill password' })).toBeHidden();
+    });
+
+    test('should highlight filter matches in step title and subtitle', async ({ runInlineTest, page, showReport }) => {
+      const result = await runInlineTest({
+        'a.test.js': `
+          import { test, expect } from '@playwright/test';
+          test('has steps', async ({ page }) => {
+            await page.setContent('<button id=target>Click me</button>');
+            await page.click('#target');
+          });
+        `,
+      }, { reporter: 'dot,html' }, { PLAYWRIGHT_HTML_OPEN: 'never' });
+      expect(result.exitCode).toBe(0);
+      expect(result.passed).toBe(1);
+
+      await showReport();
+      await page.getByRole('link', { name: 'has steps' }).click();
+
+      const filterInput = page.getByLabel('Filter steps');
+      await filterInput.fill('click');
+      await expect(page.locator('.step-title-highlight')).toHaveText(['Click']);
+
+      await filterInput.fill('#target');
+      await expect(page.locator('.step-subtitle .step-title-highlight')).toHaveText(['#target']);
+    });
+
+    test('should render test.step subtitle', async ({ runInlineTest, page, showReport }) => {
+      const result = await runInlineTest({
+        'a.test.js': `
+          import { test, expect } from '@playwright/test';
+          test('has steps', async ({}) => {
+            await test.step('Add to cart', async () => {}, { subtitle: 'SKU 42' });
+          });
+        `,
+      }, { reporter: 'dot,html' }, { PLAYWRIGHT_HTML_OPEN: 'never' });
+      expect(result.exitCode).toBe(0);
+      expect(result.passed).toBe(1);
+
+      await showReport();
+      await page.getByRole('link', { name: 'has steps' }).click();
+      await expect(page.locator('.step-title-container', { hasText: 'Add to cart' })).toHaveAttribute('aria-label', 'Add to cart SKU 42');
+      await expect(page.locator('.step-title-text', { hasText: 'Add to cart' })).toHaveAttribute('title', 'Add to cart SKU 42');
+      await expect(page.locator('.step-subtitle')).toHaveText('SKU 42');
     });
 
     test('should show step snippets from non-root', async ({ runInlineTest, page, showReport }) => {
@@ -1044,8 +1187,11 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       expect(popup.url()).toBe(server.EMPTY_PAGE);
     });
 
-    test('should render text attachments as text', async ({ runInlineTest, page, showReport }) => {
+    test('should render text attachments as text', {
+      annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43555' },
+    }, async ({ runInlineTest, page, showReport }) => {
       const result = await runInlineTest({
+        'log.txt': 'stderr attachment',
         'a.test.js': `
           import { test, expect } from '@playwright/test';
           test('passing', async ({ page }, testInfo) => {
@@ -1072,6 +1218,9 @@ for (const useIntermediateMergeReport of [true, false] as const) {
               contentType: 'text/plain, charset=utf16le',
               body: null,
             });
+
+            await testInfo.attach('stdout', { body: 'stdout attachment' });
+            await testInfo.attach('stderr', { path: 'log.txt' });
           });
         `,
       }, { reporter: 'dot,html' }, { PLAYWRIGHT_HTML_OPEN: 'never' });
@@ -1082,7 +1231,13 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       await page.getByText('example.txt', { exact: true }).click();
       await page.getByText('example.json', { exact: true }).click();
       await page.getByText('example-utf16.txt', { exact: true }).click();
-      await expect(page.locator('.attachment-body')).toHaveText(['foo', '{"foo":1}', 'utf16 encoded']);
+      await page.getByText('stdout', { exact: true }).click();
+      await expect(page.locator('.attachment-body')).toHaveText(['foo', '{"foo":1}', 'utf16 encoded', 'stdout attachment']);
+
+      const downloadPromise = page.waitForEvent('download');
+      await page.getByRole('link', { name: 'stderr', exact: true }).click();
+      const download = await downloadPromise;
+      expect(await readAllFromStream(await download.createReadStream())).toEqual(Buffer.from('stderr attachment'));
     });
 
     test('should have link for opening HTML attachments in new tab', async ({ runInlineTest, page, showReport }) => {
@@ -1273,6 +1428,35 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       await expect(page.locator('.attachment-body')).toHaveText('content');
     });
 
+    test('repeated steps with attachments are not grouped', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44612' } }, async ({ runInlineTest, page, showReport }) => {
+      const result = await runInlineTest({
+        'a.test.js': `
+          import { test, expect } from '@playwright/test';
+          test('passing test', async ({ page }, testInfo) => {
+            for (const name of ['first', 'second']) {
+              await test.step('step', async (step) => {
+                await step.attach(name, { body: 'content ' + name, contentType: 'text/plain' });
+              });
+            }
+          });
+        `,
+      }, { reporter: 'dot,html' }, { PLAYWRIGHT_HTML_OPEN: 'never' });
+      expect(result.exitCode).toBe(0);
+
+      await showReport();
+      await page.getByRole('link', { name: 'passing test' }).click();
+
+      const links = page.getByLabel('step', { exact: true }).getByTitle('reveal attachment');
+      await expect(links).toHaveCount(2);
+      for (const [index, name] of ['first', 'second'].entries()) {
+        await expect(links.nth(index)).toHaveAttribute('href', new RegExp('attachment-' + index + '$'));
+        await links.nth(index).click();
+        await expect(page.getByText(name, { exact: true })).toBeInViewport();
+        await page.getByText(name, { exact: true }).click();
+        await expect(page.getByText('content ' + name, { exact: true })).toBeVisible();
+      }
+    });
+
     test('should highlight textual diff', async ({ runInlineTest, showReport, page }) => {
       const result = await runInlineTest({
         'helper.ts': `
@@ -1372,7 +1556,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       await expect(page.locator('.test-case-annotation')).toHaveText('repeatEachIndex: 2');
     });
 
-    test('should group similar / loop steps', async ({ runInlineTest, showReport, page }) => {
+    test('should group similar / loop steps', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44671' } }, async ({ runInlineTest, showReport, page }) => {
       test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/10098' });
       const result = await runInlineTest({
         'a.spec.js': `
@@ -1382,6 +1566,11 @@ for (const useIntermediateMergeReport of [true, false] as const) {
               expect(1).toBe(1);
             for (let i = 0; i < 20; ++i)
               expect(2).toEqual(2);
+            for (const reason of [undefined, '', '', 'first reason', 'second reason', undefined, undefined, 'same reason', 'same reason']) {
+              await test.step('capture', async step => {
+                step.skip(reason !== undefined, reason);
+              });
+            }
           });
         `
       }, { 'reporter': 'dot,html' }, { PLAYWRIGHT_HTML_OPEN: 'never' });
@@ -1393,6 +1582,18 @@ for (const useIntermediateMergeReport of [true, false] as const) {
         /Expect "toBe".*10/,
         /Expect "toEqual".*20/,
       ]);
+      const steps = page.locator('.step-title-container').filter({ hasText: /^capture/ });
+      await expect(steps.locator('.step-title-text > span:first-child')).toHaveText([
+        'capture',
+        'capture (skipped)',
+        'capture (skipped)',
+        'capture (skipped: first reason)',
+        'capture (skipped: second reason)',
+        'capture',
+        'capture (skipped: same reason)',
+        'capture (skipped: same reason)',
+      ]);
+      await expect(steps.locator('.test-result-counter')).toHaveText(['2']);
     });
 
     test('show custom fixture titles', async ({ runInlineTest, showReport, page }) => {
@@ -1534,6 +1735,41 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       `);
     });
 
+    test('should toggle metadata with keyboard', async ({ runInlineTest, writeFiles, showReport, page }) => {
+      test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/42323' });
+      const files = {
+        'playwright.config.ts': `
+          export default {
+            captureGitInfo: { commit: true },
+          };
+        `,
+        'example.spec.ts': `
+          import { test, expect } from '@playwright/test';
+          test('sample', async ({}) => { expect(2).toBe(2); });
+        `,
+      };
+      const baseDir = await writeFiles(files);
+      await initGitRepo(baseDir);
+
+      const result = await runInlineTest(files, { reporter: 'dot,html' }, {
+        PLAYWRIGHT_HTML_OPEN: 'never',
+      });
+
+      await showReport();
+
+      expect(result.exitCode).toBe(0);
+      const toggle = page.getByRole('button', { name: 'Metadata' });
+      await toggle.focus();
+      await expect(toggle).toBeFocused();
+      await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      await toggle.press('Enter');
+      await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      await expect(page.locator('.metadata-view')).toBeVisible();
+      await toggle.press(' ');
+      await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      await expect(page.locator('.metadata-view')).toBeHidden();
+    });
+
     test('should not include git metadata w/o CI', async ({ runInlineTest, showReport, page }) => {
       const result = await runInlineTest({
         'playwright.config.ts': `
@@ -1581,7 +1817,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       test.skip(useIntermediateMergeReport);
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = {
+          export default {
             reporter: [['html', { outputFolder: 'test-results/html-report' }]]
           }
         `,
@@ -1601,7 +1837,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       test.skip(useIntermediateMergeReport);
       const result = await runInlineTest({
         'playwright.config.ts': `
-          module.exports = {
+          export default {
             reporter: [['html', { outputFolder: 'test-results-html' }]]
           }
         `,
@@ -1621,7 +1857,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
         test.skip(useIntermediateMergeReport);
         const result = await runInlineTest({
           'nested/project/playwright.config.ts': `
-            module.exports = { reporter: [['html', { outputFolder: '../my-report/' }]] };
+            export default { reporter: [['html', { outputFolder: '../my-report/' }]] };
           `,
           'nested/project/a.test.js': `
             import { test, expect } from '@playwright/test';
@@ -2839,9 +3075,9 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       });
     });
 
-    test('tests should filter by fileName:line/column', async ({ runInlineTest, showReport, page }) => {
+    test('tests should filter by fileName:line/column', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44751' } }, async ({ runInlineTest, showReport, page }) => {
       const result = await runInlineTest({
-        'a.test.js': `
+        'NavigationToWeb.test.js': `
           const { test, expect } = require('@playwright/test');
           test('test1', async ({}) => { expect(1).toBe(1); });
               test('test2', async ({}) => { expect(1).toBe(2); });
@@ -2856,25 +3092,29 @@ for (const useIntermediateMergeReport of [true, false] as const) {
 
       const searchInput = page.getByLabel('Search tests');
 
-      await searchInput.fill('a.test.js:3:11');
-      await expect(page.getByText('a.test.js:3', { exact: true })).toBeVisible();
-      await expect(page.getByText('a.test.js:4', { exact: true })).toBeHidden();
+      await searchInput.fill('NavigationToWeb.test.js:3:11');
+      await expect(page.getByText('NavigationToWeb.test.js:3', { exact: true })).toBeVisible();
+      await expect(page.getByText('NavigationToWeb.test.js:4', { exact: true })).toBeHidden();
 
-      await searchInput.fill('a.test.js:3');
-      await expect(page.getByText('a.test.js:3', { exact: true })).toBeVisible();
-      await expect(page.getByText('a.test.js:4', { exact: true })).toBeHidden();
+      await searchInput.fill('NavigationToWeb.test.js:3');
+      await expect(page.getByText('NavigationToWeb.test.js:3', { exact: true })).toBeVisible();
+      await expect(page.getByText('NavigationToWeb.test.js:4', { exact: true })).toBeHidden();
 
-      await searchInput.fill('!a.test.js:3');
-      await expect(page.getByText('a.test.js:3', { exact: true })).toBeHidden();
-      await expect(page.getByText('a.test.js:4', { exact: true })).toBeVisible();
+      await searchInput.fill('navigationtoweb.test.js:3');
+      await expect(page.getByText('NavigationToWeb.test.js:3', { exact: true })).toBeVisible();
+      await expect(page.getByText('NavigationToWeb.test.js:4', { exact: true })).toBeHidden();
 
-      await searchInput.fill('a.test.js:4:15');
-      await expect(page.getByText('a.test.js:3', { exact: true })).toBeHidden();
-      await expect(page.getByText('a.test.js:4', { exact: true })).toBeVisible();
+      await searchInput.fill('!navigationtoweb.test.js:3');
+      await expect(page.getByText('NavigationToWeb.test.js:3', { exact: true })).toBeHidden();
+      await expect(page.getByText('NavigationToWeb.test.js:4', { exact: true })).toBeVisible();
 
-      await searchInput.fill('!a.test.js:4:15');
-      await expect(page.getByText('a.test.js:3', { exact: true })).toBeVisible();
-      await expect(page.getByText('a.test.js:4', { exact: true })).toBeHidden();
+      await searchInput.fill('navigationtoweb.test.js:4:15');
+      await expect(page.getByText('NavigationToWeb.test.js:3', { exact: true })).toBeHidden();
+      await expect(page.getByText('NavigationToWeb.test.js:4', { exact: true })).toBeVisible();
+
+      await searchInput.fill('!NavigationToWeb.test.js:4:15');
+      await expect(page.getByText('NavigationToWeb.test.js:3', { exact: true })).toBeVisible();
+      await expect(page.getByText('NavigationToWeb.test.js:4', { exact: true })).toBeHidden();
     });
 
     test('should properly display beforeEach with and without title', async ({ runInlineTest, showReport, page }) => {
@@ -3051,7 +3291,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
     test('should print a user-friendly warning when opening a trace via file:// protocol', async ({ runInlineTest, showReport, page }) => {
       await runInlineTest({
         'playwright.config.ts': `
-          module.exports = {
+          export default {
             projects: [{
               name: 'chromium',
               use: {
@@ -3168,6 +3408,104 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       expect(prompt, 'contains error').toContain('expect(received).toBe(expected)');
       expect(prompt, 'contains snapshot').toContain('- button "Click me"');
       expect(prompt, 'contains diff').toContain(`+            expect(2).toBe(3);`);
+    });
+
+    test('should not turn complete clone shallow when capturing diff', async ({ runInlineTest, writeFiles }, testInfo) => {
+      test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/42203' });
+      const files = {
+        'playwright.config.ts': `export default {}`,
+        'example.spec.ts': `
+          import { test, expect } from '@playwright/test';
+          test('sample', async ({}) => { expect(2).toBe(2); });
+        `,
+      };
+      const baseDir = await writeFiles(files);
+      await initGitRepo(baseDir);
+      const originDir = testInfo.outputPath('origin.git');
+      await execGit(baseDir, ['clone', '--bare', baseDir, originDir]);
+      await execGit(originDir, ['config', 'uploadpack.allowAnySHA1InWant', 'true']);
+      await execGit(baseDir, ['remote', 'add', 'origin', originDir]);
+      const { stdout: baseSha } = await spawnAsync('git', ['rev-parse', 'HEAD~1'], { stdio: 'pipe', cwd: baseDir });
+
+      const result = await runInlineTest({}, { reporter: 'dot' }, {
+        PLAYWRIGHT_HTML_OPEN: 'never',
+        ...(await ghaPullRequestEnv(baseDir, baseSha.trim())),
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.report.config.metadata.gitDiff).toContain('example.spec.ts');
+      const { stdout: isShallow } = await spawnAsync('git', ['rev-parse', '--is-shallow-repository'], { stdio: 'pipe', cwd: baseDir });
+      expect(isShallow.trim()).toBe('false');
+    });
+
+    test('should fetch missing pull request base commit when capturing diff', async ({ runInlineTest, writeFiles }, testInfo) => {
+      const files = {
+        'playwright.config.ts': `export default {}`,
+        'example.spec.ts': `
+          import { test, expect } from '@playwright/test';
+          test('sample', async ({}) => { expect(2).toBe(2); });
+        `,
+      };
+      const baseDir = await writeFiles(files);
+      await initGitRepo(baseDir);
+      const originDir = testInfo.outputPath('origin.git');
+      await execGit(baseDir, ['clone', '--bare', baseDir, originDir]);
+      await execGit(originDir, ['config', 'uploadpack.allowAnySHA1InWant', 'true']);
+      await execGit(baseDir, ['remote', 'add', 'origin', originDir]);
+
+      const otherDir = testInfo.outputPath('other');
+      await execGit(baseDir, ['clone', originDir, otherDir]);
+      await fs.promises.writeFile(path.join(otherDir, 'baseline.txt'), 'baseline');
+      await execGit(otherDir, ['add', 'baseline.txt']);
+      await execGit(otherDir, ['-c', 'user.email=shakespeare@example.local', '-c', 'user.name=William', 'commit', '-m', 'baseline']);
+      const { stdout: baseSha } = await spawnAsync('git', ['rev-parse', 'HEAD'], { stdio: 'pipe', cwd: otherDir });
+      await execGit(otherDir, ['push', 'origin', 'HEAD:refs/heads/baseline']);
+
+      const result = await runInlineTest({}, { reporter: 'dot' }, {
+        PLAYWRIGHT_HTML_OPEN: 'never',
+        ...(await ghaPullRequestEnv(baseDir, baseSha.trim())),
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.report.config.metadata.gitDiff).toContain('baseline.txt');
+      const { stdout: isShallow } = await spawnAsync('git', ['rev-parse', '--is-shallow-repository'], { stdio: 'pipe', cwd: baseDir });
+      expect(isShallow.trim()).toBe('false');
+    });
+
+    test('should not hang when git fetch stalls', async ({ runInlineTest, writeFiles, useIntermediateMergeReport }) => {
+      test.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/42630' });
+      test.skip(useIntermediateMergeReport, 'plugin output is not available in merge report');
+      const files = {
+        'playwright.config.ts': `export default {}`,
+        'example.spec.ts': `
+          import { test, expect } from '@playwright/test';
+          test('sample', async ({}) => { expect(2).toBe(2); });
+        `,
+        'hang.js': `
+          require('fs').writeFileSync(__filename + '.pid', String(process.pid));
+          setTimeout(() => {}, 120_000);
+        `,
+      };
+      const baseDir = await writeFiles(files);
+      await initGitRepo(baseDir);
+      await execGit(baseDir, ['remote', 'add', 'origin', 'ssh://example.com/repo.git']);
+      const hangScript = path.join(baseDir, 'hang.js');
+      const sshCommand = [process.execPath, hangScript].map(p => JSON.stringify(p.replace(/\\/g, '/'))).join(' ');
+      await execGit(baseDir, ['config', '--local', 'core.sshCommand', sshCommand]);
+      await execGit(baseDir, ['config', '--local', 'ssh.variant', 'ssh']);
+
+      const result = await runInlineTest({}, { reporter: 'dot' }, {
+        PLAYWRIGHT_HTML_OPEN: 'never',
+        ...(await ghaPullRequestEnv(baseDir, '1'.repeat(40))),
+      });
+      try {
+        process.kill(+await fs.promises.readFile(hangScript + '.pid', 'utf8'), 'SIGKILL');
+      } catch {
+      }
+
+      expect(result.exitCode).toBe(0);
+      expect(result.output).toContain('timeout of 3000ms exceeded while running "git fetch origin');
+      expect(result.report.config.metadata.gitDiff).toBeUndefined();
     });
 
     test('should include snapshot when page wasnt closed', async ({ runInlineTest, showReport, page }) => {
@@ -3293,7 +3631,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
     test('should support keyboard shortcuts', async ({ runInlineTest, showReport, page }) => {
       await runInlineTest({
         'playwright.config.ts': `
-          module.exports = { name: 'project-name' };
+          export default { name: 'project-name' };
         `,
         'a.test.js': `
           import { test, expect } from '@playwright/test';
@@ -3380,7 +3718,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       test('clicking on label should not exit speedboard', async ({ runInlineTest, showReport, page }) => {
         await runInlineTest({
           'playwright.config.ts': `
-          module.exports = {
+          export default {
             projects: [{ name: 'foo' }, { name: 'bar' }],
           };
         `,
@@ -3409,7 +3747,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
         await expect(page.getByRole('link', { name: 'Speedboard' })).toHaveAttribute('aria-selected', 'true');
 
         await expect(page).toMatchAriaSnapshot(`
-          - button "Slowest Tests"
+          - heading "Slowest Tests" [level=2]
           - region:
             - list:
               - listitem:
@@ -3433,7 +3771,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
         `);
         await page.getByText('foo').first().click();
         await expect(page).toMatchAriaSnapshot(`
-          - button "Slowest Tests"
+          - heading "Slowest Tests" [level=2]
         `);
 
         await page.getByRole('link', { name: 'Failed' }).click();
@@ -3443,7 +3781,7 @@ for (const useIntermediateMergeReport of [true, false] as const) {
       test('next/prev buttons should follow speed', async ({ runInlineTest, showReport, page }) => {
         await runInlineTest({
           'playwright.config.ts': `
-          module.exports = {};
+          export default {};
         `,
           'a.test.js': `
             import { test, expect } from '@playwright/test';
@@ -3486,6 +3824,9 @@ for (const useIntermediateMergeReport of [true, false] as const) {
 
 test('should support merge files option', async ({ runInlineTest, showReport, page }) => {
   await runInlineTest({
+    'playwright.config.ts': `
+      export default { reporter: [['html', { mergeFiles: true }], ['line']] };
+    `,
     'a.test.js': `
       import { test, expect } from '@playwright/test';
       test.describe('describe', () => {
@@ -3499,12 +3840,9 @@ test('should support merge files option', async ({ runInlineTest, showReport, pa
         test('test 3', async ({}) => {});
       });
     `,
-  }, { reporter: 'dot,html' }, { PLAYWRIGHT_HTML_OPEN: 'never' });
+  }, {}, { PLAYWRIGHT_HTML_OPEN: 'never' });
 
   await showReport();
-
-  await page.getByRole('button', { name: 'Settings' }).click();
-  await page.getByRole('checkbox', { name: 'Merge files' }).click();
 
   await expect(page).toMatchAriaSnapshot(`
     - button "<anonymous>" [expanded]
@@ -3525,6 +3863,38 @@ test('should support merge files option', async ({ runInlineTest, showReport, pa
   `);
 });
 
+test('should print show-report command without path when invoked from the report dir', async ({ runInlineTest }, testInfo) => {
+  const result = await runInlineTest({
+    'playwright.config.ts': `
+      process.stdin.isTTY = true;
+      export default { reporter: 'html' };
+    `,
+    'a.test.js': `
+      import { test } from '@playwright/test';
+      test('passes', () => {});
+    `,
+  }, {}, { PLAYWRIGHT_HTML_OPEN: 'never', INIT_CWD: testInfo.outputPath() });
+  expect(result.exitCode).toBe(0);
+  expect(result.output).toContain('To open last HTML report run:');
+  expect(result.output).toMatch(/npx playwright show-report\n/);
+});
+
+test('should print show-report command with path relative to npm invocation dir', async ({ runInlineTest }, testInfo) => {
+  const result = await runInlineTest({
+    'sub/package.json': `{ "name": "sub" }`,
+    'sub/playwright.config.ts': `
+      process.stdin.isTTY = true;
+      export default { reporter: 'html' };
+    `,
+    'sub/a.test.js': `
+      import { test } from '@playwright/test';
+      test('passes', () => {});
+    `,
+  }, {}, { PLAYWRIGHT_HTML_OPEN: 'never', INIT_CWD: testInfo.outputPath() }, { cwd: 'sub' });
+  expect(result.exitCode).toBe(0);
+  expect(result.output).toContain(`npx playwright show-report ${path.join('sub', 'playwright-report')}\n`);
+});
+
 test.describe('show-report .zip support', () => {
   test('should serve a zipped report', async ({ runInlineTest, childProcess, findFreePort, page }, testInfo) => {
     await runInlineTest({
@@ -3540,7 +3910,7 @@ test.describe('show-report .zip support', () => {
 
     const port = await findFreePort();
     const proc = childProcess({
-      command: ['node', cliEntrypoint, 'show-report', zipPath, `--port=${port}`],
+      command: [...cliCommand, 'show-report', zipPath, `--port=${port}`],
       cwd: testInfo.outputPath(),
       env: { ...process.env, PLAYWRIGHT_HTML_OPEN: 'never' },
     });
@@ -3554,7 +3924,7 @@ test.describe('show-report .zip support', () => {
     const filePath = testInfo.outputPath('not-a-report.txt');
     await fs.promises.writeFile(filePath, 'hello');
     const proc = childProcess({
-      command: ['node', cliEntrypoint, 'show-report', filePath],
+      command: [...cliCommand, 'show-report', filePath],
       cwd: testInfo.outputPath(),
     });
     const { exitCode } = await proc.exited;
@@ -3571,7 +3941,7 @@ test.describe('show-report .zip support', () => {
     await finished;
 
     const proc = childProcess({
-      command: ['node', cliEntrypoint, 'show-report', zipPath],
+      command: [...cliCommand, 'show-report', zipPath],
       cwd: testInfo.outputPath(),
     });
     const { exitCode } = await proc.exited;
@@ -3638,13 +4008,13 @@ function ghaCommitEnv() {
   };
 }
 
-async function ghaPullRequestEnv(baseDir: string) {
+async function ghaPullRequestEnv(baseDir: string, baseSha: string = 'main') {
   const eventPath = path.join(baseDir, 'event.json');
   await fs.promises.writeFile(eventPath, JSON.stringify({
     pull_request: {
       title: 'My PR',
       number: 42,
-      base: { sha: 'main' },
+      base: { sha: baseSha },
     },
   }));
   return {

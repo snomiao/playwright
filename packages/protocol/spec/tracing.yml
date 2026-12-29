@@ -22,8 +22,11 @@ Tracing:
       group: configuration
       parameters:
         name: string?
-        snapshots: boolean?
-        screenshots: boolean?
+        snapshotDom: boolean?
+        snapshotAria: boolean?
+        snapshotScreen: boolean?
+        screencast: boolean?
+        coverage: boolean?
         live: boolean?
 
     tracingStartChunk:
@@ -37,6 +40,8 @@ Tracing:
 
     tracingGroup:
       title: Trace "{name}"
+      renderParams:
+      - name
       parameters:
         name: string
         location:
@@ -79,6 +84,12 @@ Tracing:
         options: RecordHarOptions
       returns:
         harId: string
+
+    harRecordRequest:
+      internal: true
+      parameters:
+        harId: string
+        request: Request
 
     harExport:
       internal: true

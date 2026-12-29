@@ -20,12 +20,14 @@ import { getPackageManagerExecCommand } from '@utils/env';
 import { currentZone } from '@utils/zones';
 
 import { currentTestInfo, currentlyLoadingFileSuite, setCurrentlyLoadingFileSuite } from '../globals';
+import { normalizeRetries } from './retries';
 import { Suite, TestCase } from './test';
 import { expect } from '../matchers/expect';
 import { wrapFunctionWithLocation } from '../transform/transform';
 import { validateTestDetails } from './validators';
 
 import type { FixturesWithLocation } from './config';
+import type { RetriesEntry } from './retries';
 import type { Fixtures, TestDetails, TestStepInfo, TestType } from '../../types/test';
 import type { Location } from '../../types/testReporter';
 
@@ -85,6 +87,7 @@ export class TestTypeImpl {
         `- You are calling ${title} in a file that is imported by the configuration file.`,
         `- You have two different versions of @playwright/test. This usually happens`,
         `  when one of the dependencies in your package.json depends on @playwright/test.`,
+        `- You are calling ${title} from an async test.describe() block. Only sync ones are supported.`,
       ].join('\n'));
     }
     return suite;
@@ -111,6 +114,7 @@ export class TestTypeImpl {
     test._requireFile = suite._requireFile;
     test.annotations.push(...validatedDetails.annotations);
     test._tags.push(...validatedDetails.tags);
+    test._locks.push(...validatedDetails.locks);
     suite._addTest(test);
 
     if (type === 'only' || type === 'fail.only')
@@ -151,6 +155,7 @@ export class TestTypeImpl {
     child.location = location;
     child._staticAnnotations.push(...validatedDetails.annotations);
     child._tags.push(...validatedDetails.tags);
+    child._locks.push(...validatedDetails.locks);
     suite._addSuite(child);
 
     if (type === 'only' || type === 'serial.only' || type === 'parallel.only')
@@ -186,17 +191,20 @@ export class TestTypeImpl {
     suite._hooks.push({ type: name, fn: fn!, title, location });
   }
 
-  private _configure(location: Location, options: { mode?: 'default' | 'parallel' | 'serial', retries?: number, timeout?: number }) {
+  private _configure(location: Location, options: { mode?: 'default' | 'parallel' | 'serial', retries?: number | RetriesEntry[], timeout?: number, lock?: string | string[] }) {
     throwIfRunningInsideJest();
     const suite = this._currentSuite(location, `test.describe.configure()`);
     if (!suite)
       return;
 
+    if (options.lock !== undefined)
+      suite._locks.push(...validateTestDetails({ lock: options.lock }, location).locks);
+
     if (options.timeout !== undefined)
       suite._timeout = options.timeout;
 
     if (options.retries !== undefined)
-      suite._retries = options.retries;
+      suite._retries = normalizeRetries(options.retries);
 
     if (options.mode !== undefined) {
       if (suite._parallelMode !== 'none')
@@ -230,7 +238,8 @@ export class TestTypeImpl {
       } else {
         if (modifierArgs.length >= 1 && !modifierArgs[0])
           return;
-        const description = modifierArgs[1];
+        // Support for test.{skip,fixme,fail,slow}(description)
+        const description = modifierArgs.length === 1 && typeof modifierArgs[0] === 'string' ? modifierArgs[0] : modifierArgs[1];
         suite._staticAnnotations.push({ type, description, location });
       }
       return;
@@ -271,18 +280,18 @@ export class TestTypeImpl {
     suite._use.push({ fixtures, location });
   }
 
-  async _step<T>(expectation: 'pass'|'skip', title: string, body: (step: TestStepInfo) => T | Promise<T>, options: {box?: boolean, location?: Location, timeout?: number } = {}): Promise<T> {
+  async _step<T>(expectation: 'pass'|'skip', title: string, body: (step: TestStepInfo) => T | Promise<T>, options: {box?: boolean, location?: Location, timeout?: number, params?: Record<string, any>, subtitle?: string } = {}): Promise<T> {
     const testInfo = currentTestInfo();
     if (!testInfo)
       throw new Error(`test.step() can only be called from a test`);
     await testInfo._onUserStepBegin?.(title);
-    const step = testInfo._addStep({ category: 'test.step', title, location: options.location, box: options.box });
+    const step = testInfo._addStep({ category: 'test.step', title, subtitle: options.subtitle, stack: options.location ? [options.location] : undefined, box: options.box, params: options.params });
     return await currentZone().with('stepZone', step).run(async () => {
       try {
         let result: Awaited<ReturnType<typeof raceAgainstDeadline<T>>> | undefined = undefined;
         result = await raceAgainstDeadline(async () => {
           try {
-            return await step.info._runStepBody(expectation === 'skip', body, step.location);
+            return await step.info._runStepBody(expectation === 'skip', body, step.stack[0]);
           } catch (e) {
             // If the step timed out, the test fixtures will tear down, which in turn
             // will abort unfinished actions in the step body. Record such errors here.

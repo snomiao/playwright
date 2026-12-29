@@ -161,7 +161,7 @@ You can use the test generator to generate tests using emulation so as to genera
 
 ### Emulate viewport size
 
-Playwright opens a browser window with its viewport set to a specific width and height and is not responsive as tests need to be run under the same conditions. Use the `--viewport` option to generate tests with a different viewport size.
+Playwright opens a browser window with its viewport set to a specific width and height and is not responsive as tests need to be run under the same conditions. Use the `--viewport-size` option to generate tests with a different viewport size.
 
 ```bash js
 npx playwright codegen --viewport-size="800,600" playwright.dev
@@ -436,6 +436,26 @@ playwright codegen --user-data-dir=/path/to/your/browser/data/ github.com/micros
 
 ```bash csharp
 pwsh bin/Debug/netX/playwright.ps1 codegen --user-data-dir=/path/to/your/browser/data/ github.com/microsoft/playwright
+```
+
+#### Authenticate with HTTP credentials
+
+Run `codegen` with `--http-credentials` to authenticate with [HTTP Basic Authentication](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Authentication). Unlike credentials embedded in the URL, they are sent to any origin that requests them during the recording session and are included in the generated code.
+
+```bash js
+npx playwright codegen --http-credentials="username:password" example.com
+```
+
+```bash java
+mvn exec:java -e -D exec.mainClass=com.microsoft.playwright.CLI -D exec.args='codegen --http-credentials="username:password" example.com'
+```
+
+```bash python
+playwright codegen --http-credentials="username:password" example.com
+```
+
+```bash csharp
+pwsh bin/Debug/netX/playwright.ps1 codegen --http-credentials="username:password" example.com
 ```
 
 ## Record using custom setup

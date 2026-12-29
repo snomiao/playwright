@@ -28,6 +28,9 @@ test('basics should work', async ({ runTSC }) => {
         test('my test', async({}, testInfo) => {
           expect(testInfo.title).toBe('my test');
           testInfo.annotations[0].type;
+          await test.step('step', async stepInfo => {
+            stepInfo.annotations.push({ type: 'expected-result', description: 'step passes' });
+          });
           test.setTimeout(123);
           testInfo.snapshotPath('a', 'b');
           testInfo.snapshotPath();
@@ -108,6 +111,17 @@ test('can return anything from hooks', async ({ runTSC }) => {
   expect(result.exitCode).toBe(0);
 });
 
+test('can return anything from test body', async ({ runTSC }) => {
+  const result = await runTSC({
+    'a.spec.ts': `
+      import { test } from '@playwright/test';
+      test('sync body', () => 123);
+      test('async body', async () => ({ ok: true }));
+    `
+  });
+  expect(result.exitCode).toBe(0);
+});
+
 test('test.extend options should check types', async ({ runTSC }) => {
   const result = await runTSC({
     'helper.ts': `
@@ -163,7 +177,7 @@ test('test.extend options should check types', async ({ runTSC }) => {
         // @ts-expect-error
         use: { unknown: true },
       });
-      module.exports = configs;
+      export default configs;
     `,
     'a.spec.ts': `
       import { test, test1, test2, test3, test4, test6 } from './helper';

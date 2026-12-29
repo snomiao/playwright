@@ -16,6 +16,8 @@
 
 import { ManualPromise } from '@isomorphic/manualPromise';
 import { assert } from '@isomorphic/assert';
+import { rewriteErrorMessage } from '@utils/stackTrace';
+import { isProtocolError } from './protocolError';
 import { BrowserContext } from './browserContext';
 import { APIRequestContext } from './fetch';
 import { SdkObject } from './instrumentation';
@@ -26,8 +28,8 @@ import type * as pages from './page';
 import type * as types from './types';
 import type { NormalizedContinueOverrides } from './types';
 import type { HeadersArray, NameValue } from '@isomorphic/types';
-import type * as channels from '@protocol/channels';
-import type { Progress } from '@protocol/progress';
+import type * as channels from './channels';
+import type { Progress } from './progress';
 
 
 export function filterCookies(cookies: channels.NetworkCookie[], urls: string[]): channels.NetworkCookie[] {
@@ -36,24 +38,46 @@ export function filterCookies(cookies: channels.NetworkCookie[], urls: string[])
   return cookies.filter(c => {
     if (!parsedURLs.length)
       return true;
-    for (const parsedURL of parsedURLs) {
-      let domain = c.domain;
-      if (!domain.startsWith('.'))
-        domain = '.' + domain;
-      if (!('.' + parsedURL.hostname).endsWith(domain))
-        continue;
-      if (!parsedURL.pathname.startsWith(c.path))
-        continue;
-      if (parsedURL.protocol !== 'https:' && !isLocalHostname(parsedURL.hostname) && c.secure)
-        continue;
-      return true;
-    }
-    return false;
+    return parsedURLs.some(parsedURL => cookieMatchesURL(c, parsedURL));
   });
 }
 
+// Whether the cookie is sent with a request to the given url.
+// https://datatracker.ietf.org/doc/html/rfc6265#section-5.4
+function cookieMatchesURL(cookie: channels.NetworkCookie, url: URL): boolean {
+  if (!domainMatches(url.hostname, cookie.domain))
+    return false;
+  if (!pathMatches(url.pathname, cookie.path))
+    return false;
+  if (cookie.secure && url.protocol !== 'https:' && !isLocalHostname(url.hostname))
+    return false;
+  return true;
+}
+
+// Cookie domain without a leading dot denotes a host-only cookie, see host-only-flag in
+// https://datatracker.ietf.org/doc/html/rfc6265#section-5.3
+// Such a cookie requires the host to be identical to the domain, others follow domain-match from
+// https://datatracker.ietf.org/doc/html/rfc6265#section-5.1.3
+export function domainMatches(hostname: string, cookieDomain: string): boolean {
+  if (hostname === cookieDomain)
+    return true;
+  if (!cookieDomain.startsWith('.'))
+    return false;
+  return ('.' + hostname).endsWith(cookieDomain);
+}
+
+// Implements path-match from https://datatracker.ietf.org/doc/html/rfc6265#section-5.1.4
+function pathMatches(requestPath: string, cookiePath: string): boolean {
+  if (requestPath === cookiePath)
+    return true;
+  if (!requestPath.startsWith(cookiePath))
+    return false;
+  return cookiePath.endsWith('/') || requestPath[cookiePath.length] === '/';
+}
+
+// Mirrors Chromium's net::IsLocalhost(): localhost, *.localhost, 127.0.0.0/8 and [::1].
 export function isLocalHostname(hostname: string): boolean {
-  return hostname === 'localhost' || hostname.endsWith('.localhost');
+  return hostname === 'localhost' || hostname.endsWith('.localhost') || hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(hostname);
 }
 
 // Forbidden request headers according to https://developer.mozilla.org/en-US/docs/Glossary/Forbidden_request_header
@@ -117,6 +141,25 @@ export function applyHeadersOverrides(original: HeadersArray, overrides: Headers
 // 253402300800 == Sat,  1 Jan 1000 00:00:00 +0000 (UTC)
 export const kMaxCookieExpiresDateInSeconds = 253402300799;
 
+export type ClearCookiesOptions = { name?: string | RegExp, domain?: string | RegExp, path?: string | RegExp };
+
+export function hasClearCookiesFilter(options: ClearCookiesOptions): boolean {
+  return options.name !== undefined || options.domain !== undefined || options.path !== undefined;
+}
+
+export function cookieMatchesClearFilter(cookie: channels.NetworkCookie, options: ClearCookiesOptions): boolean {
+  const matches = (prop: 'name' | 'domain' | 'path', value: string | RegExp | undefined) => {
+    if (value === undefined)
+      return true;
+    if (value instanceof RegExp) {
+      value.lastIndex = 0;
+      return value.test(cookie[prop]);
+    }
+    return cookie[prop] === value;
+  };
+  return matches('name', options.name) && matches('domain', options.domain) && matches('path', options.path);
+}
+
 export function rewriteCookies(cookies: channels.SetNetworkCookie[]): channels.SetNetworkCookie[] {
   return cookies.map(c => {
     assert(c.url || (c.domain && c.path), 'Cookie should have a url or a domain/path pair');
@@ -130,7 +173,7 @@ export function rewriteCookies(cookies: channels.SetNetworkCookie[]): channels.S
       assert(!copy.url.startsWith('data:'), `Data URL page can not have cookie "${c.name}"`);
       const url = new URL(copy.url);
       copy.domain = url.hostname;
-      copy.path = url.pathname.substring(0, url.pathname.lastIndexOf('/') + 1);
+      copy.path = url.pathname.substring(0, url.pathname.lastIndexOf('/')) || '/';
       copy.secure = url.protocol === 'https:';
     }
     return copy;
@@ -189,6 +232,7 @@ export class Request extends SdkObject {
   _responseEndTiming = -1;
   private _overrides: NormalizedContinueOverrides | undefined;
   private _bodySize: number | undefined;
+  private _wallTimeMs: number | undefined;
   _responseBodyOverride: { body: string; isBase64: boolean; } | undefined;
 
   static Events = {
@@ -196,7 +240,7 @@ export class Request extends SdkObject {
   };
 
   constructor(context: contexts.BrowserContext, frame: frames.Frame | null, serviceWorker: pages.Worker | null, redirectedFrom: Request | null, documentId: string | undefined,
-    url: string, resourceType: ResourceType, method: string, postData: Buffer | null, headers: HeadersArray) {
+    url: string, resourceType: ResourceType, method: string, postData: Buffer | null, headers: HeadersArray, wallTimeMs?: number) {
     super(frame || context, 'request');
     assert(!url.startsWith('data:'), 'Data urls should not fire requests');
     this._context = context;
@@ -211,20 +255,44 @@ export class Request extends SdkObject {
     this._method = method;
     this._postData = postData;
     this._headers = headers;
+    this._wallTimeMs = wallTimeMs;
     this._isFavicon = url.endsWith('/favicon.ico') || !!redirectedFrom?._isFavicon;
   }
 
+  wallTimeMs(): number | undefined {
+    return this._wallTimeMs;
+  }
+
+  async raceWithPageClosure<T>(progress: Progress, promise: Promise<T>): Promise<T> {
+    const scope = this._serviceWorker?.openScope ?? this._frame?._page.openScope;
+    if (scope)
+      return await progress.race(scope.race(promise));
+    return await progress.race(promise);
+  }
+
   async rawRequestHeaders(progress: Progress): Promise<HeadersArray> {
-    return await progress.race(this._rawRequestHeaders());
+    return await this.raceWithPageClosure(progress, this.internalRawRequestHeaders());
   }
 
   async response(progress: Progress): Promise<Response | null> {
-    return await progress.race(this._waitForResponse());
+    return await this.raceWithPageClosure(progress, this._waitForResponse());
   }
 
   _setFailureText(failureText: string) {
     this._failureText = failureText;
     this._waitForResponsePromise.resolve(null);
+  }
+
+  _failFromDetachedDocument() {
+    if (this._response) {
+      this._response.setTransferSize(null);
+      this._response.setEncodedBodySize(null);
+      this._response._requestFinished(-1);
+    } else {
+      this.setRawRequestHeaders(null);
+    }
+    const browserName = this._context._browser.options.name;
+    this._setFailureText(browserName === 'firefox' ? 'NS_BINDING_ABORTED' : browserName === 'webkit' ? 'cancelled' : 'net::ERR_ABORTED');
   }
 
   _applyOverrides(overrides: types.NormalizedContinueOverrides) {
@@ -267,7 +335,7 @@ export class Request extends SdkObject {
       this._rawRequestHeadersPromise.resolve(headers || this._headers);
   }
 
-  private async _rawRequestHeaders(): Promise<HeadersArray> {
+  async internalRawRequestHeaders(): Promise<HeadersArray> {
     return this._overrides?.headers || this._rawRequestHeadersPromise;
   }
 
@@ -323,14 +391,7 @@ export class Request extends SdkObject {
   }
 
   async _requestHeadersSize(): Promise<number> {
-    let headersSize = 4; // 4 = 2 spaces + 2 line breaks (GET /path \r\n)
-    headersSize += this.method().length;
-    headersSize += (new URL(this.url())).pathname.length;
-    headersSize += 8; // httpVersion
-    const headers = await this._rawRequestHeaders();
-    for (const header of headers)
-      headersSize += header.name.length + header.value.length + 4; // 4 = ': ' + '\r\n'
-    return headersSize;
+    return requestHeadersSize(await this.internalRawRequestHeaders(), this.url(), this.method());
   }
 }
 
@@ -505,7 +566,6 @@ export type SecurityDetails = {
 
 export class Response extends SdkObject {
   private _request: Request;
-  private _contentPromise: Promise<Buffer> | null = null;
   private _finishedPromise = new ManualPromise<void>();
   private _status: number;
   private _statusText: string;
@@ -539,27 +599,27 @@ export class Response extends SdkObject {
   }
 
   async body(progress: Progress): Promise<Buffer> {
-    return await progress.race(this.internalBody());
+    return await this._request.raceWithPageClosure(progress, this.internalBody());
   }
 
   async securityDetails(progress: Progress): Promise<SecurityDetails | null> {
-    return await progress.race(this.internalSecurityDetails());
+    return await this._request.raceWithPageClosure(progress, this.internalSecurityDetails());
   }
 
   async serverAddr(progress: Progress): Promise<RemoteAddr | null> {
-    return (await progress.race(this._serverAddrPromise)) || null;
+    return await this._request.raceWithPageClosure(progress, this.internalServerAddr());
   }
 
   async rawResponseHeaders(progress: Progress): Promise<NameValue[]> {
-    return await progress.race(this._rawResponseHeadersPromise);
+    return await this._request.raceWithPageClosure(progress, this.internalRawResponseHeaders());
   }
 
   async httpVersion(progress: Progress): Promise<string> {
-    return await progress.race(this._httpVersion());
+    return await this._request.raceWithPageClosure(progress, this.internalHttpVersion());
   }
 
   async sizes(progress: Progress): Promise<ResourceSizes> {
-    return await progress.race(this._sizes());
+    return await this._request.raceWithPageClosure(progress, this.internalSizes());
   }
 
   _serverAddrFinished(addr?: RemoteAddr) {
@@ -628,19 +688,29 @@ export class Response extends SdkObject {
     return await this._securityDetailsPromise || null;
   }
 
-  internalBody(): Promise<Buffer> {
-    if (!this._contentPromise) {
-      this._contentPromise = this._finishedPromise.then(async () => {
-        if (this._status >= 300 && this._status <= 399)
-          throw new Error('Response body is unavailable for redirect responses');
-        if (this._request._responseBodyOverride) {
-          const { body, isBase64 } = this._request._responseBodyOverride;
-          return Buffer.from(body, isBase64 ? 'base64' : 'utf-8');
-        }
-        return this._getResponseBodyCallback();
-      });
+  async internalServerAddr(): Promise<RemoteAddr | null> {
+    return await this._serverAddrPromise || null;
+  }
+
+  async internalRawResponseHeaders(): Promise<HeadersArray> {
+    return await this._rawResponseHeadersPromise;
+  }
+
+  async internalBody(): Promise<Buffer> {
+    await this._finishedPromise;
+    if (this._status >= 300 && this._status <= 399)
+      throw new Error('Response body is unavailable for redirect responses');
+    if (this._request._responseBodyOverride) {
+      const { body, isBase64 } = this._request._responseBodyOverride;
+      return Buffer.from(body, isBase64 ? 'base64' : 'utf-8');
     }
-    return this._contentPromise;
+    try {
+      return await this._getResponseBodyCallback();
+    } catch (e) {
+      if (isProtocolError(e) && e.type === 'error')
+        rewriteErrorMessage(e, e.message + '\nResponse body is not available for a response that was navigated away from. Read response.body() before triggering any navigation.');
+      throw e;
+    }
   }
 
   request(): Request {
@@ -655,7 +725,7 @@ export class Response extends SdkObject {
     return this._request.frame();
   }
 
-  private async _httpVersion(): Promise<string> {
+  async internalHttpVersion(): Promise<string> {
     const httpVersion = await this._httpVersionPromise || null;
     if (!httpVersion)
       return 'HTTP/1.1';
@@ -676,18 +746,10 @@ export class Response extends SdkObject {
       return availableSize;
 
     // Fallback to calculating it manually.
-    let headersSize = 4; // 4 = 2 spaces + 2 line breaks (HTTP/1.1 200 Ok\r\n)
-    headersSize += 8; // httpVersion;
-    headersSize += 3; // statusCode;
-    headersSize += this.statusText().length;
-    const headers = await this._rawResponseHeadersPromise;
-    for (const header of headers)
-      headersSize += header.name.length + header.value.length + 4; // 4 = ': ' + '\r\n'
-    headersSize += 2; // '\r\n'
-    return headersSize;
+    return responseHeadersSize(await this._rawResponseHeadersPromise, this.statusText());
   }
 
-  private async _sizes(): Promise<ResourceSizes> {
+  async internalSizes(): Promise<ResourceSizes> {
     const requestHeadersSize = await this._request._requestHeadersSize();
     const responseHeadersSize = await this.responseHeadersSize();
 
@@ -715,20 +777,99 @@ export class Response extends SdkObject {
   }
 }
 
+export class WebSocketManager {
+  private _webSockets = new Map<string, WebSocket>();
+  private _parent: SdkObject;
+  private _onWebSocket: (webSocket: WebSocket) => void;
+
+  constructor(parent: SdkObject, onWebSocket: (webSocket: WebSocket) => void) {
+    this._parent = parent;
+    this._onWebSocket = onWebSocket;
+  }
+
+  clear(worker?: pages.Worker) {
+    for (const [requestId, ws] of this._webSockets) {
+      if (worker && ws.attribution.worker !== worker)
+        continue;
+      ws.closed();
+      this._webSockets.delete(requestId);
+    }
+  }
+
+  onWebSocketCreated(requestId: string, url: string, worker?: pages.Worker) {
+    this._webSockets.set(requestId, new WebSocket(worker ?? this._parent, url));
+  }
+
+  onWebSocketRequest(requestId: string, requestData: { headers: types.HeadersArray, wallTimeMs?: number }) {
+    const ws = this._webSockets.get(requestId);
+    if (!ws)
+      return;
+    ws.setWallTimeMs(requestData.wallTimeMs);
+    this._notify(ws);
+    ws.requestSent(requestData.headers);
+  }
+
+  onWebSocketResponse(requestId: string, responseData: { status: number, statusText: string, headers: types.HeadersArray }) {
+    const ws = this._webSockets.get(requestId);
+    if (!ws)
+      return;
+    ws.responseReceived(responseData.status, responseData.statusText, responseData.headers);
+    if (responseData.status >= 400)
+      ws.error(`${responseData.statusText}: ${responseData.status}`);
+  }
+
+  onWebSocketFrameSent(requestId: string, opcode: number, data: string, wallTimeMs: number) {
+    this._webSockets.get(requestId)?.frameSent(opcode, data, wallTimeMs);
+  }
+
+  webSocketFrameReceived(requestId: string, opcode: number, data: string, wallTimeMs: number) {
+    this._webSockets.get(requestId)?.frameReceived(opcode, data, wallTimeMs);
+  }
+
+  webSocketClosed(requestId: string) {
+    const ws = this._webSockets.get(requestId);
+    if (ws) {
+      this._notify(ws);
+      ws.closed();
+    }
+    this._webSockets.delete(requestId);
+  }
+
+  webSocketError(requestId: string, errorMessage: string) {
+    const ws = this._webSockets.get(requestId);
+    if (ws) {
+      this._notify(ws);
+      ws.error(errorMessage);
+    }
+  }
+
+  private _notify(ws: WebSocket) {
+    if (ws.markAsNotified())
+      this._onWebSocket(ws);
+  }
+}
+
 export class WebSocket extends SdkObject {
   private _url: string;
   private _notified = false;
+  private _wallTimeMs: number | undefined;
+  private _status: number | undefined;
+  private _statusText: string | undefined;
+  private _requestHeaders: HeadersArray | undefined;
+  private _responseHeaders: HeadersArray | undefined;
 
   static Events = {
     Close: 'close',
     SocketError: 'socketerror',
     FrameReceived: 'framereceived',
     FrameSent: 'framesent',
+    Request: 'request',
+    Response: 'response',
   };
 
   constructor(parent: SdkObject, url: string) {
     super(parent, 'ws');
-    this._url = url;
+    this._url = stripFragmentFromUrl(url);
   }
 
   markAsNotified() {
@@ -745,12 +886,28 @@ export class WebSocket extends SdkObject {
     return this._url;
   }
 
-  frameSent(opcode: number, data: string) {
-    this.emit(WebSocket.Events.FrameSent, { opcode, data });
+  wallTimeMs(): number | undefined {
+    return this._wallTimeMs;
   }
 
-  frameReceived(opcode: number, data: string) {
-    this.emit(WebSocket.Events.FrameReceived, { opcode, data });
+  setWallTimeMs(wallTimeMs: number | undefined) {
+    this._wallTimeMs = wallTimeMs;
+  }
+
+  requestSent(headers: HeadersArray) {
+    this.emit(WebSocket.Events.Request, { headers });
+  }
+
+  responseReceived(status: number, statusText: string, headers: HeadersArray) {
+    this.emit(WebSocket.Events.Response, { status, statusText, headers });
+  }
+
+  frameSent(opcode: number, data: string, wallTimeMs: number) {
+    this.emit(WebSocket.Events.FrameSent, { opcode, data, wallTimeMs });
+  }
+
+  frameReceived(opcode: number, data: string, wallTimeMs: number) {
+    this.emit(WebSocket.Events.FrameReceived, { opcode, data, wallTimeMs });
   }
 
   error(errorMessage: string) {
@@ -858,5 +1015,31 @@ export function mergeHeaders(headers: (HeadersArray | undefined | null)[]): Head
   const result: HeadersArray = [];
   for (const [lower, value] of lowerCaseToValue)
     result.push({ name: lowerCaseToOriginalCase.get(lower)!, value });
+  return result;
+}
+
+function headersSize(headers: HeadersArray): number {
+  let result = 0;
+  for (const header of headers)
+    result += header.name.length + header.value.length + 4; // 4 = ': ' + '\r\n'
+  return result;
+}
+
+export function requestHeadersSize(headers: HeadersArray, url: string, method: string): number {
+  let result = 4; // 4 = 2 spaces + 2 line breaks (GET /path \r\n)
+  result += method.length;
+  result += (new URL(url)).pathname.length;
+  result += 8; // httpVersion
+  result += headersSize(headers);
+  return result;
+}
+
+export function responseHeadersSize(headers: HeadersArray, statusText: string): number {
+  let result = 4; // 4 = 2 spaces + 2 line breaks (HTTP/1.1 200 Ok\r\n)
+  result += 8; // httpVersion;
+  result += 3; // statusCode;
+  result += statusText.length;
+  result += headersSize(headers);
+  result += 2; // '\r\n'
   return result;
 }

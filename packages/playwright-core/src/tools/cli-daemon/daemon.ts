@@ -30,6 +30,7 @@ import { commands } from './commands';
 
 import { SocketConnection } from '../utils/socketConnection';
 import type * as playwright from '../../..';
+import type { IdleTimer } from '../backend/idleTimer';
 import type { SessionConfig, ClientInfo } from '../cli-client/registry';
 import type { CallToolRequest, CallToolResult } from '../backend/tool';
 import type { ContextConfig } from '../backend/context';
@@ -47,6 +48,28 @@ async function socketExists(socketPath: string): Promise<boolean> {
   return false;
 }
 
+function isSameSocket(a: fs.Stats, b: fs.Stats): boolean {
+  return b.isSocket() && a.dev === b.dev && a.ino === b.ino;
+}
+
+function monitorSocketPath(socketPath: string, socketStat: fs.Stats, onGone: () => void) {
+  async function checkSocketPath() {
+    const currentStat = await fs.promises.stat(socketPath).catch(() => undefined);
+    if (!currentStat || !isSameSocket(socketStat, currentStat)) {
+      onGone();
+      return;
+    }
+    scheduleSocketCheck();
+  }
+
+  function scheduleSocketCheck() {
+    const timer = setTimeout(() => void checkSocketPath(), 1000);
+    timer.unref();
+  }
+
+  scheduleSocketCheck();
+}
+
 export async function startCliDaemonServer(
   sessionName: string,
   browserContext: playwright.BrowserContext,
@@ -57,7 +80,8 @@ export async function startCliDaemonServer(
   options: {
     ownership?: 'attached' | 'own',
     persistent?: boolean,
-    exitOnClose?: boolean,
+    idleTimer?: IdleTimer,
+    extension?: boolean,
     extensionSession?: ExtensionSession,
   }
 ): Promise<string> {
@@ -73,7 +97,7 @@ export async function startCliDaemonServer(
     }
   }
 
-  const backend = new BrowserBackend(contextConfig, browserContext, browserTools, options.extensionSession);
+  const backend = new BrowserBackend(contextConfig, browserContext, browserTools, { idleTimer: options.idleTimer, extensionSession: options.extensionSession });
   await backend.initialize(mcpClientInfo);
 
   if (browserContext.isClosed())
@@ -110,16 +134,15 @@ export async function startCliDaemonServer(
       const { id, method, params } = message;
       try {
         if (method === 'stop') {
-          await tellWatchers({ cause: 'command', detail: 'closed by command' });
-          await deleteSessionFile(clientInfo, sessionConfig);
-          const sendAck = async () => connection.send({ id, result: 'ok' }).catch(() => {});
-          if (options?.exitOnClose)
-            gracefullyProcessExitDoNotHang(0, () => sendAck());
-          else
-            await sendAck();
+          if (params?.closeTabs) {
+            if (!options.extension)
+              throw new Error(`--close-tabs works only for a session attached with --extension.`);
+            await Promise.all(browserContext.pages().map(page => page.close()));
+          }
+          await exit({ cause: 'command', detail: 'closed by command' }, async () => connection.send({ id, result: 'ok' }).catch(() => {}));
         } else if (method === 'run') {
           const { toolName, toolParams } = parseCliCommand(params.args);
-          toolParams._meta = { cwd: params.cwd, raw: params.raw || params.json, json: !!params.json, handsOver: params.handsOver, aside: params.aside };
+          toolParams._meta = { cwd: params.cwd, raw: params.raw || params.json, json: !!params.json, commandName: params.args._[0], handsOver: params.handsOver, aside: params.aside };
           // rechrome: rech's own scripts wait for nothing. As an option in `args`, a session from before it would refuse them.
           if (params.wait)
             toolParams.wait = params.wait;
@@ -162,12 +185,27 @@ export async function startCliDaemonServer(
   });
 
   decorateServer(server);
-  browserContext.on('close', () => Promise.resolve().then(async () => {
-    await tellWatchers(options.extensionSession?.end ?? { cause: 'relay-lost', detail: 'the browser was closed' });
-    await deleteSessionFile(clientInfo, sessionConfig);
-    if (options?.exitOnClose)
-      gracefullyProcessExitDoNotHang(0);
-  }));
+
+  // A stop request, the browser closing and the socket going away all end the daemon, and
+  // exiting itself closes the browser and removes the socket. Exit only once: closing the
+  // browser again while it is closing force-kills it.
+  let exiting = false;
+  let socketStat: fs.Stats | undefined;
+  async function exit(end: SessionEnd, onExit?: () => Promise<void>) {
+    if (exiting) {
+      // rechrome: whoever asks for it meanwhile still gets an answer.
+      await onExit?.();
+      return;
+    }
+    exiting = true;
+    await tellWatchers(end);
+    // rechrome: a newer session of this name may have its own there by now. Without them, that one would end too.
+    const currentStat = socketStat && await fs.promises.stat(socketPath).catch(() => undefined);
+    if (!currentStat || isSameSocket(socketStat!, currentStat))
+      await deleteSessionFile(clientInfo, sessionConfig);
+    gracefullyProcessExitDoNotHang(0, onExit);
+  }
+  browserContext.on('close', () => void exit(options.extensionSession?.end ?? { cause: 'relay-lost', detail: 'the browser was closed' }));
 
   await new Promise<void>((resolve, reject) => {
     server.on('error', reject);
@@ -175,6 +213,11 @@ export async function startCliDaemonServer(
   });
 
   await saveSessionFile(clientInfo, sessionConfig);
+  options.idleTimer?.poke();
+  if (process.platform !== 'win32') {
+    socketStat = await fs.promises.stat(socketPath);
+    monitorSocketPath(socketPath, socketStat, () => void exit({ cause: 'relay-lost', detail: 'its socket is gone, so no command can reach it any more' }));
+  }
   return socketPath;
 }
 
@@ -212,7 +255,6 @@ function daemonSocketPath(clientInfo: ClientInfo, sessionName: string): string {
 function createSessionConfig(clientInfo: ClientInfo, sessionName: string, browserInfo: BrowserInfo, options: {
   ownership?: 'attached' | 'own',
   persistent?: boolean,
-  exitOnStop?: boolean,
 } = {}): SessionConfig {
   return {
     name: sessionName,

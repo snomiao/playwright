@@ -46,6 +46,7 @@ export class PageNetwork {
     this._extraHTTPHeaders = null;
     this._responseStorage = new ResponseStorage(MAX_RESPONSE_STORAGE_SIZE, MAX_RESPONSE_STORAGE_SIZE / 10);
     this._requestInterceptionEnabled = false;
+    this._bypassServiceWorker = false;
     // This is requestId => NetworkRequest map, only contains requests that are
     // awaiting interception action (abort, resume, fulfill) over the protocol.
     this._interceptedRequests = new Map();
@@ -62,12 +63,14 @@ export class PageNetwork {
     ];
   }
 
-  enableRequestInterception() {
+  enableRequestInterception(bypassServiceWorker) {
     this._requestInterceptionEnabled = true;
+    this._bypassServiceWorker = !!bypassServiceWorker;
   }
 
   disableRequestInterception() {
     this._requestInterceptionEnabled = false;
+    this._bypassServiceWorker = false;
     for (const intercepted of this._interceptedRequests.values())
       intercepted.resume();
     this._interceptedRequests.clear();
@@ -104,14 +107,21 @@ class NetworkRequest {
   constructor(networkObserver, httpChannel, redirectedFrom) {
     this._networkObserver = networkObserver;
     this.httpChannel = httpChannel;
+    this._requestHeaders = undefined;
 
     const loadInfo = this.httpChannel.loadInfo;
-    const browsingContext = loadInfo?.frameBrowsingContext || loadInfo?.workerAssociatedBrowsingContext || loadInfo?.browsingContext;
+    const browsingContext = loadInfo?.frameBrowsingContext
+      || loadInfo?.associatedBrowsingContext
+      || loadInfo?.workerAssociatedBrowsingContext
+      || loadInfo?.browsingContext;
 
     this._frameId = helper.browsingContextToFrameId(browsingContext);
 
     this.requestId = httpChannel.channelId + '';
-    this.navigationId = httpChannel.isMainDocumentChannel && loadInfo ? helper.toProtocolNavigationId(loadInfo.jugglerLoadIdentifier) : undefined;
+    // Background cache revalidation inherits the document channel's load info and flags,
+    // but does not load a new document.
+    const isNavigation = httpChannel.isMainDocumentChannel && !(httpChannel.loadFlags & Ci.nsIRequest.LOAD_BACKGROUND);
+    this.navigationId = isNavigation && loadInfo ? helper.toProtocolNavigationId(loadInfo.jugglerLoadIdentifier) : undefined;
 
     this._redirectedIndex = 0;
     if (redirectedFrom) {
@@ -179,6 +189,8 @@ class NetworkRequest {
     if (this.redirectedFromId) {
       // Redirects are not interceptable.
       this._sendOnRequest(false);
+      // Everything we need from the previous request has been inherited above.
+      redirectedFrom._releaseReferences();
     }
   }
 
@@ -224,6 +236,8 @@ class NetworkRequest {
     // An internal redirect does not necessarily have the same channelId,
     // but inherits notificationCallbacks and the listener,
     // and should be used instead of an old channel.
+    // Preserve effective headers before interception replaces the channel.
+    this._requestHeaders ||= requestHeaders(this.httpChannel);
     this._networkObserver._channelToRequest.delete(this.httpChannel);
     this.httpChannel = newChannel;
     this._networkObserver._channelToRequest.set(this.httpChannel, this);
@@ -298,12 +312,11 @@ class NetworkRequest {
       const proxy = this._networkObserver._targetRegistry.getProxyInfo(aChannel);
       credentials = proxy ? {username: proxy.username, password: proxy.password} : null;
     } else {
-      credentials = pageNetwork._target.browserContext().httpCredentials;
+      const origin = (aChannel.URI.scheme + '://' + aChannel.URI.hostPort).toLowerCase();
+      const httpCredentials = pageNetwork._target.browserContext().httpCredentials || [];
+      credentials = httpCredentials.find(c => !c.origin || c.origin.toLowerCase() === origin) || null;
     }
     if (!credentials)
-      return false;
-    const origin = aChannel.URI.scheme + '://' + aChannel.URI.hostPort;
-    if (credentials.origin && origin.toLowerCase() !== credentials.origin.toLowerCase())
       return false;
     authInfo.username = credentials.username;
     authInfo.password = credentials.password;
@@ -316,7 +329,7 @@ class NetworkRequest {
 
   // nsINetworkInterceptController
   shouldPrepareForIntercept(aURI, channel) {
-    const interceptController = this._fallThroughInterceptController();
+    const interceptController = this._shouldBypassServiceWorker() ? undefined : this._fallThroughInterceptController();
     if (interceptController && interceptController.shouldPrepareForIntercept(aURI, channel)) {
       // We assume that interceptController is a service worker if there is one,
       // and yield interception to it.
@@ -413,6 +426,10 @@ class NetworkRequest {
     } catch (e) {
       // Be ready to original listener exceptions.
     }
+    // Scripts cached as bytecode are delivered as such, rather than as the original
+    // response. Read the original content from the cache instead, like DevTools do.
+    if (this._pageNetwork && hasAlternativeData(aRequest))
+      this._originalBodyPromise = readOriginalCacheContent(aRequest);
   }
 
   // nsIStreamListener
@@ -420,8 +437,12 @@ class NetworkRequest {
     // Turns out webcompat shims might redirect to
     // SimpleChannel, so we get requests from a different channel.
     // See https://github.com/microsoft/playwright/issues/9418#issuecomment-944836244
-    if (aRequest !== this.httpChannel)
+    if (aRequest !== this.httpChannel) {
+      // The non-HTTP redirect has finished, but its original channel is still tracked.
+      this._networkObserver._channelToRequest.delete(this.httpChannel);
+      this._releaseReferences();
       return;
+    }
     try {
       this._originalListener.onStopRequest(aRequest, aStatusCode);
     } catch (e) {
@@ -432,16 +453,36 @@ class NetworkRequest {
       // For requests with internal redirect (e.g. intercepted by Service Worker),
       // we do not get onResponse normally, but we do get nsIRequestObserver notifications.
       this._sendOnResponse(false);
-      const body = this._responseBodyChunks.join('');
-      const pageNetwork = this._pageNetwork;
-      if (pageNetwork)
-        pageNetwork._responseStorage.addResponseBody(this, body);
-      this._sendOnRequestFinished();
-    } else {
-      this._sendOnRequestFailed(aStatusCode);
+      // Capture the sizes now, they change to those of the bytecode later on.
+      const finishedEvent = this._requestFinishedEvent();
+      const finish = body => {
+        this._pageNetwork?._responseStorage.addResponseBody(this, body);
+        this._sendOnRequestFinished(finishedEvent);
+        this._releaseReferences();
+      };
+      const originalBodyPromise = this._originalBodyPromise;
+      const chunks = this._responseBodyChunks;
+      delete this._originalBodyPromise;
+      delete this._responseBodyChunks;
+      if (originalBodyPromise)
+        originalBodyPromise.then(finish);
+      else
+        finish(chunks.join(''));
+      return;
     }
-
+    this._sendOnRequestFailed(aStatusCode);
+    delete this._originalBodyPromise;
     delete this._responseBodyChunks;
+    this._releaseReferences();
+  }
+
+  // Firefox may keep this object alive long after the request has finished
+  // through callbacks or delegates, and we don't want to retain the page/window/context.
+  _releaseReferences() {
+    this.httpChannel = undefined;
+    this._originalListener = undefined;
+    this._pageNetwork = undefined;
+    this._interceptedChannel = undefined;
   }
 
   _shouldIntercept() {
@@ -458,6 +499,10 @@ class NetworkRequest {
     if (browserContext.requestInterceptionEnabled)
       return true;
     return false;
+  }
+
+  _shouldBypassServiceWorker() {
+    return !!this._pageNetwork?._bypassServiceWorker && this._shouldIntercept();
   }
 
   _fallThroughInterceptController() {
@@ -491,7 +536,7 @@ class NetworkRequest {
       requestId: this.requestId,
       redirectedFrom: this.redirectedFromId,
       postData: readRequestPostData(this.httpChannel),
-      headers: requestHeaders(this.httpChannel),
+      headers: this._requestHeaders || requestHeaders(this.httpChannel),
       method: this.httpChannel.requestMethod,
       navigationId: this.navigationId,
       cause: causeTypeToString(causeType),
@@ -532,7 +577,7 @@ class NetworkRequest {
       responseStart: this.httpChannel.responseStartTime,
     };
 
-    const { status, statusText, headers } = responseHead(this.httpChannel, opt_statusCode, opt_statusText);
+    const { status, statusText, headers } = responseHead(this.httpChannel, fromCache, opt_statusCode, opt_statusText);
     if (redirectStatus.includes(status) && this._overriddenHeadersForRedirect)
       this._overriddenHeadersForRedirect = filterHeadersForRedirect(this._overriddenHeadersForRedirect, this.httpChannel.requestMethod, status);
     let remoteIPAddress = undefined;
@@ -540,6 +585,9 @@ class NetworkRequest {
     try {
       remoteIPAddress = this.httpChannel.remoteAddress;
       remotePort = this.httpChannel.remotePort;
+      // Gecko reports bare IPv6 addresses, bracket them to match Chromium.
+      if (remoteIPAddress && remoteIPAddress.includes(':'))
+        remoteIPAddress = `[${remoteIPAddress}]`;
     } catch (e) {
       // remoteAddress is not defined for cached requests.
     }
@@ -572,28 +620,34 @@ class NetworkRequest {
     this._networkObserver._channelToRequest.delete(this.httpChannel);
   }
 
-  _sendOnRequestFinished() {
+  _sendOnRequestFinished(finishedEvent = this._requestFinishedEvent()) {
     const pageNetwork = this._pageNetwork;
+    if (pageNetwork && finishedEvent)
+      pageNetwork.emit(PageNetwork.Events.RequestFinished, finishedEvent, this._frameId);
+    this._networkObserver._channelToRequest.delete(this.httpChannel);
+  }
+
+  _requestFinishedEvent() {
     // Undefined |responseEndTime| means there has been no response yet.
     // This happens when request interception API is used to redirect
     // the request to a different URL.
     // In this case, we should not emit "requestFinished" event.
-    if (pageNetwork && this.httpChannel.responseEndTime !== undefined) {
+    if (this.httpChannel.responseEndTime !== undefined) {
       let protocolVersion = undefined;
       try {
         protocolVersion = this.httpChannel.protocolVersion;
       } catch (e) {
         // protocolVersion is unavailable in certain cases.
       };
-      pageNetwork.emit(PageNetwork.Events.RequestFinished, {
+      return {
         requestId: this.requestId,
         responseEndTime: this.httpChannel.responseEndTime,
         transferSize: this.httpChannel.transferSize,
         encodedBodySize: this.httpChannel.encodedBodySize,
         protocolVersion,
-      }, this._frameId);
+      };
     }
-    this._networkObserver._channelToRequest.delete(this.httpChannel);
+    return null;
   }
 }
 
@@ -689,7 +743,10 @@ export class NetworkObserver {
       new NetworkRequest(this, httpChannel, redirectedFrom);
     } else {
       const redirectedRequest = this._channelToRequest.get(httpChannel);
-      if (redirectedRequest)
+      // Cached authentication retries skip promptAuth(), so no redirect was expected.
+      if (redirectedRequest?._sentOnResponse)
+        new NetworkRequest(this, httpChannel, redirectedRequest);
+      else if (redirectedRequest)
         redirectedRequest._onInternalRedirectReady();
       else
         new NetworkRequest(this, httpChannel);
@@ -877,6 +934,43 @@ function causeTypeToString(causeType) {
   return 'TYPE_OTHER';
 }
 
+function hasAlternativeData(channel) {
+  try {
+    return channel instanceof Ci.nsICacheInfoChannel && !!channel.alternativeDataType;
+  } catch (e) {
+    // Accessing alternativeDataType throws for some service worker responses.
+    return false;
+  }
+}
+
+// Resolves with an empty string if the content cannot be read.
+function readOriginalCacheContent(channel) {
+  return new Promise(resolve => {
+    try {
+      channel.getOriginalInputStream({
+        onInputStreamReady: stream => {
+          if (!stream) {
+            resolve('');
+            return;
+          }
+          NetUtil.asyncFetch(stream, (inputStream, status) => {
+            let body = '';
+            try {
+              if (Components.isSuccessCode(status))
+                body = NetUtil.readInputStreamToString(inputStream, inputStream.available());
+            } catch (e) {
+              // Empty content is reported as a closed stream.
+            }
+            resolve(body);
+          });
+        },
+      });
+    } catch (e) {
+      resolve('');
+    }
+  });
+}
+
 function appendExtraHTTPHeaders(httpChannel, headers) {
   if (!headers)
     return;
@@ -890,6 +984,7 @@ class ResponseStorage {
     this._maxResponseSize = maxResponseSize;
     this._maxTotalSize = maxTotalSize;
     this._responses = new Map();
+    this._responsesWithBody = new Set();
   }
 
   addResponseBody(request, body) {
@@ -904,15 +999,28 @@ class ResponseStorage {
     // Note: fulfilled request comes with decoded body right away.
     if ((request.httpChannel instanceof Ci.nsIEncodedChannel) && request.httpChannel.contentEncodings && !request.httpChannel.applyConversion && !request._fulfilled) {
       const encodingHeader = request.httpChannel.getResponseHeader("Content-Encoding");
-      encodings = encodingHeader.split(/\s*\t*,\s*\t*/);
+      // Firefox itself skips "identity" and empty encodings when applying content
+      // conversions, and there is no stream converter registered for them.
+      encodings = encodingHeader.split(/\s*\t*,\s*\t*/).filter(encoding => {
+        const normalized = encoding.trim().toLowerCase();
+        return normalized && normalized !== 'identity' && normalized !== 'x-identity';
+      });
     }
-    this._responses.set(request.requestId, {body, encodings});
+    this._responses.set(request.requestId, {
+      body,
+      encodings,
+      httpChannel: encodings.length ? request.httpChannel : null,
+    });
+    this._responsesWithBody.add(request.requestId);
     this._totalSize += body.length;
     if (this._totalSize > this._maxTotalSize) {
-      for (let [requestId, response] of this._responses) {
+      for (const requestId of this._responsesWithBody) {
+        const response = this._responses.get(requestId);
+        this._responsesWithBody.delete(requestId);
         this._totalSize -= response.body.length;
         response.body = '';
         response.evicted = true;
+        response.httpChannel = null;
         if (this._totalSize < this._maxTotalSize)
           break;
       }
@@ -928,25 +1036,45 @@ class ResponseStorage {
     let result = response.body;
     if (response.encodings && response.encodings.length) {
       for (const encoding of response.encodings)
-        result = convertString(result, encoding, 'uncompressed');
+        result = convertString(result, encoding, 'uncompressed', response.httpChannel);
     }
     return {base64body: btoa(result)};
   }
 }
 
-function responseHead(httpChannel, opt_statusCode, opt_statusText) {
-  const headers = [];
+function responseHead(httpChannel, fromCache, opt_statusCode, opt_statusText) {
+  let headers = [];
   let status = opt_statusCode || 0;
   let statusText = opt_statusText || '';
   try {
     status = httpChannel.responseStatus;
     statusText = httpChannel.responseStatusText;
-    httpChannel.visitResponseHeaders({
-      visitHeader: (name, value) => headers.push({name, value}),
-    });
   } catch (e) {
-    // Response headers, status and/or statusText are not available
-    // when redirect did not actually hit the network.
+    if (e.result !== Cr.NS_ERROR_NOT_AVAILABLE)
+      console.error('Failed to read response status', e);
+    return { status, statusText, headers };
+  }
+  const visitor = {
+    visitHeader: (name, value) => headers.push({name, value}),
+  };
+  // Responses are cached after cookies and authentication headers are revalidated/pruned.
+  // As such, do not use the original headers as that may not reflect what was actually used.
+  if (!fromCache) {
+    try {
+      httpChannel.visitOriginalResponseHeaders(visitor);
+    } catch (e) {
+      if (e.result !== Cr.NS_ERROR_NOT_AVAILABLE)
+        console.error('Failed to read original response headers', e);
+      headers = [];
+    }
+  }
+  if (!headers.length) {
+    try {
+      httpChannel.visitResponseHeaders(visitor);
+    } catch (e) {
+      if (e.result !== Cr.NS_ERROR_NOT_AVAILABLE)
+        console.error('Failed to read response headers', e);
+    }
   }
   return { status, statusText, headers };
 }
@@ -984,7 +1112,7 @@ function setPostData(httpChannel, postData, headers) {
   httpChannel.explicitSetUploadStream(synthesized, contentType, -1, httpChannel.requestMethod, false);
 }
 
-function convertString(s, source, dest) {
+function convertString(s, source, dest, request) {
   const is = Cc["@mozilla.org/io/string-input-stream;1"].createInstance(
     Ci.nsIStringInputStream
   );
@@ -1018,9 +1146,9 @@ function convertString(s, source, dest) {
     listener,
     null
   );
-  converter.onStartRequest(null, null);
-  converter.onDataAvailable(null, is, 0, s.length);
-  converter.onStopRequest(null, null, null);
+  converter.onStartRequest(request, null);
+  converter.onDataAvailable(request, is, 0, s.length);
+  converter.onStopRequest(request, null, null);
   return result.join('');
 }
 
@@ -1047,4 +1175,3 @@ PageNetwork.Events = {
   RequestFinished: Symbol('PageNetwork.Events.RequestFinished'),
   RequestFailed: Symbol('PageNetwork.Events.RequestFailed'),
 };
-

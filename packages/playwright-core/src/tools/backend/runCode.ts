@@ -23,9 +23,16 @@ import { ManualPromise } from '@isomorphic/manualPromise';
 import { newCommand, scriptFor } from './ariaRefs';
 import { defineTabTool } from './tool';
 
+const exposedGlobals = [
+  'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'queueMicrotask',
+  'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'AbortController', 'AbortSignal',
+  'fetch', 'Headers', 'Request', 'Response', 'FormData', 'Blob',
+  'Buffer', 'crypto', 'atob', 'btoa', 'structuredClone',
+];
+
 const codeSchema = z.object({
   code: z.string().optional().describe(`A JavaScript function containing Playwright code to execute. It will be invoked with a single argument, page, which you can use for any page interaction. For example: \`async (page) => { await page.getByRole('button', { name: 'Submit' }).click(); return await page.title(); }\``),
-  filename: z.string().optional().describe('Load code from the specified file. If both code and filename are provided, code will be ignored.'),
+  filename: z.string().optional().describe('Load code from the specified file. Relative file names are resolved against the workspace root. If both code and filename are provided, code will be ignored.'),
   wait: z.enum(['none']).optional().describe('Use none to return at once, without waiting for requests or a navigation that the code started.'),
 });
 
@@ -40,12 +47,17 @@ const runCode = defineTabTool({
   },
 
   handle: async (tab, params, response) => {
+    if (!params.code && !params.filename)
+      throw new Error('At least one of "code" or "filename" must be provided.');
+
     let code = params.code;
     if (params.filename) {
       const resolvedPath = await response.resolveClientFilename(params.filename);
       code = await fs.promises.readFile(resolvedPath, 'utf-8');
+      response.addCode(`// Run code from ${params.filename}`);
+    } else {
+      response.addCode(`await (${code})(page);`);
     }
-    response.addCode(`await (${code})(page);`);
     // rechrome: a script can use refs too.
     if (code)
       code = scriptFor(newCommand(), code);
@@ -54,6 +66,8 @@ const runCode = defineTabTool({
       page: tab.page,
       __end__,
     };
+    for (const name of exposedGlobals)
+      context[name] = globalThis[name as keyof typeof globalThis];
     vm.createContext(context);
     // User-installed callbacks (e.g. page.route handlers) can throw
     // asynchronously while __fn__ awaits an operation that depends on them
@@ -63,7 +77,7 @@ const runCode = defineTabTool({
     // surfacing on the response.
     const unsubscribe = tab.context.onUnhandledRejection(reason => {
       if (!__end__.isDone())
-        __end__.reject(reason instanceof Error ? reason : new Error(String(reason)));
+        __end__.reject(reason as Error);
     });
     try {
       await tab.waitForCompletion(async () => {

@@ -68,13 +68,6 @@ export class PlaywrightServer {
 
     this._wsServer = new WSServer({
       onRequest: (request, response) => {
-        if (request.method === 'GET' && request.url === '/json') {
-          response.setHeader('Content-Type', 'application/json');
-          response.end(JSON.stringify({
-            wsEndpointPath: this._options.path,
-          }));
-          return;
-        }
         response.end('Running');
       },
 
@@ -83,6 +76,8 @@ export class PlaywrightServer {
         if (uaError)
           return { error: `HTTP/${request.httpVersion} 428 Precondition Required\r\n\r\n${uaError}` };
       },
+
+      isAllowedPathname: pathname => pathname === this._options.path,
 
       onHeaders: headers => {
         if (process.env.PWTEST_SERVER_WS_HEADERS)
@@ -107,7 +102,7 @@ export class PlaywrightServer {
         }
 
         const isExtension = this._options.mode === 'extension';
-        launchOptions = filterLaunchOptions(launchOptions, isExtension || !!this._options.unsafe);
+        launchOptions = filterLaunchOptions(launchOptions, isExtension, !!this._options.unsafe);
 
         // Always override artifacts dir with the one from server options.
         if (this._options.artifactsDir)
@@ -286,7 +281,7 @@ export class PlaywrightServer {
     if (proxyValue) {
       socksProxy = new SocksProxy();
       socksProxy.setPattern(proxyValue);
-      launchOptions.socksProxyPort = await socksProxy.listen(0);
+      launchOptions.socksProxyPort = await socksProxy.listen(0, '127.0.0.1');
       debugLogger.log('server', `[${id}] started socks proxy on port ${launchOptions.socksProxyPort}`);
     } else {
       launchOptions.socksProxyPort = undefined;
@@ -294,7 +289,7 @@ export class PlaywrightServer {
     const browserType = this._playwright[browserName as 'chromium'];
     const controller = new ProgressController();
     const browser = await controller.run(progress => browserType.launch(progress, launchOptions), launchOptions.timeout);
-    this._dontReuseBrowsers.add(browser);
+    this._dontReuse(browser);
     return {
       preLaunchedBrowser: browser,
       socksProxy,
@@ -313,8 +308,8 @@ export class PlaywrightServer {
     });
   }
 
-  async listen(port: number = 0, hostname?: string): Promise<string> {
-    return this._wsServer.listen(port, hostname, this._options.path);
+  async listen(port: number = 0, hostname?: string, allowedHosts?: string[]): Promise<string> {
+    return this._wsServer.listen(port, hostname, this._options.path, allowedHosts);
   }
 
   async close() {
@@ -363,8 +358,12 @@ function launchOptionsHash(options: LaunchOptionsWithTimeout) {
   return JSON.stringify(copy);
 }
 
-function filterLaunchOptions(options: LaunchOptionsWithTimeout, allowUnsafe: boolean): LaunchOptionsWithTimeout {
+function filterLaunchOptions(options: LaunchOptionsWithTimeout, isExtension: boolean, unsafe: boolean): LaunchOptionsWithTimeout {
+  const allowUnsafe = isExtension || unsafe;
   return {
+    // runServer() handles these signals. SIGHUP is not there, because a permanent handler would defeat nohup.
+    handleSIGINT: false,
+    handleSIGTERM: false,
     channel: options.channel,
     args: allowUnsafe ? options.args : undefined,
     ignoreAllDefaultArgs: allowUnsafe ? options.ignoreAllDefaultArgs : undefined,
@@ -373,11 +372,12 @@ function filterLaunchOptions(options: LaunchOptionsWithTimeout, allowUnsafe: boo
     headless: options.headless,
     proxy: options.proxy,
     chromiumSandbox: allowUnsafe ? options.chromiumSandbox : undefined,
-    firefoxUserPrefs: allowUnsafe ? options.firefoxUserPrefs : undefined,
+    firefoxUserPrefs: (isUnderTest() || allowUnsafe) ? options.firefoxUserPrefs : undefined,
+    webkitSettings: (isUnderTest() || allowUnsafe) ? options.webkitSettings : undefined,
     slowMo: options.slowMo,
     executablePath: (isUnderTest() || allowUnsafe) ? options.executablePath : undefined,
-    downloadsPath: allowUnsafe ? options.downloadsPath : undefined,
-    artifactsDir: (isUnderTest() || allowUnsafe) ? options.artifactsDir : undefined,
+    downloadsPath: (isUnderTest() || isExtension) ? options.downloadsPath : undefined,
+    artifactsDir: (isUnderTest() || isExtension) ? options.artifactsDir : undefined,
   };
 }
 

@@ -472,7 +472,7 @@ test('should support toHaveURL with baseURL from webServer', async ({ runInlineT
       });
       `,
     'playwright.config.ts': `
-      module.exports = {
+      export default {
         webServer: {
           command: 'node ${JSON.stringify(path.join(__dirname, 'assets', 'simple-server.js'))} ${port}',
           port: ${port},
@@ -940,6 +940,32 @@ test('should support mergeExpects', async ({ runInlineTest }) => {
   expect(result.exitCode).toBe(0);
 });
 
+test('should support mergeExpects with builtin matcher overrides', async ({ runInlineTest }) => {
+  const result = await runInlineTest({
+    'a.spec.ts': `
+      import { test, mergeExpects, expect as baseExpect } from '@playwright/test';
+
+      const expect1 = baseExpect.extend({
+        async toBeVisible(locator) {
+          await baseExpect(locator).toBeVisible();
+          console.log('%%merged custom');
+          return { pass: true, message: () => '' };
+        }
+      });
+
+      const expect = mergeExpects(expect1);
+
+      test('custom matcher', async ({ page }) => {
+        await page.setContent('<h1>Installation</h1>');
+        await expect(page.getByRole('heading', { name: 'Installation' })).toBeVisible();
+        await baseExpect(page.getByRole('heading', { name: 'Installation' })).toBeVisible();
+      });
+    `
+  }, { workers: 1 });
+  expect(result.outputLines).toEqual(['merged custom']);
+  expect(result.exitCode).toBe(0);
+});
+
 test('should respect timeout from configured expect when used outside of the test runner', async ({ runInlineTest, writeFiles, runTSC }) => {
 
   const files = {
@@ -1114,6 +1140,52 @@ test('expect.extend should fall back to legacy behavior', async ({ runInlineTest
   ]);
 });
 
+test('expect.extend should not override builtin matchers on base expect', async ({ runInlineTest }) => {
+  const result = await runInlineTest({
+    'expect-test.spec.ts': `
+      import { test, expect } from '@playwright/test';
+
+      const customExpect = expect.extend({
+        async toBeVisible(locator) {
+          await expect(locator).toBeVisible();
+          console.log('%%custom');
+          return { pass: true, message: () => 'custom matcher' };
+        },
+      });
+
+      test('custom matcher can call builtin matcher with the same name', async ({ page }) => {
+        await page.setContent('<h1>Installation</h1>');
+        await customExpect(page.getByRole('heading', { name: 'Installation' })).toBeVisible();
+      });
+    `
+  });
+  expect(result.exitCode).toBe(0);
+  expect(result.outputLines).toEqual(['custom']);
+});
+
+test('expect.extend should not override builtin matchers through legacy behavior', async ({ runInlineTest }) => {
+  const result = await runInlineTest({
+    'expect-test.spec.ts': `
+      import { test, expect } from '@playwright/test';
+
+      expect.extend({
+        async toBeVisible(locator) {
+          await expect(locator).toBeVisible();
+          console.log('%%legacy custom');
+          return { pass: true, message: () => 'custom matcher' };
+        },
+      });
+
+      test('base expect keeps builtin matcher', async ({ page }) => {
+        await page.setContent('<h1>Installation</h1>');
+        await expect(page.getByRole('heading', { name: 'Installation' })).toBeVisible();
+      });
+    `
+  });
+  expect(result.exitCode).toBe(0);
+  expect(result.outputLines).toEqual([]);
+});
+
 test('custom asymmetric matchers should work with expect.extend', async ({ runInlineTest }) => {
   const result = await runInlineTest({
     'expect-test.spec.ts': `
@@ -1269,6 +1341,28 @@ test('should support arrayOf', async ({ runInlineTest }) => {
   expect(result.output).toContain('ArrayOf Any<Number>');
 });
 
+test('should support arrayOf with constructor', async ({ runInlineTest }) => {
+  const result = await runInlineTest({
+    'expect-test.spec.ts': `
+      import { test, expect } from '@playwright/test';
+      class Example {}
+      test('pass', () => {
+        expect(['a', 'b', 'c']).toEqual(expect.arrayOf(String));
+        expect([1, 2, 3]).toEqual(expect.arrayOf(Number));
+        expect([new Example(), new Example()]).toEqual(expect.arrayOf(Example));
+        expect(['a', 1]).toEqual(expect.not.arrayOf(String));
+      });
+      test('fail', () => {
+        expect(['a', 'b', 3]).toEqual(expect.arrayOf(String));
+      });
+    `
+  });
+  expect(result.exitCode).toBe(1);
+  expect(result.passed).toBe(1);
+  expect(result.failed).toBe(1);
+  expect(result.output).toContain('ArrayOf Any<String>');
+});
+
 test('should account for undefined matcherResult', async ({ runInlineTest }) => {
   const result = await runInlineTest({
     'example.spec.ts': `
@@ -1283,4 +1377,31 @@ test('should account for undefined matcherResult', async ({ runInlineTest }) => 
   expect(result.output).toContain('Error: expect(received).rejects.toThrow()');
   expect(result.output).toContain('Received promise resolved instead of rejected');
   expect(result.output).toContain('Resolved to value: undefined');
+});
+
+test('should preserve promise failures with negated matchers', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44331' } }, async ({ runInlineTest }) => {
+  const result = await runInlineTest({
+    'example.spec.ts': `
+      import { test, expect } from '@playwright/test';
+      test('resolves.not fails on rejection', async () => {
+        await expect(Promise.reject(new Error('request failed'))).resolves.not.toBe('cached');
+      });
+      test('rejects.not fails on fulfillment', async () => {
+        await expect(Promise.resolve('saved')).rejects.not.toThrow('timeout');
+      });
+      test('resolves.not fails without a promise', async () => {
+        await expect('saved').resolves.not.toBe('cached');
+      });
+    `
+  });
+  expect(result.exitCode).toBe(1);
+  expect(result.passed).toBe(0);
+  expect(result.failed).toBe(3);
+  expect(result.output).toContain('Error: expect(received).resolves.not.toBe()');
+  expect(result.output).toContain('Received promise rejected instead of resolved');
+  expect(result.output).toContain('Rejected to value: [Error: request failed]');
+  expect(result.output).toContain('Error: expect(received).rejects.not.toThrow()');
+  expect(result.output).toContain('Received promise resolved instead of rejected');
+  expect(result.output).toContain('Resolved to value: "saved"');
+  expect(result.output).toContain('received value must be a promise or a function returning a promise');
 });

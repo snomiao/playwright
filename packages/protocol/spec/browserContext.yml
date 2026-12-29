@@ -15,8 +15,6 @@
 BrowserContext:
   type: interface
 
-  extends: EventTarget
-
   initializer:
     debugger: Debugger
     requestContext: APIRequestContext
@@ -86,6 +84,7 @@ BrowserContext:
       group: configuration
       parameters:
         name: string
+        noGlobal: boolean?
       returns:
         disposable: Disposable
 
@@ -100,6 +99,8 @@ BrowserContext:
 
     newPage:
       title: Create page
+      parameters:
+        background: boolean?
       returns:
         page: Page
 
@@ -112,6 +113,12 @@ BrowserContext:
       internal: true
       parameters:
         testIdAttributeName: string
+
+    setUserAgent:
+      title: Set user agent
+      group: configuration
+      parameters:
+        userAgent: string
 
     setExtraHTTPHeaders:
       title: Set extra HTTP headers
@@ -137,11 +144,8 @@ BrowserContext:
       group: configuration
       parameters:
         httpCredentials:
-          type: object?
-          properties:
-            username: string
-            password: string
-            origin: string?
+          type: array?
+          items: HttpCredentials
 
     setNetworkInterceptionPatterns:
       title: Route requests
@@ -173,6 +177,8 @@ BrowserContext:
 
     setOffline:
       title: Set offline mode
+      renderParams:
+      - offline
       parameters:
         offline: boolean
 
@@ -181,6 +187,8 @@ BrowserContext:
       group: configuration
       parameters:
         indexedDB: boolean?
+        opfs: boolean?
+        credentials: boolean?
       returns:
         cookies:
           type: array
@@ -188,6 +196,9 @@ BrowserContext:
         origins:
           type: array
           items: OriginStorage
+        credentials:
+          type: array?
+          items: VirtualCredential
 
     setStorageState:
       title: Set storage state
@@ -202,11 +213,15 @@ BrowserContext:
             origins:
               type: array?
               items: SetOriginStorage
+            credentials:
+              type: array?
+              items: SetVirtualCredential
 
     pause:
       title: Pause
 
-    enableRecorder:
+    # Shows the recorder window. Throws while a programmatic recording is in progress.
+    showRecorder:
       internal: true
       parameters:
         language: string?
@@ -215,11 +230,6 @@ BrowserContext:
           literals:
           - inspecting
           - recording
-        recorderMode:
-          type: enum?
-          literals:
-          - default
-          - api
         pauseOnNextStatement: boolean?
         testIdAttributeName: string?
         launchOptions: json?
@@ -230,7 +240,12 @@ BrowserContext:
         handleSIGINT: boolean?
         omitCallTracking: boolean?
 
-    disableRecorder:
+    startRecording:
+      internal: true
+      parameters:
+        language: string?
+
+    stopRecording:
       internal: true
 
     exposeConsoleApi:
@@ -269,7 +284,9 @@ BrowserContext:
           type: enum
           literals:
           - console
+          - consoleText
           - dialog
+          - dialogClosed
           - request
           - response
           - requestFinished
@@ -315,6 +332,40 @@ BrowserContext:
         timeNumber: float?
         timeString: string?
 
+    credentialsInstall:
+      title: Install virtual WebAuthn authenticator
+      group: configuration
+
+    credentialsCreate:
+      title: Create virtual credential for "{rpId}"
+      group: configuration
+      parameters:
+        rpId: string
+        id: string?
+        userHandle: string?
+        privateKey: string?
+        publicKey: string?
+        signCount: int?
+      returns:
+        credential: VirtualCredential
+
+    credentialsGet:
+      title: Get virtual credentials
+      group: configuration
+      parameters:
+        rpId: string?
+        id: string?
+      returns:
+        credentials:
+          type: array
+          items: VirtualCredential
+
+    credentialsDelete:
+      title: Delete virtual credential
+      group: configuration
+      parameters:
+        id: string
+
   events:
 
     bindingCall:
@@ -330,6 +381,10 @@ BrowserContext:
     close:
 
     dialog:
+      parameters:
+        dialog: Dialog
+
+    dialogClosed:
       parameters:
         dialog: Dialog
 

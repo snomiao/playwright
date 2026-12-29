@@ -108,7 +108,7 @@ export class TestContext {
 
   private async _enqueue<T>(fn: () => Promise<T>): Promise<T> {
     const next = this._testOpQueue.then(fn);
-    this._testOpQueue = next.then(() => {});
+    this._testOpQueue = next.then(() => {}, () => {});
     return await next;
   }
 
@@ -212,7 +212,7 @@ export class TestContext {
 
     claimStdio();
     try {
-      const setupReporter = new MCPListReporter({ configDir, screen, includeTestId: true });
+      const setupReporter = new ListReporter({ configDir, screen, includeTestId: true });
       const { status } = await runner.runGlobalSetup([setupReporter]);
       if (status !== 'passed')
         return { output: testRunnerAndScreen.output.join('\n'), status };
@@ -233,12 +233,13 @@ export class TestContext {
       }
     };
 
-    const abortPromise = signal
-      ? signalToPromise(signal).promise.then(() => 'interrupted' as const)
+    const abort = signal ? signalToPromise(signal) : undefined;
+    const abortPromise = abort
+      ? abort.promise.then(() => 'interrupted' as const)
       : new Promise<never>(() => {});
 
     try {
-      const reporter = new MCPListReporter({ configDir, screen, includeTestId: true });
+      const reporter = new ListReporter({ configDir, screen, includeTestId: true });
       status = await Promise.race([
         runner.runTests(reporter, params).then(result => result.status),
         testRunnerAndScreen.waitForTestPaused().then(() => 'paused' as const),
@@ -263,6 +264,8 @@ export class TestContext {
       testRunnerAndScreen.output.push(String(e));
       await cleanup();
       return { output: testRunnerAndScreen.output.join('\n'), status };
+    } finally {
+      abort?.dispose();
     }
 
     await cleanup();
@@ -338,10 +341,3 @@ const bestPracticesMarkdown = `
 - NEVER! use page.waitForTimeout()
 - NEVER! use page.evaluate()
 `;
-
-class MCPListReporter extends ListReporter {
-  override async onTestPaused() {
-    // ListReporter waits for user input to resume, we don't want that in MCP.
-    await new Promise<void>(() => {});
-  }
-}

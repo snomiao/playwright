@@ -19,7 +19,7 @@ import { test, expect } from './ui-mode-fixtures';
 test('should render html report git info metadata', async ({ runUITest }) => {
   const { page } = await runUITest({
     'reporter.ts': `
-      module.exports = class Reporter {
+      export default class Reporter {
         onBegin(config, suite) {
           console.log('ci.link:', config.metadata['ci'].commitHref);
         }
@@ -41,7 +41,7 @@ test('should render html report git info metadata', async ({ runUITest }) => {
   });
 
   await page.getByTitle('Run all').click();
-  await expect(page.getByTestId('status-line')).toHaveText('1/1 passed (100%)');
+  await expect(page.getByTestId('status-line')).toHaveText('1/1 (100%) — 1 passed');
   await page.getByTitle('Toggle output').click();
 
   await expect(page.getByTestId('output')).toContainText('ci.link: https://playwright.dev');

@@ -15,14 +15,14 @@
  * limitations under the License.
  */
 
-import { isInvalidSelectorError, stringifySelector } from '@isomorphic/selectorParser';
+import { isInvalidSelectorError } from '@isomorphic/selectorParser';
 import { ManualPromise } from '@isomorphic/manualPromise';
-import { parseEvaluationResultValue } from '@isomorphic/utilityScriptSerializers';
+import { nodeBase64 } from '@isomorphic/typedArrays';
+import { kBindingsControllerProperty, parseEvaluationResultValue } from '@isomorphic/utilityScriptSerializers';
 import { getComparator } from '@utils/comparators';
 import { debugLogger } from '@utils/debugLogger';
 import { LongStandingScope } from '@isomorphic/manualPromise';
 import { assert } from '@isomorphic/assert';
-import { renderTitleForCall } from '@isomorphic/protocolFormatter';
 import { trimStringWithEllipsis } from '@isomorphic/stringUtils';
 import { asLocator } from '@isomorphic/locatorGenerators';
 import { BrowserContext } from './browserContext';
@@ -36,6 +36,7 @@ import * as input from './input';
 import { SdkObject } from './instrumentation';
 import * as js from './javascript';
 import { Screenshotter, validateScreenshotOptions } from './screenshotter';
+import { HighlightController } from './highlightController';
 import { compressCallLog } from './callLog';
 import * as rawBindingsControllerSource from '../generated/bindingsControllerSource';
 import { Overlay } from './overlay';
@@ -50,10 +51,10 @@ import type * as network from './network';
 import type { Progress } from './progress';
 import type { ScreenshotOptions } from './screenshotter';
 import type * as types from './types';
-import type { ImageComparatorOptions } from '@utils/comparators';
-import type * as channels from '@protocol/channels';
+import type { ComparatorResult, ImageComparatorOptions } from '@utils/comparators';
+import type * as channels from './channels';
 import type { BindingPayload } from '@injected/bindingsController';
-import type { SelectorInfo } from './frameSelectors';
+import type { AriaNodeJSON, AriaSnapshotJSON } from '@isomorphic/ariaSnapshot';
 
 export interface PageDelegate {
   readonly rawMouse: input.RawMouse;
@@ -75,6 +76,7 @@ export interface PageDelegate {
   updateEmulateMedia(): Promise<void>;
   updateRequestInterception(): Promise<void>;
   updateFileChooserInterception(): Promise<void>;
+  enableWebMCPEvents?(): Promise<void>;
   bringToFront(): Promise<void>;
 
   setBackgroundColor(color?: { r: number; g: number; b: number; a: number; }): Promise<void>;
@@ -88,18 +90,20 @@ export interface PageDelegate {
   getBoundingBox(handle: dom.ElementHandle): Promise<types.Rect | null>;
   getFrameElement(frame: frames.Frame): Promise<dom.ElementHandle>;
   scrollRectIntoViewIfNeeded(handle: dom.ElementHandle, rect?: types.Rect): Promise<'error:notvisible' | 'error:notconnected' | 'done'>;
-  startScreencast(options: { width: number, height: number, quality: number }): void;
+  startScreencast(options: { width: number, height: number, quality: number, fps?: number }): void;
   stopScreencast(): void;
+  // Records mp4 video with the browser's own encoder.
+  startMp4Recording?: (options: { size?: types.Size, fps?: number }) => { artifact: Artifact, started: Promise<void>, stop(): Promise<void> };
+  stopMp4Recordings?: () => Promise<void>;
 
   pdf?: (options: channels.PagePdfParams) => Promise<Buffer>;
   coverage?: () => any;
+  noUtilityWorld?: () => boolean;
 
   // Work around WebKit's raf issues on Windows.
   rafCountForStablePosition(): number;
   // Work around Chrome's non-associated input and protocol.
   inputActionEpilogue(): Promise<void>;
-  // Work around for asynchronously dispatched CSP errors in Firefox.
-  readonly cspErrorsAsynchronousForInlineScripts?: boolean;
   // Work around for mouse position in Firefox.
   resetForReuse(progress: Progress): Promise<void>;
   // WebKit hack.
@@ -118,7 +122,6 @@ type EmulatedMedia = {
 };
 
 type ExpectScreenshotOptions = ImageComparatorOptions & ScreenshotOptions & {
-  timeout: number,
   expected?: Buffer,
   isNot?: boolean,
   locator?: {
@@ -137,6 +140,7 @@ const PageEvent = {
   FrameDetached: 'framedetached',
   InternalFrameNavigatedToNewDocument: 'internalframenavigatedtonewdocument',
   LocatorHandlerTriggered: 'locatorhandlertriggered',
+  WebMCPToolsUpdated: 'webmcptoolsupdated',
   WebSocket: 'websocket',
   Worker: 'worker',
 } as const;
@@ -151,6 +155,7 @@ export type PageEventMap = {
   [PageEvent.FrameDetached]: [frame: frames.Frame];
   [PageEvent.InternalFrameNavigatedToNewDocument]: [frame: frames.Frame];
   [PageEvent.LocatorHandlerTriggered]: [uid: number];
+  [PageEvent.WebMCPToolsUpdated]: [frame: frames.Frame];
   [PageEvent.WebSocket]: [webSocket: network.WebSocket];
   [PageEvent.Worker]: [worker: Worker];
 };
@@ -165,13 +170,12 @@ export type PageError = {
 export class Page extends SdkObject<PageEventMap> {
   static Events = PageEvent;
 
-  private _closedState: 'open' | 'closing' | 'closed' = 'open';
+  private _lifecycle: 'open' | 'crashed' | 'closing' | 'closed' = 'open';
   readonly closedPromise = new ManualPromise<void>();
   private _initialized: Page | Error | undefined;
   private _initializedPromise = new ManualPromise<Page | Error>();
   private _consoleMessages: ConsoleMessage[] = [];
   private _pageErrors: PageError[] = [];
-  private _crashed = false;
   readonly openScope = new LongStandingScope();
   readonly browserContext: BrowserContext;
   readonly keyboard: input.Keyboard;
@@ -192,6 +196,7 @@ export class Page extends SdkObject<PageEventMap> {
   private _saidBefore = new Set<ConsoleMessage | PageError>();
   private _lastMessageAt = 0;
   readonly screenshotter: Screenshotter;
+  readonly highlightController: HighlightController;
   readonly frameManager: frames.FrameManager;
   private _workers = new Map<string, Worker>();
   readonly pdf: ((options: channels.PagePdfParams) => Promise<Buffer>) | undefined;
@@ -208,6 +213,7 @@ export class Page extends SdkObject<PageEventMap> {
   readonly overlay: Overlay;
   readonly screencast: Screencast;
   _closeReason: string | undefined;
+  private _customCloseHandler?: (runBeforeUnload: boolean) => Promise<void>;
 
   constructor(delegate: PageDelegate, browserContext: BrowserContext) {
     super(browserContext, 'page');
@@ -218,6 +224,7 @@ export class Page extends SdkObject<PageEventMap> {
     this.mouse = new input.Mouse(delegate.rawMouse, this);
     this.touchscreen = new input.Touchscreen(delegate.rawTouchscreen, this);
     this.screenshotter = new Screenshotter(this);
+    this.highlightController = new HighlightController(this);
     this.frameManager = new frames.FrameManager(this);
     this.overlay = new Overlay(this);
     this.screencast = new Screencast(this);
@@ -230,7 +237,7 @@ export class Page extends SdkObject<PageEventMap> {
   async reportAsNew(opener: Page | undefined, error?: Error) {
     if (opener) {
       const openerPageOrError = await opener.waitForInitializedOrError();
-      if (openerPageOrError instanceof Page && !openerPageOrError.isClosed())
+      if (openerPageOrError instanceof Page && !openerPageOrError.isClosedOrClosingOrCrashed())
         this._opener = openerPageOrError;
     }
     this._markInitialized(error);
@@ -258,7 +265,7 @@ export class Page extends SdkObject<PageEventMap> {
     // corresponding Close event after it is reported on the context.
     if (this.isClosed())
       this.emit(Page.Events.Close);
-    else
+    else if (!this.isStorageStatePage)
       this.instrumentation.onPageOpen(this);
 
     // Note: it is important to resolve _initializedPromise at the end,
@@ -296,27 +303,35 @@ export class Page extends SdkObject<PageEventMap> {
     await this.delegate.resetForReuse(progress);
   }
 
-  _didClose() {
-    this.frameManager.dispose();
+  private _didDisconnect(error: TargetClosedError) {
+    if (this.openScope.isClosed())
+      return;
+    this.frameManager.dispose(error);
+    this.clearWorkers(error);
     this.screencast.dispose();
     this.overlay.dispose();
-    assert(this._closedState !== 'closed', 'Page closed twice');
-    this._closedState = 'closed';
+    this.highlightController.dispose();
+    this.openScope.close(error);
+  }
+
+  _didClose() {
+    if (this._lifecycle === 'closed')
+      return;
+    this._lifecycle = 'closed';
+    this._didDisconnect(new TargetClosedError(this.closeReason()));
     this.emit(Page.Events.Close);
     this.browserContext.emit(BrowserContext.Events.PageClosed, this);
     this.closedPromise.resolve();
-    this.instrumentation.onPageClose(this);
-    this.openScope.close(new TargetClosedError(this.closeReason()));
+    if (!this.isStorageStatePage)
+      this.instrumentation.onPageDidClose(this);
   }
 
   _didCrash() {
-    this.frameManager.dispose();
-    this.screencast.dispose();
-    this.overlay.dispose();
+    if (this._lifecycle !== 'open')
+      return;
+    this._lifecycle = 'crashed';
+    this._didDisconnect(new TargetClosedError('Page crashed'));
     this.emit(Page.Events.Crash);
-    this._crashed = true;
-    this.instrumentation.onPageClose(this);
-    this.openScope.close(new Error('Page crashed'));
   }
 
   async _onFileChooserOpened(handle: dom.ElementHandle) {
@@ -347,13 +362,13 @@ export class Page extends SdkObject<PageEventMap> {
     return this.frameManager.frames();
   }
 
-  async exposeBinding(progress: Progress, name: string, playwrightBinding: frames.FunctionWithSource): Promise<PageBinding> {
+  async exposeBinding(progress: Progress, name: string, playwrightBinding: frames.FunctionWithSource, noGlobal?: boolean): Promise<PageBinding> {
     if (this._pageBindings.has(name))
       throw new Error(`Function "${name}" has been already registered`);
     if (this.browserContext._pageBindings.has(name))
       throw new Error(`Function "${name}" has been already registered in the browser context`);
     await progress.race(this.browserContext.exposePlaywrightBindingIfNeeded());
-    const binding = new PageBinding(this, name, playwrightBinding);
+    const binding = new PageBinding(this, name, playwrightBinding, noGlobal);
     this._pageBindings.set(name, binding);
     try {
       await progress.race(this.delegate.addInitScript(binding.initScript));
@@ -401,7 +416,7 @@ export class Page extends SdkObject<PageEventMap> {
   }
 
   async onBindingCalled(payload: string, context: dom.FrameExecutionContext) {
-    if (this._closedState === 'closed')
+    if (this.isClosedOrClosingOrCrashed())
       return;
     await PageBinding.dispatch(this, payload, context);
   }
@@ -565,7 +580,7 @@ export class Page extends SdkObject<PageEventMap> {
     if (!mainFrame || !mainFrame.pendingDocument())
       return;
     const url = mainFrame.pendingDocument()?.request?.url();
-    const toUrl = url ? `" ${trimStringWithEllipsis(url, 200)}"` : '';
+    const toUrl = url ? ` "${trimStringWithEllipsis(url, 200)}"` : '';
     progress.log(`  waiting for${toUrl} navigation to finish...`);
     await helper.waitForEvent(progress, mainFrame, frames.Frame.Events.InternalNavigation, (e: frames.NavigationEvent) => {
       if (!e.isPublic)
@@ -578,11 +593,11 @@ export class Page extends SdkObject<PageEventMap> {
 
   private async _performLocatorHandlersCheckpoint(progress: Progress) {
     // Do not run locator handlers from inside locator handler callbacks to avoid deadlocks.
-    if (this._locatorHandlerRunningCounter)
+    if (this._locatorHandlerRunningCounter || [...this._locatorHandlers.values()].some(handler => !!handler.resolved))
       return;
     for (const [uid, handler] of this._locatorHandlers) {
       if (!handler.resolved) {
-        if (await this.mainFrame().isVisibleInternal(progress, handler.selector, { strict: true })) {
+        if (await this.mainFrame().isVisibleInternal(progress, { selector: handler.selector, strict: true })) {
           handler.resolved = new ManualPromise();
           this.emit(Page.Events.LocatorHandlerTriggered, uid);
         }
@@ -593,16 +608,14 @@ export class Page extends SdkObject<PageEventMap> {
         const promise = handler.resolved.then(async () => {
           if (!handler.noWaitAfter) {
             progress.log(`  locator handler has finished, waiting for ${asLocator(this.browserContext._browser.sdkLanguage(), handler.selector)} to be hidden`);
-            await this.mainFrame().waitForSelector(progress, handler.selector, false, { state: 'hidden' });
+            await this.mainFrame().waitForSelector(progress, { selector: handler.selector }, false, { state: 'hidden' });
           } else {
             progress.log(`  locator handler has finished`);
           }
         });
         try {
-          progress.setAllowConcurrentOrNestedRaces(true);
           await progress.race(this.openScope.race(promise));
         } finally {
-          progress.setAllowConcurrentOrNestedRaces(false);
           --this._locatorHandlerRunningCounter;
         }
         progress.log(`  interception handler has finished, continuing`);
@@ -761,7 +774,7 @@ export class Page extends SdkObject<PageEventMap> {
     await this.delegate.updateRequestInterception();
   }
 
-  async expectScreenshot(progress: Progress, options: ExpectScreenshotOptions): Promise<{ actual?: Buffer, previous?: Buffer, diff?: Buffer, errorMessage?: string, log?: string[], timedOut?: boolean }> {
+  async expectScreenshot(progress: Progress, options: ExpectScreenshotOptions): Promise<{ actual?: Buffer }> {
     const locator = options.locator;
     const rafrafScreenshot = locator ? async (progress: Progress, timeout: number) => {
       return await locator.frame.rafrafTimeoutScreenshotElementWithProgress(progress, locator.selector, timeout, options || {});
@@ -771,95 +784,115 @@ export class Page extends SdkObject<PageEventMap> {
       return await this.screenshotter.screenshotPage(progress, options || {});
     };
 
-    const comparator = getComparator('image/png');
-    if (!options.expected && options.isNot)
-      return { errorMessage: '"not" matcher requires expected result' };
-    try {
-      const format = validateScreenshotOptions(options || {});
-      if (format !== 'png')
-        throw new Error('Only PNG screenshots are supported');
-    } catch (error) {
-      return { errorMessage: error.message };
-    }
-    let intermediateResult: {
-      actual?: Buffer,
+    let lastMismatch: {
+      actual: Buffer,
       previous?: Buffer,
       errorMessage: string,
-      diff?: Buffer,
+      diff?(): Buffer,
     } | undefined;
-    const areEqualScreenshots = (actual: Buffer | undefined, expected: Buffer | undefined, previous: Buffer | undefined) => {
-      const comparatorResult = actual && expected ? comparator(actual, expected, options) : undefined;
-      if (comparatorResult !== undefined && !!comparatorResult === !!options.isNot)
-        return true;
-      if (comparatorResult)
-        intermediateResult = { errorMessage: comparatorResult.errorMessage, diff: comparatorResult.diff, actual, previous };
-      return false;
-    };
 
     try {
-      let actual: Buffer | undefined;
-      let previous: Buffer | undefined;
+      if (!options.expected && options.isNot)
+        throw new Error('"not" matcher requires expected result');
+      const format = validateScreenshotOptions(options || {});
+      const comparator = getComparator(`image/${format}`);
       const pollIntervals = [0, 100, 250, 500];
-      progress.log(`${renderTitleForCall(progress.metadata)}${options.timeout ? ` with timeout ${options.timeout}ms` : ''}`);
       if (options.expected)
         progress.log(`  verifying given screenshot expectation`);
       else
         progress.log(`  generating new stable screenshot expectation`);
-      let isFirstIteration = true;
-      while (true) {
+
+      // Returns undefined when the screenshot failed and it is safe to try again.
+      const takeScreenshot = async (progress: Progress): Promise<Buffer | undefined> => {
         if (this.isClosed())
           throw new Error('The page has closed');
         const screenshotTimeout = pollIntervals.shift() ?? 1000;
         if (screenshotTimeout)
           progress.log(`waiting ${screenshotTimeout}ms before taking screenshot`);
-        previous = actual;
-        actual = await rafrafScreenshot(progress, screenshotTimeout).catch(e => {
+        return await rafrafScreenshot(progress, screenshotTimeout).catch(e => {
           if (this.mainFrame().isNonRetriableError(e))
             throw e;
           progress.log(`failed to take screenshot - ` + e.message);
           return undefined;
         });
-        if (!actual)
+      };
+
+      if (options.isNot) {
+        // Pass as soon as a screenshot differs from the expectation, otherwise poll until the timeout.
+        while (true) {
+          const actual = await takeScreenshot(progress);
+          if (actual && comparator(actual, options.expected!, options)) {
+            progress.log(`screenshot matched expectation`);
+            return {};
+          }
+        }
+      }
+
+      // Step 1: take the first screenshot. When it matches the expectation, we are done.
+      let first: Buffer | undefined;
+      while (!first)
+        first = await takeScreenshot(progress);
+      let firstMismatch: ComparatorResult = null;
+      if (options.expected) {
+        firstMismatch = comparator(first, options.expected, options);
+        if (!firstMismatch) {
+          progress.log(`screenshot matched expectation`);
+          return {};
+        }
+        lastMismatch = { ...firstMismatch, actual: first };
+        progress.log(firstMismatch.errorMessage);
+      }
+
+      // Step 2: take screenshots until two consecutive ones are equal.
+      let stable = first;
+      while (true) {
+        const next = await takeScreenshot(progress);
+        if (!next)
           continue;
-        // Compare against expectation for the first iteration.
-        const expectation = options.expected && isFirstIteration ? options.expected : previous;
-        if (areEqualScreenshots(actual, expectation, previous))
+        const previous = stable;
+        stable = next;
+        const mismatch = comparator(next, previous, options);
+        if (!mismatch)
           break;
-        if (intermediateResult)
-          progress.log(intermediateResult.errorMessage);
-        isFirstIteration = false;
+        lastMismatch = { ...mismatch, actual: next, previous };
+        progress.log(mismatch.errorMessage);
       }
+      progress.log(`captured a stable screenshot`);
 
-      if (!isFirstIteration)
-        progress.log(`captured a stable screenshot`);
-
+      // Step 3: compare the stable screenshot with the expectation.
       if (!options.expected)
-        return { actual };
-
-      if (isFirstIteration) {
+        return { actual: stable };
+      const stableMismatch = stable.equals(first) ? firstMismatch : comparator(stable, options.expected, options);
+      if (!stableMismatch) {
         progress.log(`screenshot matched expectation`);
         return {};
       }
-
-      if (areEqualScreenshots(actual, options.expected, undefined)) {
-        progress.log(`screenshot matched expectation`);
-        return {};
-      }
-      throw new Error(intermediateResult!.errorMessage);
+      lastMismatch = { ...stableMismatch, actual: stable };
+      throw new Error(stableMismatch.errorMessage);
     } catch (e) {
       // Q: Why not throw upon isNonRetriableError(e) as in other places?
       // A: We want user to receive a friendly diff between actual and expected/previous.
       if (js.isJavaScriptErrorInEvaluate(e) || isInvalidSelectorError(e))
         throw e;
       let errorMessage = e.message;
-      if (e instanceof TimeoutError && intermediateResult?.previous)
+      if (e instanceof TimeoutError && lastMismatch?.previous)
         errorMessage = `Failed to take two consecutive stable screenshots.`;
-      return {
+      let diff: Buffer | undefined;
+      try {
+        diff = lastMismatch?.diff?.();
+      } catch {
+      }
+      const details: channels.PageExpectScreenshotErrorDetails = {
         log: compressCallLog(e.message ? [...progress.metadata.log, e.message] : progress.metadata.log),
-        ...intermediateResult,
-        errorMessage,
+        actual: lastMismatch?.actual,
+        previous: lastMismatch?.previous,
+        diff,
         timedOut: (e instanceof TimeoutError),
+        customErrorMessage: errorMessage,
       };
+      const error = new Error('Expect failed');
+      (error as any).details = details;
+      throw error;
     }
   }
 
@@ -867,43 +900,54 @@ export class Page extends SdkObject<PageEventMap> {
     return await this.screenshotter.screenshotPage(progress, options);
   }
 
-  async close(progress: Progress, options: { runBeforeUnload?: boolean, reason?: string } = {}) {
+  async close(progress: Progress, options: { reason?: string } = {}) {
     await progress.race(this._close(options));
   }
 
-  private async _close(options: { runBeforeUnload?: boolean, reason?: string } = {}) {
-    if (this._closedState === 'closed')
+  private async _close(options: { reason?: string } = {}) {
+    if (this._lifecycle === 'closed')
       return;
 
     if (options.reason)
       this._closeReason = options.reason;
-    const runBeforeUnload = !!options.runBeforeUnload;
 
-    if (!runBeforeUnload)
-      await this.screencast.handlePageOrContextClose();
+    if (!this.isStorageStatePage)
+      await this.instrumentation.onPageWillClose(this).catch(() => {});
 
-    if (this._closedState !== 'closing') {
-      // If runBeforeUnload is true, we don't know if we will close, so don't modify the state
-      if (!runBeforeUnload)
-        this._closedState = 'closing';
+    await this.screencast.handlePageOrContextClose();
+    await this.delegate.stopMp4Recordings?.();
+
+    if (this._lifecycle !== 'closing') {
+      this._lifecycle = 'closing';
       // This might throw if the browser context containing the page closes
       // while we are trying to close the page.
-      await this.delegate.closePage(runBeforeUnload).catch(e => debugLogger.log('error', e));
+      const closePage = this._customCloseHandler ?? (runBeforeUnload => this.delegate.closePage(runBeforeUnload));
+      await closePage(false).catch(e => debugLogger.log('error', e));
     }
-    if (!runBeforeUnload)
-      await this.closedPromise;
+    await this.closedPromise;
+  }
+
+  setCustomCloseHandler(handler: ((runBeforeUnload: boolean) => Promise<void>) | undefined) {
+    this._customCloseHandler = handler;
+  }
+
+  async runBeforeUnload(progress: Progress) {
+    await progress.race(this._runBeforeUnload());
+  }
+
+  private async _runBeforeUnload() {
+    // This might throw if the browser context containing the page closes
+    // while we are trying to close the page.
+    const closePage = this._customCloseHandler ?? (runBeforeUnload => this.delegate.closePage(runBeforeUnload));
+    await closePage(true).catch(e => debugLogger.log('error', e));
   }
 
   isClosed(): boolean {
-    return this._closedState === 'closed';
-  }
-
-  hasCrashed() {
-    return this._crashed;
+    return this._lifecycle === 'closed';
   }
 
   isClosedOrClosingOrCrashed() {
-    return this._closedState !== 'open' || this._crashed;
+    return this._lifecycle !== 'open';
   }
 
   addWorker(workerId: string, worker: Worker) {
@@ -911,17 +955,23 @@ export class Page extends SdkObject<PageEventMap> {
     this.emit(Page.Events.Worker, worker);
   }
 
+  worker(workerId: string): Worker | undefined {
+    return this._workers.get(workerId);
+  }
+
   removeWorker(workerId: string) {
     const worker = this._workers.get(workerId);
     if (!worker)
       return;
+    this.frameManager.webSockets.clear(worker);
     worker.didClose();
     this._workers.delete(workerId);
   }
 
-  clearWorkers() {
+  clearWorkers(error?: TargetClosedError) {
     for (const [workerId, worker] of this._workers) {
-      worker.didClose();
+      this.frameManager.webSockets.clear(worker);
+      worker.didClose(error);
       this._workers.delete(workerId);
     }
   }
@@ -946,7 +996,7 @@ export class Page extends SdkObject<PageEventMap> {
 
   frameNavigatedToNewDocument(frame: frames.Frame) {
     this.emit(Page.Events.InternalFrameNavigatedToNewDocument, frame);
-    this.browserContext.emit(BrowserContext.Events.InternalFrameNavigatedToNewDocument, frame, this);
+    this.browserContext.emit(BrowserContext.Events.InternalFrameNavigatedToNewDocument, frame);
     const origin = frame.origin();
     if (origin)
       this.browserContext.addVisitedOrigin(origin);
@@ -980,41 +1030,67 @@ export class Page extends SdkObject<PageEventMap> {
     }));
   }
 
-  async hideHighlight() {
-    await Promise.all(this.frames().map(frame => frame.hideHighlight().catch(() => {})));
-  }
-
   async setDockTile(image: Buffer) {
     await this.delegate.setDockTile(image);
+  }
+
+  async webStorageItems(progress: Progress, kind: 'local' | 'session'): Promise<{ name: string, value: string }[]> {
+    const storage = `${kind}Storage`;
+    return await this.mainFrame().evaluateExpression(progress, `(() => {
+      const result = [];
+      for (let i = 0; i < ${storage}.length; i++) {
+        const name = ${storage}.key(i);
+        if (name !== null)
+          result.push({ name, value: ${storage}.getItem(name) ?? '' });
+      }
+      return result;
+    })()`, { world: 'utility' });
+  }
+
+  async webStorageGetItem(progress: Progress, kind: 'local' | 'session', name: string): Promise<string | undefined> {
+    const value = await this.mainFrame().evaluateExpression(progress, `${kind}Storage.getItem(${JSON.stringify(name)})`, { world: 'utility' });
+    return value === null ? undefined : value;
+  }
+
+  async webStorageSetItem(progress: Progress, kind: 'local' | 'session', name: string, value: string): Promise<void> {
+    await this.mainFrame().evaluateExpression(progress, `${kind}Storage.setItem(${JSON.stringify(name)}, ${JSON.stringify(value)})`, { world: 'utility' });
+  }
+
+  async webStorageRemoveItem(progress: Progress, kind: 'local' | 'session', name: string): Promise<void> {
+    await this.mainFrame().evaluateExpression(progress, `${kind}Storage.removeItem(${JSON.stringify(name)})`, { world: 'utility' });
+  }
+
+  async webStorageClear(progress: Progress, kind: 'local' | 'session'): Promise<void> {
+    await this.mainFrame().evaluateExpression(progress, `${kind}Storage.clear()`, { world: 'utility' });
   }
 }
 
 export const WorkerEvent = {
   Console: 'console',
   Close: 'close',
+  WebSocket: 'websocket',
 } as const;
 
 export type WorkerEventMap = {
   [WorkerEvent.Console]: [message: ConsoleMessage];
   [WorkerEvent.Close]: [worker: Worker];
+  [WorkerEvent.WebSocket]: [webSocket: network.WebSocket];
 };
 
 export class Worker extends SdkObject<WorkerEventMap> {
   static Events = WorkerEvent;
 
   readonly url: string;
-  private _onDisconnect?: () => Promise<void>;
   private _executionContextPromise = new ManualPromise<js.ExecutionContext>();
   private _workerScriptLoaded = false;
   existingExecutionContext: js.ExecutionContext | null = null;
   readonly openScope = new LongStandingScope();
   _closeReason: string | undefined;
 
-  constructor(parent: SdkObject, url: string, onDisconnect?: () => Promise<void>) {
+  constructor(parent: SdkObject, url: string) {
     super(parent, 'worker');
     this.attribution.worker = this;
     this.url = url;
-    this._onDisconnect = onDisconnect;
   }
 
   createExecutionContext(delegate: js.ExecutionContextDelegate) {
@@ -1038,31 +1114,28 @@ export class Worker extends SdkObject<WorkerEventMap> {
       this._executionContextPromise.resolve(this.existingExecutionContext);
   }
 
-  didClose() {
+  didClose(error?: TargetClosedError) {
     if (this.existingExecutionContext)
-      this.existingExecutionContext.contextDestroyed('Worker was closed');
+      this.existingExecutionContext.contextDestroyed(error?.message ?? 'Worker was closed');
     this.emit(Worker.Events.Close, this);
-    this.openScope.close(new Error('Worker closed'));
+    this.openScope.close(error ?? new TargetClosedError(this.closeReason()));
   }
 
   async evaluateExpression(progress: Progress, expression: string, isFunction: boolean | undefined, arg: any): Promise<any> {
-    return progress.race(js.evaluateExpression(await this._executionContextPromise, expression, { returnByValue: true, isFunction }, arg));
+    return progress.race(js.evaluateExpression(await this._executionContext(progress), expression, { returnByValue: true, isFunction }, arg));
   }
 
   async evaluateExpressionHandle(progress: Progress, expression: string, isFunction: boolean | undefined, arg: any): Promise<any> {
-    return progress.race(js.evaluateExpression(await this._executionContextPromise, expression, { returnByValue: false, isFunction }, arg));
+    return progress.race(js.evaluateExpression(await this._executionContext(progress), expression, { returnByValue: false, isFunction }, arg));
   }
 
-  async disconnect(progress: Progress, options: { reason?: string } = {}) {
-    if (!this._onDisconnect)
-      throw new Error('Cannot disconnect from this worker');
-    this._closeReason = options.reason;
-    await progress.race(this._onDisconnect());
+  private async _executionContext(progress: Progress): Promise<js.ExecutionContext> {
+    // The worker may close before its execution context is ready.
+    return await progress.race(this.openScope.race(this._executionContextPromise));
   }
 }
 
 export class PageBinding extends DisposableObject {
-  private static kController = '__playwright__binding__controller__';
   static kBindingName = '__playwright__binding__';
 
   static createInitScript(browserContext: BrowserContext): InitScript {
@@ -1070,7 +1143,7 @@ export class PageBinding extends DisposableObject {
       (() => {
         const module = {};
         ${rawBindingsControllerSource.source}
-        const property = '${PageBinding.kController}';
+        const property = '${kBindingsControllerProperty}';
         if (!globalThis[property])
           globalThis[property] = new (module.exports.BindingsController())(globalThis, '${PageBinding.kBindingName}');
       })();
@@ -1083,12 +1156,12 @@ export class PageBinding extends DisposableObject {
   readonly cleanupScript: string;
   forClient?: unknown;
 
-  constructor(parent: BrowserContext | Page, name: string, playwrightFunction: frames.FunctionWithSource) {
+  constructor(parent: BrowserContext | Page, name: string, playwrightFunction: frames.FunctionWithSource, noGlobal?: boolean) {
     super(parent);
     this.name = name;
     this.playwrightFunction = playwrightFunction;
-    this.initScript = new InitScript(parent, `globalThis['${PageBinding.kController}'].addBinding(${JSON.stringify(name)})`);
-    this.cleanupScript = `globalThis['${PageBinding.kController}'].removeBinding(${JSON.stringify(name)})`;
+    this.initScript = new InitScript(parent, `globalThis['${kBindingsControllerProperty}'].addBinding(${JSON.stringify(name)}, ${!!noGlobal})`);
+    this.cleanupScript = `globalThis['${kBindingsControllerProperty}'].removeBinding(${JSON.stringify(name)})`;
   }
 
   static async dispatch(page: Page, payload: string, context: dom.FrameExecutionContext) {
@@ -1100,11 +1173,11 @@ export class PageBinding extends DisposableObject {
         throw new Error(`Function "${name}" is not exposed`);
       if (!Array.isArray(serializedArgs))
         throw new Error(`serializedArgs is not an array. This can happen when Array.prototype.toJSON is defined incorrectly`);
-      const args = serializedArgs.map(a => parseEvaluationResultValue(a));
+      const args = serializedArgs.map(a => parseEvaluationResultValue(a, [], [], nodeBase64));
       const result = await binding.playwrightFunction({ frame: context.frame, page, context: page.browserContext }, ...args);
-      context.evaluateExpressionHandle(`arg => globalThis['${PageBinding.kController}'].deliverBindingResult(arg)`, { isFunction: true }, { name, seq, result }).catch(e => debugLogger.log('error', e));
+      context.evaluateExpressionHandle(`arg => globalThis['${kBindingsControllerProperty}'].deliverBindingResult(arg)`, { isFunction: true }, { name, seq, result }).catch(e => debugLogger.log('error', e));
     } catch (error) {
-      context.evaluateExpressionHandle(`arg => globalThis['${PageBinding.kController}'].deliverBindingResult(arg)`, { isFunction: true }, { name, seq, error }).catch(e => debugLogger.log('error', e));
+      context.evaluateExpressionHandle(`arg => globalThis['${kBindingsControllerProperty}'].deliverBindingResult(arg)`, { isFunction: true }, { name, seq, error }).catch(e => debugLogger.log('error', e));
     }
   }
 
@@ -1131,99 +1204,105 @@ export class InitScript extends DisposableObject {
   }
 }
 
-export async function ariaSnapshotForFrame(progress: Progress, frame: frames.Frame, options: { mode?: 'ai' | 'default', track?: string, doNotRenderActive?: boolean, info?: SelectorInfo, depth?: number, boxes?: boolean } = {}): Promise<{ full: string[], incremental?: string[] }> {
-  // Only await the topmost navigations, inner frames will be empty when racing.
+type AriaSnapshotOptions = { mode?: 'ai' | 'default', doNotRenderActive?: boolean, depth?: number, boxes?: boolean, strict?: boolean };
+
+export async function ariaSnapshotJSONForFrame(progress: Progress, frame: frames.Frame, selector: string | undefined, options: AriaSnapshotOptions = {}): Promise<AriaSnapshotJSON> {
+  return (await ariaSnapshotWithBaseURIForFrame(progress, frame, selector, options)).json;
+}
+
+export async function ariaSnapshotJSONForElement(progress: Progress, element: dom.ElementHandle, options: AriaSnapshotOptions) {
+  const ariaOptions = { ...options, mode: options.mode ?? 'default' };
+  const frameOffset = await frameOffsetForAriaSnapshot(progress, element._frame, options);
+  return await progress.race(element.evaluateInUtility(([injected, element, { options, frameOffset }]) => injected.ariaSnapshotJSON(element, options, frameOffset), { options: ariaOptions, frameOffset }));
+}
+
+async function frameOffsetForAriaSnapshot(progress: Progress, frame: frames.Frame, options: AriaSnapshotOptions): Promise<types.Point> {
+  if (!options.boxes || !frame.parentFrame())
+    return { x: 0, y: 0 };
+  try {
+    using frameElement = await frame.frameElement(progress) as dom.ElementHandle<Element>;
+    const box = await frameElement.boundingBox(progress);
+    if (!box)
+      return { x: 0, y: 0 };
+    const offset = await progress.race(frameElement.evaluateInUtility(([injected, iframe]) => injected.getIFrameContentOffset(iframe), {}));
+    if (offset === 'error:notconnected')
+      return { x: 0, y: 0 };
+    return { x: box.x + offset.left, y: box.y + offset.top };
+  } catch (e) {
+    debugLogger.log('error', e);
+    return { x: 0, y: 0 };
+  }
+}
+
+async function ariaSnapshotWithBaseURIForFrame(progress: Progress, frame: frames.Frame, selector: string | undefined, options: AriaSnapshotOptions, isChildSnapshot = false): Promise<{ json: AriaSnapshotJSON, baseURI: string }> {
+  const documentRootSelector = 'body,frameset,:root:not(html)';
   const snapshot = await frame.retryWithProgressAndTimeouts(progress, [1000, 2000, 4000, 8000], async (progress, continuePolling) => {
     try {
-      const context = await progress.race(frame.utilityContext());
-      const injectedScript = await progress.race(context.injectedScript());
-      const snapshotOrRetry = await progress.race(injectedScript.evaluate((injected, options) => {
-        if (options.info) {
-          const element = injected.querySelector(options.info.parsed, injected.document, options.info.strict);
-          if (!element)
-            return false;
-          return injected.incrementalAriaSnapshot(element, options);
-        }
-        const node = injected.document.body;
-        if (!node)
-          return true;
-        return injected.incrementalAriaSnapshot(node, options);
+      // Note: the resolved frame might differ from the original |frame|.
+      // See https://developer.mozilla.org/en-US/docs/Web/API/Document/body for body/frameset explanation.
+      // Non-strict, because pages with nested framesets have multiple "frameset" elements.
+      const target = { selector: selector || documentRootSelector, strict: options.strict ?? !!selector };
+      const resolvedFrames = await progress.race(frame.selectors.resolveFramesForSelector(target));
+      // Lazy frames may have no execution context until they start loading. Still wait for the frames that are loading.
+      if (isChildSnapshot && resolvedFrames.some(({ frame, info }) => !frame.url() && !frame.existingContext(info.world) && !frame.pendingDocument()))
+        return undefined;
+      const frameOffsets: Record<number, types.Point> = {};
+      for (const { frame: resolvedFrame } of resolvedFrames)
+        frameOffsets[resolvedFrame.seq] = await frameOffsetForAriaSnapshot(progress, resolvedFrame, options);
+      const resolved = await progress.race(frame.selectors.callOnSelector({ ...target, resolvedFrames }, ({ injected, elements }, { ariaOptions, frameOffsets }) => {
+        return injected.ariaSnapshotJSON(elements[0], ariaOptions, frameOffsets[injected.frameSeq]);
       }, {
-        mode: options.mode ?? 'default',
-        refPrefix: frame.seq ? 'f' + frame.seq : '',
-        refsAfter: frame._page.refsAfter,
-        track: options.track,
-        doNotRenderActive: options.doNotRenderActive,
-        info: options.info,
-        depth: options.depth,
-        boxes: options.boxes,
+        ariaOptions: { ...options, mode: options.mode ?? 'default', refsAfter: frame._page.refsAfter },
+        frameOffsets,
       }));
-      if (snapshotOrRetry === true)
+      if (!resolved) {
+        if (selector)
+          throw new NonRecoverableDOMError(`Selector "${selector}" does not match any element`);
+        // Retry only for the main frame "body" being absent, so that `page.ariaSnapshotJSON()` does not fail.
         return continuePolling;
-      if (snapshotOrRetry === false)
-        throw new NonRecoverableDOMError(`Selector "${stringifySelector(options.info!.parsed)}" does not match any element`);
-      frame._page.lastRef = Math.max(frame._page.lastRef, snapshotOrRetry.lastRef);
-      return snapshotOrRetry;
+      }
+      frame._page.lastRef = Math.max(frame._page.lastRef, resolved.result.lastRef);
+      return { ...resolved.result, resolvedFrame: resolved.frame };
     } catch (e) {
       if (frame.isNonRetriableError(e))
         throw e;
       return continuePolling;
     }
   });
+  if (!snapshot)
+    return { json: [], baseURI: '' };
 
   // Only fetch child snapshots for iframes that were actually rendered (not filtered by depth).
   const renderedIframeRefs = snapshot.iframeRefs.filter(ref => ref in snapshot.iframeDepths);
-  progress.setAllowConcurrentOrNestedRaces(true);
-  const childSnapshotPromises = renderedIframeRefs.map(ref => {
-    const iframeDepth = snapshot.iframeDepths[ref];
-    const childDepth = options.depth ? options.depth - iframeDepth - 1 : undefined;
-    return ariaSnapshotFrameRef(progress, frame, ref, { ...options, depth: childDepth });
+  const childSnapshotPromises = renderedIframeRefs.map(async ref => {
+    const childDepth = options.depth ? options.depth - snapshot.iframeDepths[ref] - 1 : undefined;
+    // Non-strict, because child frameset documents have multiple "frameset" elements.
+    const frameRootSelector = `aria-ref=${ref} >> internal:control=enter-frame >> ${documentRootSelector}`;
+    try {
+      return await ariaSnapshotWithBaseURIForFrame(progress, snapshot.resolvedFrame, frameRootSelector, { ...options, depth: childDepth, strict: false }, true);
+    } catch {
+      return undefined;
+    }
   });
   const childSnapshots = await Promise.all(childSnapshotPromises);
-  progress.setAllowConcurrentOrNestedRaces(false);
 
-  const full = [];
-  let incremental: string[] | undefined;
-
-  if (snapshot.incremental !== undefined) {
-    incremental = snapshot.incremental.split('\n');
-    for (let i = 0; i < renderedIframeRefs.length; i++) {
-      const childSnapshot = childSnapshots[i];
-      if (childSnapshot.incremental)
-        incremental.push(...childSnapshot.incremental);
-      else if (childSnapshot.full.length)
-        incremental.push('- <changed> iframe [ref=' + renderedIframeRefs[i] + ']:', ...childSnapshot.full.map(l => '  ' + l));
+  const mergeIframeChildren = (node: AriaNodeJSON | string) => {
+    if (typeof node === 'string')
+      return;
+    if (node.role === 'iframe' && typeof node.ref === 'string') {
+      const childSnapshot = childSnapshots[renderedIframeRefs.indexOf(node.ref)];
+      if (childSnapshot?.baseURI && options.mode === 'ai')
+        node.baseURI = childSnapshot.baseURI;
+      if (childSnapshot?.json.length) {
+        delete node.text;
+        node.children = childSnapshot.json;
+      }
+      return;
     }
-  }
-
-  for (const line of snapshot.full.split('\n')) {
-    const match = line.match(/^(\s*)- iframe (?:\[active\] )?\[ref=([^\]]*)\]/);
-    if (!match) {
-      full.push(line);
-      continue;
-    }
-
-    const leadingSpace = match[1];
-    const ref = match[2];
-    const childSnapshot = childSnapshots[renderedIframeRefs.indexOf(ref)] ?? { full: [] };
-    full.push(childSnapshot.full.length ? line + ':' : line);
-    full.push(...childSnapshot.full.map(l => leadingSpace + '  ' + l));
-  }
-
-  return { full, incremental };
-}
-
-async function ariaSnapshotFrameRef(progress: Progress, parentFrame: frames.Frame, frameRef: string, options: { mode?: 'ai' | 'default', track?: string, doNotRenderActive?: boolean, depth?: number }): Promise<{ full: string[], incremental?: string[] }> {
-  const frameSelector = `aria-ref=${frameRef} >> internal:control=enter-frame`;
-  const frameBodySelector = `${frameSelector} >> body`;
-  const child = await progress.race(parentFrame.selectors.resolveFrameForSelector(frameBodySelector, { strict: true }));
-  if (!child)
-    return { full: [] };
-  try {
-    return await ariaSnapshotForFrame(progress, child.frame, { ...options, info: undefined });
-  } catch {
-    return { full: [] };
-  }
+    (node.children || []).forEach(mergeIframeChildren);
+  };
+  snapshot.json.forEach(mergeIframeChildren);
+  return { json: snapshot.json, baseURI: snapshot.baseURI };
 }
 
 function ensureArrayLimit<T>(array: T[], limit: number): T[] {

@@ -17,6 +17,7 @@
 import { assert } from '@isomorphic/assert';
 import * as keyboardLayout from './usKeyboardLayout';
 import { NonRecoverableDOMError } from './dom';
+import { isProtocolError } from './protocolError';
 
 import type { Progress } from './progress';
 import type { Page } from './page';
@@ -42,6 +43,11 @@ export interface RawKeyboard {
   sendText(progress: Progress, text: string): Promise<void>;
 }
 
+function allowTargetClosed(e: Error) {
+  if (!isProtocolError(e) || e.type !== 'closed')
+    throw e;
+}
+
 export class Keyboard {
   private _pressedModifiers = new Set<types.KeyboardModifier>();
   private _pressedKeys = new Set<string>();
@@ -59,7 +65,7 @@ export class Keyboard {
   }
 
   async apiDown(progress: Progress, key: string) {
-    await progress.race(this._page.instrumentation.onBeforeInputAction(this._page, progress.metadata));
+    await this._page.instrumentation.onBeforeInputAction(progress, this._page);
     await this.down(progress, key);
   }
 
@@ -87,7 +93,7 @@ export class Keyboard {
   }
 
   async apiUp(progress: Progress, key: string) {
-    await progress.race(this._page.instrumentation.onBeforeInputAction(this._page, progress.metadata));
+    await this._page.instrumentation.onBeforeInputAction(progress, this._page);
     await this.up(progress, key);
   }
 
@@ -100,7 +106,7 @@ export class Keyboard {
   }
 
   async apiInsertText(progress: Progress, text: string) {
-    await progress.race(this._page.instrumentation.onBeforeInputAction(this._page, progress.metadata));
+    await this._page.instrumentation.onBeforeInputAction(progress, this._page);
     await this.insertText(progress, text);
   }
 
@@ -109,7 +115,7 @@ export class Keyboard {
   }
 
   async apiType(progress: Progress, text: string, options?: { delay?: number }) {
-    await progress.race(this._page.instrumentation.onBeforeInputAction(this._page, progress.metadata));
+    await this._page.instrumentation.onBeforeInputAction(progress, this._page);
     await this.type(progress, text, options);
   }
 
@@ -117,7 +123,7 @@ export class Keyboard {
     const delay = (options && options.delay) || undefined;
     for (const char of text) {
       if (usKeyboardLayout.has(char)) {
-        await this.press(progress, char, { delay });
+        await this._press(progress, char, { delay }, false /* allowCloseOnDown */);
       } else {
         if (delay)
           await progress.wait(delay);
@@ -127,11 +133,15 @@ export class Keyboard {
   }
 
   async apiPress(progress: Progress, key: string, options: { delay?: number } = {}) {
-    await progress.race(this._page.instrumentation.onBeforeInputAction(this._page, progress.metadata));
+    await this._page.instrumentation.onBeforeInputAction(progress, this._page);
     await this.press(progress, key, options);
   }
 
   async press(progress: Progress, key: string, options: { delay?: number } = {}) {
+    await this._press(progress, key, options, true /* allowCloseOnDown */);
+  }
+
+  private async _press(progress: Progress, key: string, options: { delay?: number }, allowCloseOnDown: boolean) {
     function split(keyString: string) {
       const keys = [];
       let building = '';
@@ -148,15 +158,21 @@ export class Keyboard {
     }
 
     const tokens = split(key);
+    for (const token of tokens) {
+      const keyString = resolveSmartModifierString(token);
+      if (!usKeyboardLayout.has(keyString))
+        throw new NonRecoverableDOMError(`Unknown key: "${keyString}"`);
+    }
     key = tokens[tokens.length - 1];
     for (let i = 0; i < tokens.length - 1; ++i)
       await this.down(progress, tokens[i]);
-    await this.down(progress, key);
+    const downPromise = this.down(progress, key);
+    await (allowCloseOnDown ? downPromise.catch(allowTargetClosed) : downPromise);
     if (options.delay)
       await progress.wait(options.delay);
-    await this.up(progress, key);
+    await this.up(progress, key).catch(allowTargetClosed);
     for (let i = tokens.length - 2; i >= 0; --i)
-      await this.up(progress, tokens[i]);
+      await this.up(progress, tokens[i]).catch(allowTargetClosed);
   }
 
   async ensureModifiers(progress: Progress, mm: types.SmartKeyboardModifier[]): Promise<types.KeyboardModifier[]> {
@@ -197,7 +213,19 @@ export interface RawMouse {
   down(progress: Progress, x: number, y: number, button: types.MouseButton, buttons: Set<types.MouseButton>, modifiers: Set<types.KeyboardModifier>, clickCount: number): Promise<void>;
   up(progress: Progress, x: number, y: number, button: types.MouseButton, buttons: Set<types.MouseButton>, modifiers: Set<types.KeyboardModifier>, clickCount: number): Promise<void>;
   wheel(progress: Progress, x: number, y: number, buttons: Set<types.MouseButton>, modifiers: Set<types.KeyboardModifier>, deltaX: number, deltaY: number): Promise<void>;
+  // Optional. When present, the whole click (move, down, up) is sent as one unit.
+  // When absent, Mouse.click() sends separate move, down and up calls.
+  click?(progress: Progress, x: number, y: number, options: RawClickOptions, buttons: Set<types.MouseButton>, modifiers: Set<types.KeyboardModifier>): Promise<void>;
 }
+
+export type RawClickOptions = {
+  fromX: number;
+  fromY: number;
+  steps: number;
+  delay: number;
+  button: types.MouseButton;
+  clickCount: number;
+};
 
 export class Mouse {
   private _keyboard: Keyboard;
@@ -230,8 +258,7 @@ export class Mouse {
   }
 
   async apiMove(progress: Progress, x: number, y: number, options: { steps?: number, forClick?: boolean } = {}) {
-    progress.metadata.point = { x, y };
-    await progress.race(this._page.instrumentation.onBeforeInputAction(this._page, progress.metadata));
+    await this._page.instrumentation.onBeforeInputAction(progress, this._page, { x, y });
     await this.move(progress, x, y, options);
   }
 
@@ -249,8 +276,7 @@ export class Mouse {
   }
 
   async apiDown(progress: Progress, options: { button?: types.MouseButton, clickCount?: number } = {}) {
-    progress.metadata.point = this._currentPoint();
-    await progress.race(this._page.instrumentation.onBeforeInputAction(this._page, progress.metadata));
+    await this._page.instrumentation.onBeforeInputAction(progress, this._page, this._currentPoint());
     await this.down(progress, options);
   }
 
@@ -262,8 +288,7 @@ export class Mouse {
   }
 
   async apiUp(progress: Progress, options: { button?: types.MouseButton, clickCount?: number } = {}) {
-    progress.metadata.point = this._currentPoint();
-    await progress.race(this._page.instrumentation.onBeforeInputAction(this._page, progress.metadata));
+    await this._page.instrumentation.onBeforeInputAction(progress, this._page, this._currentPoint());
     await this.up(progress, options);
   }
 
@@ -275,24 +300,33 @@ export class Mouse {
   }
 
   async apiClick(progress: Progress, x: number, y: number, options: { delay?: number, button?: types.MouseButton, clickCount?: number, steps?: number } = {}) {
-    progress.metadata.point = { x, y };
-    await progress.race(this._page.instrumentation.onBeforeInputAction(this._page, progress.metadata));
+    await this._page.instrumentation.onBeforeInputAction(progress, this._page, { x, y });
     await this.click(progress, x, y, options);
   }
 
   async click(progress: Progress, x: number, y: number, options: { delay?: number, button?: types.MouseButton, clickCount?: number, steps?: number } = {}) {
     const { delay = null, clickCount = 1, steps } = options;
+    if (this._raw.click) {
+      const fromX = this._x;
+      const fromY = this._y;
+      const button = options.button ?? 'left';
+      this._x = x;
+      this._y = y;
+      this._lastButton = 'none';
+      await this._raw.click(progress, x, y, { fromX, fromY, steps: steps ?? 1, delay: delay ?? 0, button, clickCount }, this._buttons, this._keyboard._modifiers());
+      return;
+    }
     if (delay) {
       await this.move(progress, x, y, { forClick: true, steps });
       for (let cc = 1; cc <= clickCount; ++cc) {
         await this.down(progress, { ...options, clickCount: cc });
         await progress.wait(delay);
-        await this.up(progress, { ...options, clickCount: cc });
+        const upPromise = this.up(progress, { ...options, clickCount: cc });
+        await (cc === clickCount ? upPromise.catch(allowTargetClosed) : upPromise);
         if (cc < clickCount)
           await progress.wait(delay);
       }
     } else {
-      progress.setAllowConcurrentOrNestedRaces(true);
       const promises = [];
       const movePromise = this.move(progress, x, y, { forClick: true, steps });
       if (steps !== undefined && steps > 1)
@@ -301,15 +335,15 @@ export class Mouse {
         promises.push(movePromise);
       for (let cc = 1; cc <= clickCount; ++cc) {
         promises.push(this.down(progress, { ...options, clickCount: cc }));
-        promises.push(this.up(progress, { ...options, clickCount: cc }));
+        const upPromise = this.up(progress, { ...options, clickCount: cc });
+        promises.push(cc === clickCount ? upPromise.catch(allowTargetClosed) : upPromise);
       }
       await Promise.all(promises);
-      progress.setAllowConcurrentOrNestedRaces(false);
     }
   }
 
   async apiWheel(progress: Progress, deltaX: number, deltaY: number) {
-    await progress.race(this._page.instrumentation.onBeforeInputAction(this._page, progress.metadata));
+    await this._page.instrumentation.onBeforeInputAction(progress, this._page);
     await this._raw.wheel(progress, this._x, this._y, this._buttons, this._keyboard._modifiers(), deltaX, deltaY);
   }
 }
@@ -346,8 +380,10 @@ function buildLayoutClosure(layout: keyboardLayout.KeyboardLayout): Map<string, 
       shiftedDescription = { ...description };
       shiftedDescription.key = definition.shiftKey;
       shiftedDescription.text = definition.shiftKey;
-      if (definition.shiftKeyCode)
+      if (definition.shiftKeyCode) {
         shiftedDescription.keyCode = definition.shiftKeyCode;
+        shiftedDescription.keyCodeWithoutLocation = definition.shiftKeyCode;
+      }
     }
 
     // Map from code: Digit3 -> { ... description, shifted }
@@ -390,7 +426,7 @@ export class Touchscreen {
   async apiTap(progress: Progress, x: number, y: number) {
     if (!this._page.browserContext._options.hasTouch)
       throw new Error('hasTouch must be enabled on the browser context before using the touchscreen.');
-    await progress.race(this._page.instrumentation.onBeforeInputAction(this._page, progress.metadata));
+    await this._page.instrumentation.onBeforeInputAction(progress, this._page, { x, y });
     await this.tap(progress, x, y);
   }
 

@@ -21,6 +21,7 @@ import fs from 'fs';
 import net from 'net';
 import os from 'os';
 import path from 'path';
+import { processExit } from '../../bootstrap';
 import { libPath } from '../../package';
 import { compareSemver, SocketConnection } from '../utils/socketConnection';
 import { resolveSessionName } from './registry';
@@ -53,18 +54,19 @@ export class Session {
     return await SocketConnectionClient.sendAndClose(socket, 'run', { args, cwd: process.cwd(), raw: options?.raw, json: options?.json });
   }
 
-  async stop(): Promise<{ wasOpen: boolean }> {
+  async stop(options: { closeTabs?: boolean } = {}): Promise<{ wasOpen: boolean }> {
     if (!await this.canConnect())
       return { wasOpen: false };
-    await this._stopDaemon();
+    await this._stopDaemon(options);
     return { wasOpen: true };
   }
 
   async deleteData(): Promise<{ existed: boolean, deletedUserDataDir: boolean }> {
     await this.stop();
 
+    const browserToken = this.config.browser.launchOptions.channel ?? this.config.browser.browserName;
     const dataDirs = await fs.promises.readdir(this._sessionFile.daemonDir).catch(() => []);
-    const matchingEntries = dataDirs.filter(file => file === `${this.name}.session` || file.startsWith(`ud-${this.name}-`));
+    const matchingEntries = dataDirs.filter(file => file === `${this.name}.session` || file === `ud-${this.name}-${browserToken}`);
     if (matchingEntries.length === 0)
       return { existed: false, deletedUserDataDir: false };
 
@@ -126,8 +128,10 @@ export class Session {
     ];
     if (cliArgs.headed)
       args.push('--headed');
-    if (cliArgs.extension)
-      args.push('--extension');
+    if (cliArgs.mobile)
+      args.push('--mobile');
+    if (cliArgs.device)
+      args.push(`--device=${cliArgs.device}`);
     if (cliArgs.browser)
       args.push(`--browser=${cliArgs.browser}`);
     if (cliArgs.persistent)
@@ -136,17 +140,26 @@ export class Session {
       args.push(`--profile=${cliArgs.profile}`);
     if (cliArgs.config)
       args.push(`--config=${cliArgs.config}`);
+    if (cliArgs['idle-timeout'] !== undefined)
+      args.push(`--idle-timeout=${cliArgs['idle-timeout']}`);
+    if (cliArgs.extension)
+      args.push('--extension');
+    if (cliArgs['profile-dir-name'])
+      args.push(`--profile-dir-name=${cliArgs['profile-dir-name']}`);
+    if (cliArgs['tab-group'] === false)
+      args.push('--no-tab-group');
+    if (cliArgs['session-color'])
+      args.push(`--session-color=${cliArgs['session-color']}`);
     if (cliArgs.cdp)
       args.push(`--cdp=${cliArgs.cdp}`);
-    if (cliArgs.endpoint)
+    else if (cliArgs.endpoint)
       args.push(`--endpoint=${cliArgs.endpoint}`);
-    else if (mode === 'attach' && process.env.PLAYWRIGHT_CLI_SESSION)
-      args.push(`--endpoint=${process.env.PLAYWRIGHT_CLI_SESSION}`);
 
     const child = spawn(process.execPath, args, {
       detached: true,
       stdio: ['ignore', 'pipe', err],
       cwd: process.cwd(), // Will be used as root.
+      windowsHide: true,
     });
 
     let signalled = false;
@@ -160,7 +173,8 @@ export class Session {
     const onSignal = () => {
       signalled = true;
       child.unref();
-      process.exit(0);
+      // eslint-disable-next-line no-restricted-syntax
+      processExit(0);
     };
     process.on('SIGINT', onSignal);
     process.on('SIGTERM', onSignal);
@@ -173,25 +187,18 @@ export class Session {
     await new Promise<void>((resolve, reject) => {
       child.stdout!.on('data', data => {
         outLog += data.toString();
-        if (!outLog.includes('<EOF>'))
-          return;
-        const errorMatch = outLog.match(/### Error\n([\s\S]*)<EOF>/);
-        const error = errorMatch ? errorMatch[1].trim() : undefined;
-        if (error) {
-          const errLogContent = fs.readFileSync(errLog, 'utf-8');
-          rejectWithPid(reject, error + (errLogContent ? '\n' + errLogContent : ''));
-        }
-
-        const successMatch = outLog.match(/### Success\nDaemon listening on (.*)\n(?:Took back (\d+) tab.*\n)?<EOF>/);
+        const successMatch = outLog.match(/^(?:Took back (\d+) tab.*\n)?Daemon listening on /m);
         if (successMatch) {
-          tookBack = Number(successMatch[2] ?? 0);
+          tookBack = Number(successMatch[1] ?? 0);
           resolve();
         }
       });
       child.on('close', code => {
         if (!signalled) {
           const errLogContent = fs.readFileSync(errLog, 'utf-8');
-          rejectWithPid(reject, `Daemon process exited with code ${code}` + (errLogContent ? '\n' + errLogContent : ''));
+          // rechrome: why it failed comes first. rech shows that line, and reads in it what to do about it.
+          const error = outLog.match(/^### Error\n([\s\S]*)/m)?.[1].trim();
+          rejectWithPid(reject, (error || `Daemon process exited with code ${code}` + (outLog ? '\n' + outLog : '')) + (errLogContent ? '\n' + errLogContent : ''));
         }
       });
     });
@@ -204,13 +211,13 @@ export class Session {
     return { pid: child.pid, sessionName, endpoint: cliArgs.endpoint as string | undefined, tookBack };
   }
 
-  private async _stopDaemon(): Promise<void> {
+  private async _stopDaemon(options: { closeTabs?: boolean }): Promise<void> {
     const { socket } = await this._connect();
     if (!socket)
       return;
 
     let error: Error | undefined;
-    await SocketConnectionClient.sendAndClose(socket, 'stop', {}).catch(e => error = e);
+    await SocketConnectionClient.sendAndClose(socket, 'stop', options).catch(e => error = e);
     if (error && !error?.message?.includes('Session closed'))
       throw error;
   }

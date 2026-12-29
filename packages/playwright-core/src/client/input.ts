@@ -15,9 +15,12 @@
  * limitations under the License.
  */
 
+import { apiCall } from './channelOwner';
+import { kNoTimeout } from './timeoutSettings';
+import type { ApiCallOptions } from './channelOwner';
 import type { Page } from './page';
 import type * as api from '../../types/types';
-import type * as channels from '@protocol/channels';
+import type * as channels from './channels';
 
 export class Keyboard implements api.Keyboard {
   private _page: Page;
@@ -27,23 +30,23 @@ export class Keyboard implements api.Keyboard {
   }
 
   async down(key: string) {
-    await this._page._channel.keyboardDown({ key });
+    await this._page._channel.keyboardDown({ key }, kNoTimeout);
   }
 
   async up(key: string) {
-    await this._page._channel.keyboardUp({ key });
+    await this._page._channel.keyboardUp({ key }, kNoTimeout);
   }
 
   async insertText(text: string) {
-    await this._page._channel.keyboardInsertText({ text });
+    await this._page._channel.keyboardInsertText({ text }, kNoTimeout);
   }
 
   async type(text: string, options: channels.PageKeyboardTypeOptions = {}) {
-    await this._page._channel.keyboardType({ text, ...options });
+    await this._page._channel.keyboardType({ text, ...options }, kNoTimeout);
   }
 
   async press(key: string, options: channels.PageKeyboardPressOptions = {}) {
-    await this._page._channel.keyboardPress({ key, ...options });
+    await this._page._channel.keyboardPress({ key, ...options }, kNoTimeout);
   }
 }
 
@@ -54,30 +57,33 @@ export class Mouse implements api.Mouse {
     this._page = page;
   }
 
+  async _wrapApiCall<R>(func: () => Promise<R>, options?: ApiCallOptions): Promise<R> {
+    return await this._page._wrapApiCall(func, options);
+  }
+
   async move(x: number, y: number, options: { steps?: number } = {}) {
-    await this._page._channel.mouseMove({ x, y, ...options });
+    await this._page._channel.mouseMove({ x, y, ...options }, kNoTimeout);
   }
 
   async down(options: channels.PageMouseDownOptions = {}) {
-    await this._page._channel.mouseDown({ ...options });
+    await this._page._channel.mouseDown({ ...options }, kNoTimeout);
   }
 
   async up(options: channels.PageMouseUpOptions = {}) {
-    await this._page._channel.mouseUp(options);
+    await this._page._channel.mouseUp(options, kNoTimeout);
   }
 
   async click(x: number, y: number, options: channels.PageMouseClickOptions = {}) {
-    await this._page._channel.mouseClick({ x, y, ...options });
+    await this._page._channel.mouseClick({ x, y, ...options }, kNoTimeout);
   }
 
+  @apiCall({ title: 'Double click' })
   async dblclick(x: number, y: number, options: Omit<channels.PageMouseClickOptions, 'clickCount'> = {}) {
-    await this._page._wrapApiCall(async () => {
-      await this.click(x, y, { ...options, clickCount: 2 });
-    }, { title: 'Double click' });
+    await this.click(x, y, { ...options, clickCount: 2 });
   }
 
   async wheel(deltaX: number, deltaY: number) {
-    await this._page._channel.mouseWheel({ deltaX, deltaY });
+    await this._page._channel.mouseWheel({ deltaX, deltaY }, kNoTimeout);
   }
 }
 
@@ -89,6 +95,6 @@ export class Touchscreen implements api.Touchscreen {
   }
 
   async tap(x: number, y: number) {
-    await this._page._channel.touchscreenTap({ x, y });
+    await this._page._channel.touchscreenTap({ x, y }, kNoTimeout);
   }
 }

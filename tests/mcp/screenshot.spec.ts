@@ -96,7 +96,7 @@ test('--output-dir should work', async ({ startClient, server }, testInfo) => {
   expect(files[0]).toMatch(/^page-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.png$/);
 });
 
-for (const type of ['png', 'jpeg']) {
+for (const type of ['png', 'jpeg', 'webp']) {
   test(`browser_take_screenshot (type: ${type})`, async ({ startClient, server }, testInfo) => {
     const outputDir = testInfo.outputPath('output');
     const { client } = await startClient({
@@ -246,6 +246,31 @@ test('browser_take_screenshot (filename: "output.png")', async ({ client, server
   expect(files[0]).toMatch(/^output\.png$/);
 });
 
+test('browser_take_screenshot (filename: "sub/dir/output.png")', async ({ client, server }, testInfo) => {
+  expect(await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  })).toHaveResponse({
+    code: expect.stringContaining(`page.goto('http://localhost`),
+  });
+
+  expect(await client.callTool({
+    name: 'browser_take_screenshot',
+    arguments: {
+      filename: 'sub/dir/output.png',
+    },
+  })).toEqual({
+    content: [
+      {
+        text: expect.stringContaining(`output.png`),
+        type: 'text',
+      },
+    ],
+  });
+
+  expect(fs.existsSync(testInfo.outputPath('sub', 'dir', 'output.png'))).toBeTruthy();
+});
+
 test('browser_take_screenshot (imageResponses=omit)', async ({ startClient, server }, testInfo) => {
   const outputDir = testInfo.outputPath('output');
   const { client } = await startClient({
@@ -272,6 +297,44 @@ test('browser_take_screenshot (imageResponses=omit)', async ({ startClient, serv
     content: [
       {
         text: expect.stringContaining(`await page.screenshot`),
+        type: 'text',
+      },
+    ],
+  });
+});
+
+test('browser_take_screenshot (imageResponses=only)', async ({ startClient, server }, testInfo) => {
+  const outputDir = testInfo.outputPath('output');
+  const { client } = await startClient({
+    args: ['--image-responses=only'],
+    config: { outputDir },
+  });
+
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  });
+
+  expect(await client.callTool({
+    name: 'browser_take_screenshot',
+  })).toEqual({
+    content: [
+      {
+        data: expect.any(String),
+        mimeType: 'image/png',
+        type: 'image',
+      },
+    ],
+  });
+  expect(fs.readdirSync(outputDir).filter(f => f.endsWith('.png'))).toHaveLength(1);
+
+  expect(await client.callTool({
+    name: 'browser_take_screenshot',
+    arguments: { filename: 'screenshot.png' },
+  })).toEqual({
+    content: [
+      {
+        text: expect.stringContaining('[Screenshot of viewport](./screenshot.png)'),
         type: 'text',
       },
     ],
@@ -307,7 +370,7 @@ test('browser_take_screenshot (fullPage: true)', async ({ startClient, server },
   });
 });
 
-test('browser_take_screenshot size cap', async ({ startClient, server, mcpBrowser }, testInfo) => {
+test('browser_take_screenshot preserves image dimensions', async ({ startClient, server, mcpBrowser }, testInfo) => {
   test.skip(!['chrome', 'msedge', 'chromium'].includes(mcpBrowser ?? ''), 'Non-chrome has unusual full page size');
 
   const { client } = await startClient({
@@ -315,8 +378,8 @@ test('browser_take_screenshot size cap', async ({ startClient, server, mcpBrowse
   });
 
   const expectations = [
-    { title: '2000x500', pageWidth: 2000, pageHeight: 500, expectedWidth: 1568, expectedHeight: 720 * 1568 / 2000 | 0 },
-    { title: '2000x2000', pageWidth: 2000, pageHeight: 2000, expectedWidth: 1098, expectedHeight: 1098 },
+    { title: '2000x500', pageWidth: 2000, pageHeight: 500, expectedWidth: 2000, expectedHeight: 720 },
+    { title: '2000x2000', pageWidth: 2000, pageHeight: 2000, expectedWidth: 2000, expectedHeight: 2000 },
     { title: '1280x800', pageWidth: 1280, pageHeight: 800, expectedWidth: 1280, expectedHeight: 800 },
   ];
 
@@ -342,6 +405,59 @@ test('browser_take_screenshot size cap', async ({ startClient, server, mcpBrowse
       expect(jpeg.height).toBe(expectation.expectedHeight);
     });
   }
+});
+
+test('browser_take_screenshot (scale: device)', async ({ startClient, server }, testInfo) => {
+  const { client } = await startClient({
+    config: {
+      outputDir: testInfo.outputPath('output'),
+      browser: {
+        contextOptions: {
+          viewport: { width: 400, height: 300 },
+          deviceScaleFactor: 2,
+        },
+      },
+    },
+  });
+  await client.callTool({ name: 'browser_navigate', arguments: { url: server.HELLO_WORLD } });
+
+  const cssResult = await client.callTool({
+    name: 'browser_take_screenshot',
+    arguments: { scale: 'css' },
+  });
+  const css = PNG.sync.read(Buffer.from(cssResult.content?.[1]?.data, 'base64'));
+  expect(css.width).toBe(400);
+  expect(css.height).toBe(300);
+
+  const deviceResult = await client.callTool({
+    name: 'browser_take_screenshot',
+    arguments: { scale: 'device' },
+  });
+  expect(deviceResult).toHaveResponse({
+    code: expect.stringContaining(`scale: 'device'`),
+  });
+  const device = PNG.sync.read(Buffer.from(deviceResult.content?.[1]?.data, 'base64'));
+  expect(device.width).toBe(800);
+  expect(device.height).toBe(600);
+});
+
+test('browser_take_screenshot (omitBackground: true)', async ({ client, server, mcpBrowser }, testInfo) => {
+  test.skip(mcpBrowser === 'firefox', 'Transparent screenshots are not supported in Firefox');
+
+  server.setContent('/', `<div style="width: 100px; height: 100px; background: red"></div>`, 'text/html');
+  await client.callTool({ name: 'browser_navigate', arguments: { url: server.PREFIX } });
+
+  expect(await client.callTool({
+    name: 'browser_take_screenshot',
+    arguments: { omitBackground: true, filename: 'transparent.png' },
+  })).toHaveResponse({
+    code: expect.stringContaining(`omitBackground: true`),
+  });
+
+  const png = PNG.sync.read(await fs.promises.readFile(testInfo.outputPath('transparent.png')));
+  const pixel = (x: number, y: number) => [...png.data.subarray((y * png.width + x) * 4, (y * png.width + x) * 4 + 4)];
+  expect(pixel(50, 50)).toEqual([255, 0, 0, 255]);
+  expect(pixel(png.width - 1, png.height - 1)).toEqual([0, 0, 0, 0]);
 });
 
 test('browser_take_screenshot (fullPage with element should error)', async ({ startClient, server }, testInfo) => {

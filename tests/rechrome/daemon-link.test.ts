@@ -319,7 +319,11 @@ test('with a link, the extension has a page that keeps its priority, and only on
   let isRefused = true;
   const offscreen = {
     hasDocument: async () => !!pages.length,
-    createDocument: async ({ url }: { url: string }) => { if (isRefused) throw new Error('Not now'); pages.push(url); },
+    createDocument: async ({ url }: { url: string }) => {
+      if (isRefused)
+        throw new Error('Not now');
+      pages.push(url);
+    },
   };
   (globalThis as any).chrome.offscreen = offscreen;
   const links = await startLinks(async () => ({}));

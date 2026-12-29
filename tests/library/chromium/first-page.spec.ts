@@ -8,7 +8,7 @@ import { wsServer as WebSocketServer, ws as WebSocket } from 'playwright-core/li
 import { contextTest as test, expect } from '../../config/browserTest';
 import type { AddressInfo } from 'net';
 
-for (const [when, answersAfter] of [['before', 0], ['after', 500]]) {
+for (const [when, answersAfter] of [['before', 0], ['after', 500]] as const) {
   test(`should know the first page of a popup that Chrome never tells of, ${when} it has loaded`, async ({ browserType, launchOptions, server }) => {
     const port = 10125 + test.info().parallelIndex * 4;
     const host = await browserType.launch({ ...launchOptions, args: ['--remote-debugging-port=' + port] });

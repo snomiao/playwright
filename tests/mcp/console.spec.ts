@@ -18,16 +18,17 @@ import fs from 'fs';
 import path from 'path';
 import { test, expect, parseResponse, consoleEntries } from './fixtures';
 
-test('browser_console_messages', async ({ client, server }) => {
+test('browser_console_messages', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-mcp/issues/1839' } }, async ({ client, server }) => {
   server.setContent('/', `
     <!DOCTYPE html>
     <html>
       <script>
         console.log("Hello, world!");
-        console.error("Error");
       </script>
+      <script src="/ext.js"></script>
     </html>
   `, 'text/html');
+  server.setContent('/ext.js', '\nconsole.error("Error");', 'application/javascript');
 
   await client.callTool({
     name: 'browser_navigate',
@@ -43,10 +44,10 @@ test('browser_console_messages', async ({ client, server }) => {
     result: expect.stringContaining('Total messages: 2 (Errors: 1, Warnings: 0)'),
   });
   expect(resource).toHaveResponse({
-    result: expect.stringContaining(`[LOG] Hello, world! @ ${server.PREFIX}/:4`),
+    result: expect.stringContaining(`[LOG] Hello, world! @ ${server.PREFIX}/:5`),
   });
   expect(resource).toHaveResponse({
-    result: expect.stringContaining(`[ERROR] Error @ ${server.PREFIX}/:5`),
+    result: expect.stringContaining(`[ERROR] Error @ ${server.PREFIX}/ext.js:2`),
   });
 });
 
@@ -76,6 +77,46 @@ test('browser_console_messages (page error)', async ({ client, server }) => {
   expect(resource).toHaveResponse({
     result: expect.stringContaining(server.PREFIX),
   });
+});
+
+test('browser_console_messages counts match messages arriving during collection', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-mcp/issues/1926' } }, async ({ client, server }) => {
+  server.setContent('/', `<script>
+    console.log('initial log');
+    console.warn('initial warning');
+    console.error('initial error');
+    throw new Error('page error');
+  </script>`, 'text/html');
+  await client.callTool({ name: 'browser_navigate', arguments: { url: server.PREFIX } });
+  const setup = await client.callTool({
+    name: 'browser_run_code_unsafe',
+    arguments: {
+      code: `async (page) => {
+        const consoleMessages = page.consoleMessages.bind(page);
+        page.consoleMessages = async options => {
+          const messages = await consoleMessages(options);
+          await page.evaluate(() => {
+            console.log('arriving log');
+            console.warn('arriving warning');
+            console.error('arriving error');
+          });
+          return messages;
+        };
+      }`,
+    },
+  });
+  expect(setup.isError).toBeFalsy();
+
+  const response = parseResponse(await client.callTool({
+    name: 'browser_console_messages',
+    arguments: { level: 'debug' },
+  }));
+  const result = response.result!;
+  const errors = (result.match(/^\[ERROR\]/gm) || []).length + (result.match(/^Error: page error/gm) || []).length;
+  const warnings = (result.match(/^\[WARNING\]/gm) || []).length;
+  const total = (result.match(/^\[(LOG|WARNING|ERROR)\]/gm) || []).length + (result.match(/^Error: page error/gm) || []).length;
+  expect(total).toBeGreaterThan(0);
+  expect(result).toContain(`Total messages: ${total} (Errors: ${errors}, Warnings: ${warnings})`);
+  expect(result).not.toContain('Returning');
 });
 
 test('recent console messages', async ({ client, server }, testInfo) => {
@@ -428,6 +469,7 @@ test('browser_console_messages all option', async ({ client, server }) => {
     name: 'browser_console_messages',
     arguments: { all: true },
   }));
+  expect(allResponse.result).toContain('Total messages: 2 (Errors: 0, Warnings: 0)');
   expect(allResponse.result).toContain('page1 message');
   expect(allResponse.result).toContain('page2 message');
 });
@@ -449,6 +491,35 @@ test('browser_console_messages all option for page errors', async ({ client, ser
   }));
   expect(allResponse.result).toContain('page1 error');
   expect(allResponse.result).toContain('page2 error');
+});
+
+test('browser_console_messages all option for listener errors', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-mcp/issues/1921' } }, async ({ client, server }) => {
+  server.setContent('/page1', `<html><script>throw new Error('page1 error');</script></html>`, 'text/html');
+  server.setContent('/page2', `<html><script>throw new Error('page2 error');</script></html>`, 'text/html');
+  await client.callTool({
+    name: 'browser_run_code_unsafe',
+    arguments: {
+      code: `(page) => {
+        page.on('pageerror', error => { throw new Error('Listener: ' + error.message); });
+      }`,
+    },
+  });
+
+  await client.callTool({ name: 'browser_navigate', arguments: { url: server.PREFIX + '/page1' } });
+  await client.callTool({ name: 'browser_navigate', arguments: { url: server.PREFIX + '/page2' } });
+
+  const defaultResponse = parseResponse(await client.callTool({ name: 'browser_console_messages' }));
+  expect(defaultResponse.result).toContain('Total messages: 2 (Errors: 2, Warnings: 0)');
+  expect(defaultResponse.result).toContain('Listener: page2 error');
+  expect(defaultResponse.result).not.toContain('page1 error');
+
+  const allResponse = parseResponse(await client.callTool({
+    name: 'browser_console_messages',
+    arguments: { all: true },
+  }));
+  expect(allResponse.result).toContain('Total messages: 4 (Errors: 4, Warnings: 0)');
+  expect(allResponse.result).toContain('Listener: page1 error');
+  expect(allResponse.result).toContain('Listener: page2 error');
 });
 
 test('console log is updated without taking snapshots', async ({ startClient, server }, testInfo) => {
@@ -491,4 +562,56 @@ test('console log is updated without taking snapshots', async ({ startClient, se
   expect(logContent).toContain('Evaluated message 1');
   expect(logContent).toContain('Evaluated message 2');
   expect(logContent).toContain('Evaluated message 3');
+});
+
+test('browser_console_messages includes service worker messages', async ({ client, server, mcpBrowser }) => {
+  test.skip(!['chromium', 'chrome', 'msedge'].includes(mcpBrowser!), 'Service worker console messages are reported in Chromium only');
+
+  const prefix = server.PREFIX + '/serviceworkers/logging';
+  await client.callTool({ name: 'browser_navigate', arguments: { url: prefix + '/sw.html' } });
+  await client.callTool({ name: 'browser_evaluate', arguments: { function: '() => fetchData()' } });
+
+  expect(await client.callTool({
+    name: 'browser_console_messages',
+  })).toHaveResponse({
+    result: `Total messages: 3 (Errors: 0, Warnings: 0)
+
+[LOG] page loaded @ ${prefix}/sw.html:2
+[LOG] service worker installed @ ${prefix}/sw.js:2
+[LOG] service worker fetch data.json @ ${prefix}/sw.js:13`,
+  });
+});
+
+test('browser_console_messages all option for service worker messages', async ({ client, server, mcpBrowser }) => {
+  test.skip(!['chromium', 'chrome', 'msedge'].includes(mcpBrowser!), 'Service worker console messages are reported in Chromium only');
+
+  const prefix = server.PREFIX + '/serviceworkers/logging';
+  await client.callTool({ name: 'browser_navigate', arguments: { url: prefix + '/sw.html' } });
+  await client.callTool({ name: 'browser_evaluate', arguments: { function: '() => fetchData()' } });
+  await client.callTool({ name: 'browser_navigate', arguments: { url: prefix + '/sw.html' } });
+  await client.callTool({ name: 'browser_evaluate', arguments: { function: '() => fetchData()' } });
+
+  expect(await client.callTool({
+    name: 'browser_console_messages',
+  })).toHaveResponse({
+    result: `Total messages: 3 (Errors: 0, Warnings: 0)
+
+[LOG] service worker navigate @ ${prefix}/sw.js:10
+[LOG] page loaded @ ${prefix}/sw.html:2
+[LOG] service worker fetch data.json @ ${prefix}/sw.js:13`,
+  });
+
+  expect(await client.callTool({
+    name: 'browser_console_messages',
+    arguments: { all: true },
+  })).toHaveResponse({
+    result: `Total messages: 6 (Errors: 0, Warnings: 0)
+
+[LOG] page loaded @ ${prefix}/sw.html:2
+[LOG] service worker installed @ ${prefix}/sw.js:2
+[LOG] service worker fetch data.json @ ${prefix}/sw.js:13
+[LOG] service worker navigate @ ${prefix}/sw.js:10
+[LOG] page loaded @ ${prefix}/sw.html:2
+[LOG] service worker fetch data.json @ ${prefix}/sw.js:13`,
+  });
 });

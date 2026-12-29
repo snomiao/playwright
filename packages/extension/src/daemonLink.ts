@@ -227,7 +227,7 @@ export class DaemonLinks {
   }
 
   private async _reloadedFor(): Promise<string | undefined> {
-    return (await chrome.storage.local.get(RELOAD_KEY))[RELOAD_KEY];
+    return (await chrome.storage.local.get<{ [RELOAD_KEY]?: string }>(RELOAD_KEY))[RELOAD_KEY];
   }
 
   // Until `until`, the sessions have their commands wait for it.

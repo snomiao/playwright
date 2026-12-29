@@ -41,7 +41,7 @@ test('should work with connectOptions', async ({ runInlineTest }) => {
     `,
     'global-setup.ts': `
       import { chromium } from '@playwright/test';
-      module.exports = async () => {
+      export default async () => {
         process.env.DEBUG = 'pw:browser';
         process.env.PWTEST_SERVER_WS_HEADERS =
           'x-playwright-debug-log: a-debug-log-string\\r\\n' +
@@ -145,7 +145,7 @@ test('should print debug log when failed to connect', async ({ runInlineTest }) 
       import { chromium } from '@playwright/test';
       import ws from 'ws';
       import http from 'http';
-      module.exports = async () => {
+      export default async () => {
         const server = http.createServer(() => {});
         server.on('upgrade', async (request, socket, head) => {
           socket.write('HTTP/1.1 401 Unauthorized\\r\\nx-playwright-debug-log: b-debug-log-string\\r\\n\\r\\nUnauthorized body');
@@ -189,7 +189,7 @@ test('should record trace', async ({ runInlineTest }) => {
     `,
     'global-setup.ts': `
       import { chromium } from '@playwright/test';
-      module.exports = async () => {
+      export default async () => {
         const server = await chromium.launchServer();
         process.env.CONNECT_WS_ENDPOINT = server.wsEndpoint();
         process.env.DEBUG = 'pw:channel';
@@ -210,9 +210,9 @@ test('should record trace', async ({ runInlineTest }) => {
   expect(result.passed).toBe(1);
   expect(result.failed).toBe(1);
 
-  // A single tracing artifact should be created. We see it in the logs twice:
+  // One tracing artifact should be created for each tracing stream. We see each in the logs twice:
   // as a regular message and wrapped inside a jsonPipe.
-  expect(countTimes(result.output, `"type":"Artifact","initializer"`)).toBe(2);
+  expect(countTimes(result.output, `"type":"Artifact","initializer"`)).toBe(4);
 
   expect(fs.existsSync(test.info().outputPath('test-results', 'a-pass', 'trace.zip'))).toBe(false);
 

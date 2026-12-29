@@ -22,6 +22,7 @@ The recommended approach is to use `setFixedTime` to set the time to a specific 
 :::note
 [`property: Page.clock`] overrides native global classes and functions related to time allowing them to be manually controlled:
   - `Date`
+  - `Temporal.Now`
   - `setTimeout`
   - `clearTimeout`
   - `setInterval`
@@ -271,7 +272,7 @@ await page.get_by_role("button").click()
 await page.clock.fast_forward("05:00")
 
 # Check that the user was logged out automatically.
-await expect(page.getByText("You have been logged out due to inactivity.")).toBeVisible()
+await expect(page.get_by_text("You have been logged out due to inactivity.")).to_be_visible()
 ```
 
 ```python sync

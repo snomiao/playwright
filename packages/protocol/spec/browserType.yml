@@ -43,22 +43,21 @@ BrowserType:
     connectOverCDP:
       title: Connect over CDP
       parameters:
-        endpointURL: string
+        endpointURL: string?
         headers:
           type: array?
           items: NameValue
         slowMo: float?
-        timeout: float
         isLocal: boolean?
         noDefaults: boolean?
+        isWebView: boolean?
+        maxPageAttachTime: float?
+        artifactsDir: string?
+        transport: binary?
+        selectorEngines:
+          type: array?
+          items: SelectorEngine
+        testIdAttributeName: string?
       returns:
         browser: Browser
         defaultContext: BrowserContext?
-
-    connectToWorker:
-      title: Connect to worker
-      parameters:
-        endpoint: string
-        timeout: float
-      returns:
-        worker: Worker

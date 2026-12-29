@@ -26,6 +26,17 @@ ShowActionsOptions:
       - bottom
       - bottom-right
     fontSize: int?
+    cursor:
+      type: enum?
+      literals:
+      - none
+      - pointer
+    style:
+      type: object?
+      properties:
+        point: string?
+        highlight: string?
+        title: string?
 
 CommonScreenshotOptions:
   type: mixin
@@ -71,7 +82,6 @@ LaunchOptions:
     handleSIGINT: boolean?
     handleSIGTERM: boolean?
     handleSIGHUP: boolean?
-    timeout: float
     env:
       type: array?
       items: NameValue
@@ -88,7 +98,20 @@ LaunchOptions:
     artifactsDir: string?
     chromiumSandbox: boolean?
     firefoxUserPrefs: json?
+    webkitSettings: json?
     cdpPort: int?
+
+HttpCredentials:
+  type: object
+  properties:
+    username: string
+    password: string
+    origin: string?
+    send:
+      type: enum?
+      literals:
+      - always
+      - unauthorized
 
 ContextOptions:
   type: mixin
@@ -134,16 +157,8 @@ ContextOptions:
       items: NameValue
     offline: boolean?
     httpCredentials:
-      type: object?
-      properties:
-        username: string
-        password: string
-        origin: string?
-        send:
-          type: enum?
-          literals:
-          - always
-          - unauthorized
+      type: array?
+      items: HttpCredentials
     deviceScaleFactor: float?
     isMobile: boolean?
     hasTouch: boolean?
@@ -188,11 +203,13 @@ ContextOptions:
           properties:
             width: int
             height: int
+        fps: int?
         showActions:
           type: object?
           properties:
             $mixin: ShowActionsOptions
     strictSelectors: boolean?
+    locateOnlyVisible: boolean?
     serviceWorkers:
       type: enum?
       literals:
@@ -209,7 +226,7 @@ ConsoleMessage:
     type: string
     text: string
     args:
-      type: array
+      type: array?
       items: JSHandle
     location:
       type: object

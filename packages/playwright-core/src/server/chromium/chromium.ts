@@ -21,7 +21,7 @@ import path from 'path';
 
 import { ManualPromise } from '@isomorphic/manualPromise';
 import { wrapInASCIIBox } from '@utils/ascii';
-import { isChromiumChannelName, defaultUserDataDirForChannel } from '@utils/chromiumChannels';
+import { defaultUserDataDirForChannel } from '@utils/chromiumChannels';
 import { RecentLogsCollector } from '@utils/debugLogger';
 import { removeFolders } from '@utils/fileUtils';
 import { gracefullyCloseSet } from '@utils/processLauncher';
@@ -31,18 +31,16 @@ import { fetchData } from '../utils';
 import { getUserAgent } from '../userAgent';
 import { chromiumSwitches } from './chromiumSwitches';
 import { shouldProxyLoopback, CRBrowser } from './crBrowser';
-import { ConnectionEvents, CRConnection, kBrowserCloseMessageId } from './crConnection';
+import { kBrowserCloseMessageId } from './crConnection';
 import { validateBrowserContextOptions } from '../browserContext';
 import { BrowserType, kNoXServerRunningError } from '../browserType';
 import { helper } from '../helper';
 import { registry } from '../registry';
 import { WebSocketTransport } from '../transport';
 import { CRDevTools } from './crDevTools';
+import { parseAttachURL } from './crAttachURL';
+import { connectToExtension } from './crExtensionTransport';
 import { Browser } from '../browser';
-import { Worker } from '../page';
-import { CRExecutionContext, createHandle } from './crExecutionContext';
-import { ConsoleMessage } from '../console';
-import { stackTraceToLocation } from './crProtocolHelper';
 
 import type { HTTPRequestParams } from '@utils/network';
 import type { BrowserOptions, BrowserProcess } from '../browser';
@@ -51,7 +49,7 @@ import type { Progress } from '../progress';
 import type { ConnectionTransport, ProtocolRequest } from '../transport';
 import type { BrowserContext } from '../browserContext';
 import type * as types from '../types';
-import type * as channels from '@protocol/channels';
+import type * as channels from '../channels';
 import type http from 'http';
 import type stream from 'stream';
 
@@ -81,11 +79,19 @@ export class Chromium extends BrowserType {
     return super.launchPersistentContext(progress, userDataDir, options);
   }
 
-  override async connectOverCDP(progress: Progress, endpointURL: string, options: { slowMo?: number, headers?: types.HeadersArray, isLocal?: boolean, noDefaults?: boolean }) {
-    return await this._connectOverCDPInternal(progress, endpointURL, options);
+  override async connectOverCDP(progress: Progress, params: channels.BrowserTypeConnectOverCDPParams) {
+    if (params.transport)
+      return this._connectOverCDPImpl(progress, params.transport as any, async () => (params.transport as any).close(), { ...params, isLocal: true });
+    return await this._connectOverCDPInternal(progress, params.endpointURL!, params);
   }
 
-  async _connectOverCDPInternal(progress: Progress, endpointURL: string, options: types.LaunchOptions & { headers?: types.HeadersArray, isLocal?: boolean, noDefaults?: boolean }, onClose?: () => Promise<void>) {
+  async _connectOverCDPInternal(progress: Progress, endpointURL: string, options: types.LaunchOptions & { headers?: types.HeadersArray, isLocal?: boolean, noDefaults?: boolean, isWebView?: boolean, maxPageAttachTime?: number, artifactsDir?: string, selectorEngines?: channels.SelectorEngine[], testIdAttributeName?: string }, onClose?: () => Promise<void>): Promise<CRBrowser> {
+    const attachURL = parseAttachURL(endpointURL);
+    if (attachURL?.kind === 'extension') {
+      const transport = await connectToExtension(progress, attachURL, headersArrayToObject(options.headers ?? [], true));
+      return this._connectOverCDPImpl(progress, transport, () => transport.closeAndWait(), { ...options, isLocal: true, noServiceWorkerAutoAttach: true }, onClose);
+    }
+
     let headersMap: { [key: string]: string; } | undefined;
     if (options.headers)
       headersMap = headersArrayToObject(options.headers, false);
@@ -95,9 +101,9 @@ export class Chromium extends BrowserType {
     else if (headersMap && !Object.keys(headersMap).some(key => key.toLowerCase() === 'user-agent'))
       headersMap['User-Agent'] = getUserAgent();
 
-    const channel = isChromiumChannelName(endpointURL) ? endpointURL : undefined;
-    if (channel)
-      endpointURL = await resolveChannelEndpoint(progress, endpointURL);
+    const channel = attachURL?.channel;
+    if (attachURL)
+      endpointURL = await resolveChannelEndpoint(progress, attachURL.channel, attachURL.userDataDir);
 
     let wsEndpoint: string;
     let chromeTransport: WebSocketTransport;
@@ -113,10 +119,10 @@ export class Chromium extends BrowserType {
     return this._connectOverCDPImpl(progress, chromeTransport, closeAndWait, options, onClose);
   }
 
-  private async _connectOverCDPImpl(progress: Progress, transport: ConnectionTransport, closeAndWait: () => Promise<void>, options: types.LaunchOptions & { isLocal?: boolean, noDefaults?: boolean }, onClose?: () => Promise<void>) {
-    const artifactsDir = await progress.race(fs.promises.mkdtemp(ARTIFACTS_FOLDER));
+  private async _connectOverCDPImpl(progress: Progress, transport: ConnectionTransport, closeAndWait: () => Promise<void>, options: types.LaunchOptions & { isLocal?: boolean, noDefaults?: boolean, isWebView?: boolean, maxPageAttachTime?: number, artifactsDir?: string, selectorEngines?: channels.SelectorEngine[], testIdAttributeName?: string, noServiceWorkerAutoAttach?: boolean }, onClose?: () => Promise<void>) {
+    const tempDirectories: string[] = [];
     const doCleanup = async () => {
-      await removeFolders([artifactsDir]);
+      await removeFolders(tempDirectories);
       const cb = onClose;
       onClose = undefined; // Make sure to only call onClose once.
       await cb?.();
@@ -128,10 +134,17 @@ export class Chromium extends BrowserType {
     };
 
     try {
+      let artifactsDir = options.artifactsDir;
+      if (!artifactsDir) {
+        artifactsDir = await progress.race(fs.promises.mkdtemp(ARTIFACTS_FOLDER));
+        tempDirectories.push(artifactsDir);
+      }
       const browserProcess: BrowserProcess = { close: doClose, kill: doClose };
       const persistent: types.BrowserContextOptions = {
         noDefaultViewport: true,
         ...(options.noDefaults ? { acceptDownloads: 'internal-browser-default' as const } : {}),
+        selectorEngines: options.selectorEngines,
+        testIdAttributeName: options.testIdAttributeName,
       };
       const browserOptions: BrowserOptions = {
         slowMo: options.slowMo,
@@ -146,49 +159,18 @@ export class Chromium extends BrowserType {
         tracesDir: options.tracesDir || artifactsDir,
         originalLaunchOptions: {},
         noDefaults: options.noDefaults,
+        isWebView: options.isWebView,
+        maxPageAttachTime: options.maxPageAttachTime,
+        noServiceWorkerAutoAttach: options.noServiceWorkerAutoAttach,
       };
       validateBrowserContextOptions(persistent, browserOptions);
       const browser = await progress.race(CRBrowser.connect(this.attribution.playwright, transport, browserOptions));
       if (!options.isLocal)
-        browser._isCollocatedWithServer = false;
+        browser._isBrowserCollocatedWithServer = false;
       browser.on(Browser.Events.Disconnected, doCleanup);
       return browser;
     } catch (error) {
       await progress.race(doClose().catch(() => {}));
-      throw error;
-    }
-  }
-
-  override async connectToWorker(progress: Progress, endpoint: string) {
-    const wsEndpoint = await urlToWSEndpoint(progress, endpoint, {});
-    const transport = await WebSocketTransport.connect(progress, wsEndpoint);
-    try {
-      const connection = new CRConnection(this, transport, helper.debugProtocolLogger(), new RecentLogsCollector());
-      const session = connection.rootSession;
-      const worker = new Worker(this, '', () => transport.closeAndWait());
-      session.on('Runtime.executionContextCreated', event => {
-        const isDefault = event.context.auxData?.isDefault as boolean | undefined;
-        if (isDefault === false) {
-          // Node.js sometimes creates internal contexts we are not interested in.
-          return;
-        }
-        worker.workerScriptLoaded();
-        worker.createExecutionContext(new CRExecutionContext(session, event.context));
-      });
-      session.on('Runtime.executionContextDestroyed', () => worker.destroyExecutionContext('Execution context was destroyed'));
-      session.on('Runtime.consoleAPICalled', event => {
-        if (!worker.existingExecutionContext)
-          return;
-        const args = event.args.map(o => createHandle(worker.existingExecutionContext!, o));
-        const message = new ConsoleMessage(null, worker, event.type, undefined, args, stackTraceToLocation(event.stackTrace), event.timestamp);
-        worker.emit(Worker.Events.Console, message);
-      });
-      connection.on(ConnectionEvents.Disconnected, () => worker.didClose());
-      session._sendMayFail('Runtime.enable');
-      session._sendMayFail('Runtime.runIfWaitingForDebugger');
-      return worker;
-    } catch (error) {
-      await progress.race(transport.closeAndWait().catch(() => {}));
       throw error;
     }
   }
@@ -364,9 +346,6 @@ export class Chromium extends BrowserType {
       throw new Error('Arguments can not specify page to be opened');
     const chromeArguments = [...chromiumSwitches()];
 
-    // See https://issues.chromium.org/issues/40277080
-    chromeArguments.push('--enable-unsafe-swiftshader');
-
     if (options.headless) {
       chromeArguments.push('--headless');
 
@@ -408,8 +387,6 @@ export class Chromium extends BrowserType {
   override getExecutableName(options: types.LaunchOptions): string {
     if (options.channel && registry.isChromiumAlias(options.channel))
       return 'chromium';
-    if (options.channel === 'chromium-tip-of-tree')
-      return options.headless ? 'chromium-tip-of-tree-headless-shell' : 'chromium-tip-of-tree';
     if (options.channel)
       return options.channel;
     return options.headless ? 'chromium-headless-shell' : 'chromium';
@@ -467,10 +444,10 @@ async function urlToWSEndpoint(progress: Progress, endpointURL: string, headers:
   return JSON.parse(json).webSocketDebuggerUrl;
 }
 
-async function resolveChannelEndpoint(progress: Progress, channel: string): Promise<string> {
-  const userDataDir = defaultUserDataDirForChannel(channel);
+async function resolveChannelEndpoint(progress: Progress, channel: string, customUserDataDir: string | undefined): Promise<string> {
+  const userDataDir = customUserDataDir ?? defaultUserDataDirForChannel(channel);
   if (!userDataDir)
-    throw new Error(`Connecting to ${channel} by channel name is not supported on ${process.platform}.`);
+    throw new Error(`${channel} has no default user data directory on ${process.platform}. Give it in the URL: remote-debugging://${channel}?userDataDir=<path>.`);
 
   const devToolsActivePortPath = path.join(userDataDir, 'DevToolsActivePort');
   progress.log(`<ws preparing> reading ${devToolsActivePortPath}`);
@@ -482,11 +459,12 @@ async function resolveChannelEndpoint(progress: Progress, channel: string): Prom
         remoteDebuggingHint(channel));
   }
 
-  const port = parseInt(contents.trim(), 10);
+  const [portLine, wsPathLine] = contents.trim().split('\n');
+  const port = parseInt(portLine, 10);
   if (isNaN(port))
     throw new Error(`Could not connect to ${channel}: invalid DevToolsActivePort file at ${devToolsActivePortPath}.`);
 
-  const endpoint = `ws://localhost:${port}/devtools/browser`;
+  const endpoint = `ws://localhost:${port}${wsPathLine?.trim() || '/devtools/browser'}`;
   progress.log(`<ws preparing> resolved channel "${channel}" to ${endpoint}`);
   return endpoint;
 }

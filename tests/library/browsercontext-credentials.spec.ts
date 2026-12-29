@@ -23,7 +23,7 @@ const it = base.extend<{ failsOn401: boolean }>({
   },
 });
 
-it('should fail without credentials', async ({ browser, server, failsOn401 }) => {
+it('AU-001 should fail without credentials', async ({ browser, server, failsOn401 }) => {
   server.setAuth('/empty.html', 'user', 'pass');
   const context = await browser.newContext();
   const page = await context.newPage();
@@ -34,7 +34,7 @@ it('should fail without credentials', async ({ browser, server, failsOn401 }) =>
     expect(responseOrError.status()).toBe(401);
 });
 
-it('should work with setHTTPCredentials', async ({ browser, server, failsOn401 }) => {
+it('AU-002 should work with setHTTPCredentials', async ({ browser, server, failsOn401 }) => {
   server.setAuth('/empty.html', 'user', 'pass');
   const context = await browser.newContext();
   const page = await context.newPage();
@@ -51,7 +51,23 @@ it('should work with setHTTPCredentials', async ({ browser, server, failsOn401 }
   await context.close();
 });
 
-it('should work with correct credentials @smoke', async ({ browser, server }) => {
+it('AU-003 should work with setHTTPCredentials and multiple credentials', async ({ browser, server, browserName }) => {
+  server.setAuth('/empty.html', 'user1', 'pass1');
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await context.setHTTPCredentials([
+    { username: 'user1', password: 'pass1', origin: server.PREFIX },
+    { username: 'user2', password: 'pass2', origin: server.CROSS_PROCESS_PREFIX },
+  ]);
+  const response1 = await page.goto(server.EMPTY_PAGE);
+  expect(response1!.status()).toBe(200);
+  // Wrong credentials are picked for the other origin.
+  const response2 = await page.goto(server.CROSS_PROCESS_PREFIX + '/empty.html');
+  expect(response2!.status()).toBe(401);
+  await context.close();
+});
+
+it('AU-004 should work with correct credentials @smoke', async ({ browser, server }) => {
   server.setAuth('/empty.html', 'user', 'pass');
   const context = await browser.newContext({
     httpCredentials: { username: 'user', password: 'pass' }
@@ -62,7 +78,7 @@ it('should work with correct credentials @smoke', async ({ browser, server }) =>
   await context.close();
 });
 
-it('should fail with wrong credentials', async ({ browser, server }) => {
+it('AU-005 should fail with wrong credentials', async ({ browser, server }) => {
   server.setAuth('/empty.html', 'user', 'pass');
   const context = await browser.newContext({
     httpCredentials: { username: 'foo', password: 'bar' }
@@ -73,7 +89,7 @@ it('should fail with wrong credentials', async ({ browser, server }) => {
   await context.close();
 });
 
-it('should return resource body', async ({ browser, server }) => {
+it('AU-006 should return resource body', async ({ browser, server }) => {
   server.setAuth('/playground.html', 'user', 'pass');
   const context = await browser.newContext({
     httpCredentials: { username: 'user', password: 'pass' }
@@ -86,7 +102,66 @@ it('should return resource body', async ({ browser, server }) => {
   await context.close();
 });
 
-it('should work with correct credentials and matching origin', async ({ browser, server }) => {
+it('AU-007 should work with a single credential in an array', async ({ browser, server }) => {
+  server.setAuth('/empty.html', 'user', 'pass');
+  const context = await browser.newContext({
+    httpCredentials: [{ username: 'user', password: 'pass' }]
+  });
+  const page = await context.newPage();
+  const response = await page.goto(server.EMPTY_PAGE);
+  expect(response!.status()).toBe(200);
+  await context.close();
+});
+
+it('AU-008 should work with multiple credentials for different origins', async ({ browser, server, browserName }) => {
+  server.setAuth('/empty.html', 'user1', 'pass1');
+  const context = await browser.newContext({
+    httpCredentials: [
+      { username: 'user1', password: 'pass1', origin: server.PREFIX },
+      { username: 'user2', password: 'pass2', origin: server.CROSS_PROCESS_PREFIX },
+    ]
+  });
+  const page = await context.newPage();
+  const response1 = await page.goto(server.EMPTY_PAGE);
+  expect(response1!.status()).toBe(200);
+  // Wrong credentials are picked for the other origin.
+  const response2 = await page.goto(server.CROSS_PROCESS_PREFIX + '/empty.html');
+  expect(response2!.status()).toBe(401);
+  await context.close();
+});
+
+it('AU-009 should fall back to credentials without origin', async ({ browser, server, browserName }) => {
+  server.setAuth('/empty.html', 'user', 'pass');
+  const context = await browser.newContext({
+    httpCredentials: [
+      { username: 'user2', password: 'pass2', origin: server.CROSS_PROCESS_PREFIX },
+      { username: 'user', password: 'pass' },
+    ]
+  });
+  const page = await context.newPage();
+  const response1 = await page.goto(server.EMPTY_PAGE);
+  expect(response1!.status()).toBe(200);
+  // First matching entry has wrong credentials for this origin.
+  const response2 = await page.goto(server.CROSS_PROCESS_PREFIX + '/empty.html');
+  expect(response2!.status()).toBe(401);
+  await context.close();
+});
+
+it('AU-010 should use the first matching credential', async ({ browser, server, browserName }) => {
+  server.setAuth('/empty.html', 'user', 'pass');
+  const context = await browser.newContext({
+    httpCredentials: [
+      { username: 'wrong', password: 'wrong' },
+      { username: 'user', password: 'pass', origin: server.PREFIX },
+    ]
+  });
+  const page = await context.newPage();
+  const response = await page.goto(server.EMPTY_PAGE);
+  expect(response!.status()).toBe(401);
+  await context.close();
+});
+
+it('AU-011 should work with correct credentials and matching origin', async ({ browser, server }) => {
   server.setAuth('/empty.html', 'user', 'pass');
   const context = await browser.newContext({
     httpCredentials: { username: 'user', password: 'pass', origin: server.PREFIX }
@@ -97,7 +172,23 @@ it('should work with correct credentials and matching origin', async ({ browser,
   await context.close();
 });
 
-it('should work with correct credentials and matching origin case insensitive', async ({ browser, server }) => {
+it('AU-025 should work with matching origin on the default https port', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44693' },
+}, async ({ browser, httpsServer, proxyServer }) => {
+  httpsServer.setAuth('/empty.html', 'user', 'pass');
+  proxyServer.forwardTo(httpsServer.PORT, { allowConnectRequests: true });
+  const context = await browser.newContext({
+    ignoreHTTPSErrors: true,
+    proxy: { server: proxyServer.HOST },
+    httpCredentials: { username: 'user', password: 'pass', origin: 'https://non-existent.test' }
+  });
+  const page = await context.newPage();
+  const response = await page.goto('https://non-existent.test/empty.html');
+  expect(response!.status()).toBe(200);
+  await context.close();
+});
+
+it('AU-012 should work with correct credentials and matching origin case insensitive', async ({ browser, server }) => {
   server.setAuth('/empty.html', 'user', 'pass');
   const context = await browser.newContext({
     httpCredentials: { username: 'user', password: 'pass', origin: server.PREFIX.toUpperCase() }
@@ -108,7 +199,7 @@ it('should work with correct credentials and matching origin case insensitive', 
   await context.close();
 });
 
-it('should fail with correct credentials and mismatching scheme', async ({ browser, server, failsOn401 }) => {
+it('AU-013 should fail with correct credentials and mismatching scheme', async ({ browser, server, failsOn401 }) => {
   server.setAuth('/empty.html', 'user', 'pass');
   const context = await browser.newContext({
     httpCredentials: { username: 'user', password: 'pass', origin: server.PREFIX.replace('http://', 'https://') }
@@ -122,7 +213,7 @@ it('should fail with correct credentials and mismatching scheme', async ({ brows
   await context.close();
 });
 
-it('should fail with correct credentials and mismatching hostname', async ({ browser, server, failsOn401 }) => {
+it('AU-014 should fail with correct credentials and mismatching hostname', async ({ browser, server, failsOn401 }) => {
   server.setAuth('/empty.html', 'user', 'pass');
   const hostname = new URL(server.PREFIX).hostname;
   const origin = server.PREFIX.replace(hostname, 'mismatching-hostname');
@@ -138,7 +229,7 @@ it('should fail with correct credentials and mismatching hostname', async ({ bro
   await context.close();
 });
 
-it('should fail with correct credentials and mismatching port', async ({ browser, server, failsOn401 }) => {
+it('AU-015 should fail with correct credentials and mismatching port', async ({ browser, server, failsOn401 }) => {
   server.setAuth('/empty.html', 'user', 'pass');
   const origin = server.PREFIX.replace(server.PORT.toString(), (server.PORT + 1).toString());
   const context = await browser.newContext({
@@ -150,5 +241,24 @@ it('should fail with correct credentials and mismatching port', async ({ browser
     expect(responseOrError.message).toContain('net::ERR_INVALID_AUTH_CREDENTIALS');
   else
     expect(responseOrError.status()).toBe(401);
+  await context.close();
+});
+
+it('AU-016 should not override Authorization header set by the page', async ({ browser, server }) => {
+  server.setAuth('/empty.html', 'user', 'pass');
+  server.setRoute('/echo-auth', (req, res) => {
+    res.end(req.headers['authorization'] || '<none>');
+  });
+  const context = await browser.newContext({
+    httpCredentials: { username: 'user', password: 'pass' }
+  });
+  const page = await context.newPage();
+  const response = await page.goto(server.EMPTY_PAGE);
+  expect(response!.status()).toBe(200);
+  const received = await page.evaluate(async () => {
+    const response = await fetch('/echo-auth', { headers: { 'Authorization': 'Bearer my-own-app-token' } });
+    return await response.text();
+  });
+  expect(received).toBe('Bearer my-own-app-token');
   await context.close();
 });

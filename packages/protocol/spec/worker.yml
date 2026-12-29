@@ -15,19 +15,10 @@
 Worker:
   type: interface
 
-  extends: EventTarget
-
   initializer:
     url: string
 
   commands:
-
-    disconnect:
-      title: Disconnect from worker
-      parameters:
-        reason: string?
-      flags:
-        pausesBeforeAction: true
 
     evaluateExpression:
       title: Evaluate
@@ -54,6 +45,7 @@ Worker:
           type: enum
           literals:
           - console
+          - webSocket
         enabled: boolean
 
   events:
@@ -63,3 +55,7 @@ Worker:
         $mixin: ConsoleMessage
 
     close:
+
+    webSocket:
+      parameters:
+        webSocket: WebSocket

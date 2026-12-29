@@ -16,11 +16,12 @@
  */
 
 import { PNG } from 'pngjs';
-import jpegjs from 'jpeg-js';
-import { headersArrayToObject } from '@isomorphic/headers';
-import { splitErrorMessage } from '@isomorphic/stackTrace';
+
+import { headersArrayToObject, headersObjectToArray } from '@isomorphic/headers';
+import { splitErrorMessage } from '@utils/stackTrace';
 import { eventsHelper } from '@utils/eventsHelper';
 import { hostPlatform } from '@utils/hostPlatform';
+import { encodeWebp } from '@utils/webp/webp';
 import { assert } from '@isomorphic/assert';
 import * as dialog from '../dialog';
 import * as dom from '../dom';
@@ -31,7 +32,7 @@ import { Page, PageBinding } from '../page';
 import { WKSession } from './wkConnection';
 import { createHandle, WKExecutionContext } from './wkExecutionContext';
 import { RawKeyboardImpl, RawMouseImpl, RawTouchscreenImpl } from './wkInput';
-import { WKInterceptableRequest, WKRouteImpl } from './wkInterceptableRequest';
+import { WKInterceptableRequest, WKRouteImpl, wkSetCookieSeparator } from './wkInterceptableRequest';
 import { WKProvisionalPage } from './wkProvisionalPage';
 import { WKWorkers } from './wkWorkers';
 import { translatePathToWSL } from './webkit';
@@ -73,12 +74,14 @@ export class WKPage implements PageDelegate {
   private _firstNonInitialNavigationCommittedFulfill = () => {};
   _firstNonInitialNavigationCommittedReject = (e: Error) => {};
   private _lastConsoleMessage: { derivedType: string, text: string, handles: JSHandle[]; count: number, location: types.ConsoleMessageLocation; } | null = null;
-
   private readonly _requestIdToResponseReceivedPayloadEvent = new Map<string, Protocol.Network.responseReceivedPayload>();
+  private _timestampBaselineForWebSocket = new Map<string, number>();
   // Holds window features for the next popup being opened via window.open,
   // until the popup page proxy arrives.
   private _nextWindowOpenPopupFeatures?: string[];
   private _screencastGeneration: number = 0;
+  // FIXME: remove this once WebKit is on wall clock.
+  private _screencastClockOffset = 0;
 
   constructor(browserContext: WKBrowserContext, pageProxySession: WKSession, opener: WKPage | null) {
     this._pageProxySession = pageProxySession;
@@ -190,14 +193,15 @@ export class WKPage implements PageDelegate {
 
     const contextOptions = this._browserContext._options;
     if (contextOptions.userAgent)
-      promises.push(this.updateUserAgent());
+      promises.push(session.send('Page.overrideUserAgent', { value: contextOptions.userAgent }));
     const emulatedMedia = this._page.emulatedMedia();
     if (emulatedMedia.media || emulatedMedia.colorScheme || emulatedMedia.reducedMotion || emulatedMedia.forcedColors || emulatedMedia.contrast)
       promises.push(WKPage._setEmulateMedia(session, emulatedMedia.media, emulatedMedia.colorScheme, emulatedMedia.reducedMotion, emulatedMedia.forcedColors, emulatedMedia.contrast));
     const bootstrapScript = this._calculateBootstrapScript();
     if (bootstrapScript.length)
       promises.push(session.send('Page.setBootstrapScript', { source: bootstrapScript }));
-    this._page.frames().map(frame => frame.evaluateExpression(nullProgress, bootstrapScript).catch(e => {}));
+    for (const frame of this._page.frames())
+      void frame.evaluateExpression(nullProgress, bootstrapScript).catch(e => {});
     if (contextOptions.bypassCSP)
       promises.push(session.send('Page.setBypassCSP', { enabled: true }));
     const emulatedSize = this._page.emulatedSize();
@@ -207,10 +211,9 @@ export class WKPage implements PageDelegate {
         height: emulatedSize.screen.height,
       }));
     }
-    promises.push(this.updateEmulateMedia());
     promises.push(session.send('Network.setExtraHTTPHeaders', { headers: headersArrayToObject(this._calculateExtraHTTPHeaders(), false /* lowerCase */) }));
-    if (contextOptions.offline)
-      promises.push(session.send('Network.setEmulateOfflineState', { offline: true }));
+    if (contextOptions.offline !== undefined)
+      promises.push(session.send('Network.setEmulateOfflineState', { offline: contextOptions.offline }));
     promises.push(session.send('Page.setTouchEmulationEnabled', { enabled: !!contextOptions.hasTouch }));
     if (contextOptions.timezoneId) {
       promises.push(session.send('Page.setTimeZone', { timeZone: contextOptions.timezoneId }).
@@ -218,13 +221,13 @@ export class WKPage implements PageDelegate {
     }
     if (this._page.fileChooserIntercepted())
       promises.push(session.send('Page.setInterceptFileChooserDialog', { enabled: true }));
-    promises.push(session.send('Page.overrideSetting', { setting: 'DeviceOrientationEventEnabled', value: contextOptions.isMobile }));
     promises.push(session.send('Page.overrideSetting', { setting: 'FullScreenEnabled', value: !contextOptions.isMobile }));
     promises.push(session.send('Page.overrideSetting', { setting: 'NotificationsEnabled', value: !contextOptions.isMobile }));
     promises.push(session.send('Page.overrideSetting', { setting: 'PointerLockEnabled', value: !contextOptions.isMobile }));
     promises.push(session.send('Page.overrideSetting', { setting: 'InputTypeMonthEnabled', value: contextOptions.isMobile }));
     promises.push(session.send('Page.overrideSetting', { setting: 'InputTypeWeekEnabled', value: contextOptions.isMobile }));
     promises.push(session.send('Page.overrideSetting', { setting: 'FixedBackgroundsPaintRelativeToDocument', value: contextOptions.isMobile }));
+    promises.push(session.send('Page.overrideSetting', { setting: 'PushAPIEnabled', value: !contextOptions.isMobile }));
     await Promise.all(promises);
   }
 
@@ -248,13 +251,17 @@ export class WKPage implements PageDelegate {
     this._setSession(newSession);
   }
 
+  private _discardProvisionalPage() {
+    const provisionalPage = this._provisionalPage!;
+    this._provisionalPage = null;
+    provisionalPage._session.dispose();
+    provisionalPage.dispose();
+  }
+
   private _onTargetDestroyed(event: Protocol.Target.targetDestroyedPayload) {
     const { targetId, crashed } = event;
     if (this._provisionalPage && this._provisionalPage._session.sessionId === targetId) {
-      this._maybeCancelCoopNavigationRequest(this._provisionalPage);
-      this._provisionalPage._session.dispose();
-      this._provisionalPage.dispose();
-      this._provisionalPage = null;
+      this._discardProvisionalPage();
     } else if (this._session.sessionId === targetId) {
       this._session.dispose();
       eventsHelper.removeEventListeners(this._sessionListeners);
@@ -297,7 +304,11 @@ export class WKPage implements PageDelegate {
     let errorText = event.error;
     if (errorText.includes('cancelled'))
       errorText += '; maybe frame was detached?';
+    const pendingDocument = this._page.mainFrame().pendingDocument();
+    const navigationRequest = pendingDocument?.documentId === event.loaderId ? pendingDocument.request : undefined;
     this._page.frameManager.frameAbortedNavigation(this._page.mainFrame()._id, errorText, event.loaderId);
+    if (navigationRequest)
+      this._cancelPendingNavigationRequestIfNeeded(navigationRequest);
   }
 
   handleWindowOpen(event: Protocol.Playwright.windowOpenPayload) {
@@ -339,7 +350,7 @@ export class WKPage implements PageDelegate {
       }
 
       if (targetInfo.isPaused)
-        this._pageProxySession.sendMayFail('Target.resume', { targetId: targetInfo.targetId });
+        void this._pageProxySession.sendMayFail('Target.resume', { targetId: targetInfo.targetId });
       if ((pageOrError instanceof Page) && this._page.mainFrame().url() === '') {
         try {
           // Initial empty page has an empty url. We should wait until the first real url has been loaded,
@@ -350,14 +361,16 @@ export class WKPage implements PageDelegate {
           pageOrError = e;
         }
       }
-      this._page.reportAsNew(this._opener?._page, pageOrError instanceof Page ? undefined : pageOrError);
+      void this._page.reportAsNew(this._opener?._page, pageOrError instanceof Page ? undefined : pageOrError);
     } else {
       assert(targetInfo.isProvisional);
-      assert(!this._provisionalPage);
+      // WebKit may create a new provisional target before destroying the one it replaces.
+      if (this._provisionalPage)
+        this._discardProvisionalPage();
       this._provisionalPage = new WKProvisionalPage(session, this);
       if (targetInfo.isPaused) {
-        this._provisionalPage.initializationPromise.then(() => {
-          this._pageProxySession.sendMayFail('Target.resume', { targetId: targetInfo.targetId });
+        void this._provisionalPage.initializationPromise.then(() => {
+          void this._pageProxySession.sendMayFail('Target.resume', { targetId: targetInfo.targetId });
         });
       }
     }
@@ -390,19 +403,24 @@ export class WKPage implements PageDelegate {
       eventsHelper.addEventListener(this._session, 'Console.messageAdded', event => this._onConsoleMessage(event)),
       eventsHelper.addEventListener(this._session, 'Console.messageRepeatCountUpdated', event => this._onConsoleRepeatCountUpdated(event)),
       eventsHelper.addEventListener(this._pageProxySession, 'Dialog.javascriptDialogOpening', event => this._onDialog(event)),
+      eventsHelper.addEventListener(this._pageProxySession, 'Dialog.javascriptDialogClosed', () => this._onDialogClosed()),
       eventsHelper.addEventListener(this._session, 'Page.fileChooserOpened', event => this._onFileChooserOpened(event)),
       eventsHelper.addEventListener(this._session, 'Network.requestWillBeSent', e => this._onRequestWillBeSent(this._session, e)),
       eventsHelper.addEventListener(this._session, 'Network.requestIntercepted', e => this._onRequestIntercepted(this._session, e)),
       eventsHelper.addEventListener(this._session, 'Network.responseReceived', e => this._onResponseReceived(this._session, e)),
       eventsHelper.addEventListener(this._session, 'Network.loadingFinished', e => this._onLoadingFinished(e)),
       eventsHelper.addEventListener(this._session, 'Network.loadingFailed', e => this._onLoadingFailed(this._session, e)),
-      eventsHelper.addEventListener(this._session, 'Network.webSocketCreated', e => this._page.frameManager.onWebSocketCreated(e.requestId, e.url)),
-      eventsHelper.addEventListener(this._session, 'Network.webSocketWillSendHandshakeRequest', e => this._page.frameManager.onWebSocketRequest(e.requestId)),
-      eventsHelper.addEventListener(this._session, 'Network.webSocketHandshakeResponseReceived', e => this._page.frameManager.onWebSocketResponse(e.requestId, e.response.status, e.response.statusText)),
-      eventsHelper.addEventListener(this._session, 'Network.webSocketFrameSent', e => e.response.payloadData && this._page.frameManager.onWebSocketFrameSent(e.requestId, e.response.opcode, e.response.payloadData)),
-      eventsHelper.addEventListener(this._session, 'Network.webSocketFrameReceived', e => e.response.payloadData && this._page.frameManager.webSocketFrameReceived(e.requestId, e.response.opcode, e.response.payloadData)),
-      eventsHelper.addEventListener(this._session, 'Network.webSocketClosed', e => this._page.frameManager.webSocketClosed(e.requestId)),
-      eventsHelper.addEventListener(this._session, 'Network.webSocketFrameError', e => this._page.frameManager.webSocketError(e.requestId, e.errorMessage)),
+      eventsHelper.addEventListener(this._session, 'Network.webSocketCreated', e => this._page.frameManager.webSockets.onWebSocketCreated(e.requestId, e.url, e.workerId ? this._page.worker(e.workerId) : undefined)),
+      eventsHelper.addEventListener(this._session, 'Network.webSocketWillSendHandshakeRequest', event => this._onWebSocketWillSendHandshakeRequest(event)),
+      eventsHelper.addEventListener(this._session, 'Network.webSocketHandshakeResponseReceived', e => this._page.frameManager.webSockets.onWebSocketResponse(e.requestId, {
+        status: e.response.status,
+        statusText: e.response.statusText,
+        headers: headersObjectToArray(e.response.headers, ',', wkSetCookieSeparator),
+      })),
+      eventsHelper.addEventListener(this._session, 'Network.webSocketFrameSent', e => e.response.payloadData && this._page.frameManager.webSockets.onWebSocketFrameSent(e.requestId, e.response.opcode, e.response.payloadData, this._timestampToWallTimeMsForWebSocket(e.requestId, e.timestamp))),
+      eventsHelper.addEventListener(this._session, 'Network.webSocketFrameReceived', e => e.response.payloadData && this._page.frameManager.webSockets.webSocketFrameReceived(e.requestId, e.response.opcode, e.response.payloadData, this._timestampToWallTimeMsForWebSocket(e.requestId, e.timestamp))),
+      eventsHelper.addEventListener(this._session, 'Network.webSocketClosed', event => this._onWebSocketClosed(event)),
+      eventsHelper.addEventListener(this._session, 'Network.webSocketFrameError', e => this._page.frameManager.webSockets.webSocketError(e.requestId, e.errorMessage)),
     ];
   }
   private async _updateState<T extends keyof Protocol.CommandParameters>(
@@ -621,6 +639,10 @@ export class WKPage implements PageDelegate {
         event.defaultPrompt));
   }
 
+  _onDialogClosed() {
+    this._page.browserContext.dialogManager.dialogWasClosedInBrowser(this._page);
+  }
+
   private async _onFileChooserOpened(event: {frameId: Protocol.Network.FrameId, element: Protocol.Runtime.RemoteObject}) {
     let handle;
     try {
@@ -672,13 +694,10 @@ export class WKPage implements PageDelegate {
   }
 
   _calculateExtraHTTPHeaders(): types.HeadersArray {
-    const locale = this._browserContext._options.locale;
-    const headers = network.mergeHeaders([
+    return network.mergeHeaders([
       this._browserContext._options.extraHTTPHeaders,
       this._page.extraHTTPHeaders(),
-      locale ? network.singleHeader('Accept-Language', locale) : undefined,
     ]);
-    return headers;
   }
 
   async updateEmulateMedia(): Promise<void> {
@@ -697,7 +716,7 @@ export class WKPage implements PageDelegate {
 
   async updateUserAgent(): Promise<void> {
     const contextOptions = this._browserContext._options;
-    this._updateState('Page.overrideUserAgent', { value: contextOptions.userAgent });
+    await this._updateState('Page.overrideUserAgent', { value: contextOptions.userAgent });
   }
 
   async bringToFront(): Promise<void> {
@@ -751,8 +770,8 @@ export class WKPage implements PageDelegate {
   }
 
   async updateHttpCredentials() {
-    const credentials = this._browserContext._options.httpCredentials || { username: '', password: '', origin: '' };
-    await this._pageProxySession.send('Emulation.setAuthCredentials', { username: credentials.username, password: credentials.password, origin: credentials.origin });
+    const credentials = (this._browserContext._options.httpCredentials || []).map(c => ({ username: c.username, password: c.password, origin: c.origin }));
+    await this._pageProxySession.send('Emulation.setAuthCredentials', { credentials, proxyCredentials: this._browserContext.proxyCredentials() });
   }
 
   async updateFileChooserInterception() {
@@ -798,11 +817,8 @@ export class WKPage implements PageDelegate {
 
   private _calculateBootstrapScript(): string {
     const scripts: string[] = [];
-    if (!this._page.browserContext._options.isMobile) {
+    if (!this._page.browserContext._options.isMobile)
       scripts.push('delete window.orientation');
-      scripts.push('delete window.ondevicemotion');
-      scripts.push('delete window.ondeviceorientation');
-    }
     scripts.push('if (!window.safari) window.safari = { pushNotification: { toString() { return "[object SafariRemoteNotification]"; } } };');
     scripts.push('if (!window.GestureEvent) window.GestureEvent = function GestureEvent() {};');
     scripts.push(this._publicKeyCredentialScript());
@@ -817,16 +833,19 @@ export class WKPage implements PageDelegate {
        * We polyfill the subset that's used for feature detection, so that login flows that'd work in Safari don't crash with "PublicKeyCredential is not defined" in CI.
        * https://developer.mozilla.org/en-US/docs/Web/API/PublicKeyCredential
        */
-      window.PublicKeyCredential ??= {
-        async getClientCapabilities() {
+      window.PublicKeyCredential ??= class PublicKeyCredential {
+        constructor() {
+          throw new TypeError('Illegal constructor');
+        }
+        static async getClientCapabilities() {
           return {};
-        },
-        async isConditionalMediationAvailable() {
+        }
+        static async isConditionalMediationAvailable() {
           return false;
-        },
-        async isUserVerifyingPlatformAuthenticatorAvailable() {
+        }
+        static async isUserVerifyingPlatformAuthenticatorAvailable() {
           return false;
-        },
+        }
       } as any;
     }
     return `(${polyfill.toString()})();`;
@@ -837,9 +856,9 @@ export class WKPage implements PageDelegate {
   }
 
   async closePage(runBeforeUnload: boolean): Promise<void> {
-    await this._pageProxySession.sendMayFail('Target.close', {
-      targetId: this._session.sessionId,
-      runBeforeUnload
+    await this._pageProxySession.connection.browserSession.sendMayFail('Playwright.closePage', {
+      pageProxyId: this._pageProxySession.sessionId,
+      runBeforeUnload,
     });
   }
 
@@ -849,8 +868,7 @@ export class WKPage implements PageDelegate {
 
   private _toolbarHeight(): number {
     if (this._page.browserContext._browser?.options.headful) {
-      if (hostPlatform === 'mac10.15')
-        return 55;
+      // note: historically, value for mac10.15 was 55
       if (hostPlatform === 'mac26-arm64' || hostPlatform === 'mac26')
         return 69;
       return 59;
@@ -874,11 +892,17 @@ export class WKPage implements PageDelegate {
     const omitDeviceScaleFactor = scale === 'css';
     this.validateScreenshotDimension(rect.width, omitDeviceScaleFactor);
     this.validateScreenshotDimension(rect.height, omitDeviceScaleFactor);
-    const result = await progress.race(this._session.send('Page.snapshotRect', { ...rect, coordinateSystem: documentRect ? 'Page' : 'Viewport', omitDeviceScaleFactor }));
-    const prefix = 'data:image/png;base64,';
-    let buffer: Buffer = Buffer.from(result.dataURL.substr(prefix.length), 'base64');
-    if (format === 'jpeg')
-      buffer = jpegjs.encode(PNG.sync.read(buffer), quality).data;
+    // WebKit on macOS has no built-in WebP encoder, so capture a PNG and re-encode it.
+    const recodePngToWebp = format === 'webp' && process.platform === 'darwin';
+    const result = await progress.race(this._session.send('Page.snapshotRect', { ...rect, coordinateSystem: documentRect ? 'Page' : 'Viewport', omitDeviceScaleFactor, format: (recodePngToWebp ? 'png' : format) as 'png' | 'jpeg' | 'webp', quality: recodePngToWebp ? undefined : quality }));
+    // Strip the 'data:image/<format>;base64,' prefix.
+    const buffer = Buffer.from(result.dataURL.substring(result.dataURL.indexOf(',') + 1), 'base64');
+    if (recodePngToWebp) {
+      const png = PNG.sync.read(buffer);
+      const image = { width: png.width, height: png.height, data: png.data };
+      // Match the native WebKit encoder: webp quality 100 (or omitted) is lossless.
+      return (quality === undefined || quality >= 100) ? encodeWebp(image, { lossless: true }) : encodeWebp(image, { quality });
+    }
     return buffer;
   }
 
@@ -942,30 +966,27 @@ export class WKPage implements PageDelegate {
   }
 
   stopScreencast() {
-    this._pageProxySession.sendMayFail('Screencast.stopScreencast');
+    void this._pageProxySession.sendMayFail('Screencast.stopScreencast');
   }
 
   private _onScreencastFrame(event: Protocol.Screencast.screencastFramePayload) {
     const generation = this._screencastGeneration;
     const buffer = Buffer.from(event.data, 'base64');
-    this._page.screencast.onScreencastFrame({
+    // event.timestamp is monotonic seconds, anchor it to the wall clock at the first frame.
+    if (!this._screencastClockOffset)
+      this._screencastClockOffset = Date.now() - event.timestamp * 1000;
+    void this._page.screencast.onScreencastFrame({
       buffer,
-      frameSwapWallTime: event.timestamp
-        // timestamp is in seconds, we need to convert to milliseconds.
-        ? event.timestamp * 1000
-        // Fallback for Debian 11 and Ubuntu 20.04 where WebKit is frozen on an older
-        // version that did not send timestamp.
-        // TODO: remove this fallback when Debian 11 and Ubuntu 20.04 are EOL.
-        : Date.now(),
+      frameSwapWallTime: event.timestamp * 1000 + this._screencastClockOffset,
       viewportWidth: event.deviceWidth,
       viewportHeight: event.deviceHeight,
-    }, () => {
-      this._pageProxySession.sendMayFail('Screencast.screencastFrameAck', { generation });
+    }).then(() => {
+      void this._pageProxySession.sendMayFail('Screencast.screencastFrameAck', { generation });
     });
   }
 
   rafCountForStablePosition(): number {
-    return process.platform === 'win32' ? 5 : 1;
+    return process.env.PLAYWRIGHT_WEBKIT_RAF_COUNT_FIX ? 5 : 1;
   }
 
   async getContentQuads(handle: dom.ElementHandle): Promise<types.Quad[] | null> {
@@ -1023,20 +1044,18 @@ export class WKPage implements PageDelegate {
     return createHandle(context, result.object) as dom.ElementHandle;
   }
 
-  private _maybeCancelCoopNavigationRequest(provisionalPage: WKProvisionalPage) {
-    const navigationRequest = provisionalPage.coopNavigationRequest();
-    for (const [requestId, request] of this._requestIdToRequest) {
-      if (request.request === navigationRequest) {
-        // Make sure the request completes if the provisional navigation is canceled.
-        this._onLoadingFailed(provisionalPage._session, {
-          requestId: requestId,
-          errorText: 'Provisiolal navigation canceled.',
-          timestamp: request._timestamp,
-          canceled: true,
-        });
-        return;
-      }
-    }
+  // WebKit does not report the request of a canceled provisional navigation as failed.
+  private _cancelPendingNavigationRequestIfNeeded(navigationRequest: network.Request) {
+    const entry = [...this._requestIdToRequest].find(([, request]) => request.request === navigationRequest);
+    if (!entry)
+      return;
+    const [requestId, request] = entry;
+    this._onLoadingFailed(request.session(), {
+      requestId,
+      errorText: 'Provisional navigation canceled.',
+      timestamp: request._timestamp,
+      canceled: true,
+    });
   }
 
   _adoptRequestFromNewProcess(navigationRequest: network.Request, newSession: WKSession, newRequestId: string) {
@@ -1113,7 +1132,7 @@ export class WKPage implements PageDelegate {
     if (!requestWillBeSentEvent) {
       // Intercepted, although we do not intend to allow interception.
       // Just continue.
-      session.sendMayFail('Network.interceptWithRequest', { requestId: event.requestId });
+      void session.sendMayFail('Network.interceptWithRequest', { requestId: event.requestId });
       return;
     }
     this._requestIdToRequestWillBeSentEvent.delete(event.requestId);
@@ -1212,12 +1231,32 @@ export class WKPage implements PageDelegate {
     this._page.frameManager.requestFailed(request.request, event.errorText.includes('cancelled'));
   }
 
+  _onWebSocketWillSendHandshakeRequest(event: Protocol.Network.webSocketWillSendHandshakeRequestPayload) {
+    const wallTimeMs = event.walltime * 1000;
+    this._timestampBaselineForWebSocket.set(event.requestId, wallTimeMs - event.timestamp * 1000);
+    this._page.frameManager.webSockets.onWebSocketRequest(event.requestId, {
+      headers: headersObjectToArray(event.request.headers),
+      wallTimeMs,
+    });
+  }
+
+  _onWebSocketClosed(event: Protocol.Network.webSocketClosedPayload) {
+    this._timestampBaselineForWebSocket.delete(event.requestId);
+    this._page.frameManager.webSockets.webSocketClosed(event.requestId);
+  }
+
+  _timestampToWallTimeMsForWebSocket(requestId: string, timestamp: number): number {
+    return this._timestampBaselineForWebSocket.get(requestId)! + timestamp * 1000;
+  }
+
   async _grantPermissions(origin: string, permissions: string[]) {
     const webPermissionToProtocol = new Map<string, string>([
       ['geolocation', 'geolocation'],
       ['notifications', 'notifications'],
       ['clipboard-read', 'clipboard-read'],
       ['screen-wake-lock', 'screen-wake-lock'],
+      ['camera', 'camera'],
+      ['microphone', 'microphone'],
     ]);
     const filtered = permissions.map(permission => {
       const protocolPermission = webPermissionToProtocol.get(permission);

@@ -20,6 +20,26 @@ StackFrame:
     column: int
     function: string?
 
+VirtualCredential:
+  type: object
+  properties:
+    id: string
+    rpId: string
+    userHandle: string
+    privateKey: string
+    publicKey: string
+    signCount: int
+
+SetVirtualCredential:
+  type: object
+  properties:
+    id: string
+    rpId: string
+    userHandle: string
+    privateKey: string
+    publicKey: string
+    signCount: int?
+
 Point:
   type: object
   properties:

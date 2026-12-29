@@ -29,6 +29,7 @@ export type JsonConfig = Pick<reporterTypes.FullConfig, 'configFile' | 'globalTi
   // optional for backwards compatibility
   tags?: reporterTypes.FullConfig['tags'],
   webServer?: reporterTypes.FullConfig['webServer'],
+  failOnFlakyTests?: reporterTypes.FullConfig['failOnFlakyTests'],
 };
 
 export type JsonPattern = {
@@ -56,6 +57,7 @@ export type JsonProject = {
   testMatch: JsonPattern[];
   timeout: number;
   use: { [key: string]: any };
+  workers?: number;
   ignoreSnapshots?: boolean;
 };
 
@@ -79,6 +81,7 @@ export type JsonTestEnd = {
   testId: string;
   expectedStatus: reporterTypes.TestStatus;
   timeout: number;
+  retries?: number;
   // Dropped in 1.52. Kept as empty array for backwards compatibility.
   annotations: [];
 };
@@ -107,7 +110,9 @@ export type JsonTestStepStart = {
   id: string;
   parentStepId?: string;
   title: string;
+  subtitle?: string;
   category: string,
+  params?: Record<string, any>;
   startTime: number;
   location?: reporterTypes.Location;
 };
@@ -133,7 +138,7 @@ export type JsonFullResult = {
 };
 
 export type JsonEvent = JsonOnConfigureEvent | JsonOnBlobReportMetadataEvent | JsonOnEndEvent | JsonOnExitEvent | JsonOnProjectEvent | JsonOnBeginEvent | JsonOnTestBeginEvent
-  | JsonOnTestEndEvent | JsonOnStepBeginEvent | JsonOnStepEndEvent | JsonOnAttachEvent | JsonOnErrorEvent | JsonOnTestPausedEvent | JsonOnStdIOEvent;
+  | JsonOnTestEndEvent | JsonOnStepBeginEvent | JsonOnStepEndEvent | JsonOnAttachEvent | JsonOnErrorEvent | JsonOnStdIOEvent;
 
 export type JsonOnConfigureEvent = {
   method: 'onConfigure';
@@ -164,15 +169,6 @@ export type JsonOnTestBeginEvent = {
   params: {
     testId: string;
     result: JsonTestResultStart;
-  };
-};
-
-export type JsonOnTestPausedEvent = {
-  method: 'onTestPaused';
-  params: {
-    testId: string;
-    resultId: string;
-    errors: reporterTypes.TestError[];
   };
 };
 
@@ -293,10 +289,6 @@ export class TeleReporterReceiver {
       this._onTestBegin(params.testId, params.result);
       return;
     }
-    if (method === 'onTestPaused') {
-      this._onTestPaused(params.testId, params.resultId, params.errors);
-      return;
-    }
     if (method === 'onTestEnd') {
       this._onTestEnd(params.test, params.result);
       return;
@@ -372,19 +364,12 @@ export class TeleReporterReceiver {
     this._reporter.onTestBegin?.(test, testResult);
   }
 
-  private _onTestPaused(testId: string, resultId: string, errors: reporterTypes.TestError[]) {
-    const test = this._tests.get(testId)!;
-    const result = test.results.find(r => r._id === resultId)!;
-
-    result.errors.push(...errors);
-    result.error = result.errors[0];
-    void this._reporter.onTestPaused?.(test, result);
-  }
-
   private _onTestEnd(testEndPayload: JsonTestEnd, payload: JsonTestResultEnd) {
     const test = this._tests.get(testEndPayload.testId)!;
     test.timeout = testEndPayload.timeout;
     test.expectedStatus = testEndPayload.expectedStatus;
+    if (testEndPayload.retries !== undefined)
+      test.retries = testEndPayload.retries;
     const result = test.results.find(r => r._id === payload.id)!;
     result.duration = payload.duration;
     result.status = payload.status;
@@ -502,9 +487,11 @@ export class TeleReporterReceiver {
       grepInvert: parseRegexPatterns(project.grepInvert) as RegExp[],
       dependencies: project.dependencies,
       teardown: project.teardown,
+      workers: project.workers,
       snapshotDir: this._absolutePath(project.snapshotDir),
       ignoreSnapshots: project.ignoreSnapshots ?? false,
       use: project.use,
+      webServer: [],
     };
   }
 
@@ -647,6 +634,19 @@ export class TeleSuite implements reporterTypes.Suite {
     suite.parent = this;
     this._entries.push(suite);
   }
+
+  skip(_reason?: string): void {
+    throw new Error('Disposition methods are not supported on a TeleSuite (read-only).');
+  }
+  fixme(_reason?: string): void {
+    throw new Error('Disposition methods are not supported on a TeleSuite (read-only).');
+  }
+  fail(_reason?: string): void {
+    throw new Error('Disposition methods are not supported on a TeleSuite (read-only).');
+  }
+  exclude(): void {
+    throw new Error('Disposition methods are not supported on a TeleSuite (read-only).');
+  }
 }
 
 export class TeleTestCase implements reporterTypes.TestCase {
@@ -692,11 +692,26 @@ export class TeleTestCase implements reporterTypes.TestCase {
     this.results.push(result);
     return result;
   }
+
+  skip(_reason?: string): void {
+    throw new Error('Disposition methods are not supported on a TeleTestCase (read-only).');
+  }
+  fixme(_reason?: string): void {
+    throw new Error('Disposition methods are not supported on a TeleTestCase (read-only).');
+  }
+  fail(_reason?: string): void {
+    throw new Error('Disposition methods are not supported on a TeleTestCase (read-only).');
+  }
+  exclude(): void {
+    throw new Error('Disposition methods are not supported on a TeleTestCase (read-only).');
+  }
 }
 
 class TeleTestStep implements reporterTypes.TestStep {
   title: string;
+  subtitle: string | undefined;
   category: string;
+  params: Record<string, any> | undefined;
   location: reporterTypes.Location | undefined;
   parent: reporterTypes.TestStep | undefined;
   duration: number = -1;
@@ -710,7 +725,9 @@ class TeleTestStep implements reporterTypes.TestStep {
 
   constructor(payload: JsonTestStepStart, parentStep: reporterTypes.TestStep | undefined, location: reporterTypes.Location | undefined, result: TeleTestResult) {
     this.title = payload.title;
+    this.subtitle = payload.subtitle;
     this.category = payload.category;
+    this.params = payload.params;
     this.location = location;
     this.parent = parentStep;
     this._startTime = payload.startTime;
@@ -779,6 +796,8 @@ export class TeleTestResult implements reporterTypes.TestResult {
 export type TeleFullProject = reporterTypes.FullProject;
 
 export const baseFullConfig: reporterTypes.FullConfig = {
+  argv: [],
+  failOnFlakyTests: false,
   forbidOnly: false,
   fullyParallel: false,
   globalSetup: null,
@@ -790,6 +809,7 @@ export const baseFullConfig: reporterTypes.FullConfig = {
   metadata: {},
   preserveOutput: 'always',
   projects: [],
+  filteredProjects: [],
   reporter: [[process.env.CI ? 'dot' : 'list']],
   reportSlowTests: { max: 5, threshold: 300_000 /* 5 minutes */ },
   configFile: '',
@@ -797,7 +817,7 @@ export const baseFullConfig: reporterTypes.FullConfig = {
   quiet: false,
   shard: null,
   tags: [],
-  updateSnapshots: 'missing',
+  updateSnapshots: 'default',
   updateSourceMethod: 'patch',
   version: '',
   workers: 0,

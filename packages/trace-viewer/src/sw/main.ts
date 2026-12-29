@@ -14,12 +14,15 @@
  * limitations under the License.
  */
 
+import { takeBranchCounters, takeCounters } from '@isomorphic/istanbulCoverage';
 import { SnapshotServer } from '@isomorphic/trace/snapshotServer';
 import { TraceLoader } from '@isomorphic/trace/traceLoader';
 import { TraceVersionError } from '@isomorphic/trace/traceModernizer';
 
 import { Progress, splitProgress } from './progress';
 import { FetchTraceLoaderBackend, ZipTraceLoaderBackend } from './traceLoaderBackends';
+
+import type { IstanbulCoverage } from '@isomorphic/istanbulCoverage';
 
 type Client = {
   id: string;
@@ -128,7 +131,7 @@ async function innerLoadTrace(traceUri: string, progress: Progress): Promise<Loa
 
     throw new Error(message);
   }
-  const snapshotServer = new SnapshotServer(traceLoader.storage(), sha1 => traceLoader.resourceForSha1(sha1));
+  const snapshotServer = new SnapshotServer(traceLoader.storage(), file => traceLoader.resourceEntry(file));
   return { traceLoader, snapshotServer };
 }
 
@@ -152,11 +155,14 @@ async function doFetch(event: FetchEvent): Promise<Response> {
   if (relativePath === '/ping')
     return new Response(null, { status: 200 });
 
+  if (relativePath === '/coverage')
+    return new Response(JSON.stringify(takeCoverage()), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
   const isNavigation = !!event.resultingClientId;
   const client = event.clientId ? await self.clients.get(event.clientId) : undefined;
 
-  if (isNavigation && !relativePath?.startsWith('/sha1/')) {
-    // Navigation request. Download is a /sha1/ navigation, ignore them here.
+  if (isNavigation && !relativePath?.startsWith('/file/')) {
+    // Navigation request. Download is a /file/ navigation, ignore them here.
 
     // Snapshot iframe navigation request.
     if (relativePath?.startsWith('/snapshot/')) {
@@ -164,10 +170,10 @@ async function doFetch(event: FetchEvent): Promise<Response> {
       const { errorResponse, loadedTrace } = await loadTraceOrError(event.resultingClientId!, url, noopProgress);
       if (errorResponse)
         return errorResponse;
-      const pageOrFrameId = relativePath.substring('/snapshot/'.length);
-      const response = loadedTrace!.snapshotServer.serveSnapshot(pageOrFrameId, url.searchParams, url.href);
+      const callId = decodeURIComponent(relativePath.substring('/snapshot/'.length));
+      const response = loadedTrace!.snapshotServer.serveSnapshot(callId, url.searchParams, url.href);
       if (isDeployedAsHttps)
-        response.headers.set('Content-Security-Policy', 'upgrade-insecure-requests');
+        response.headers.append('Content-Security-Policy', 'upgrade-insecure-requests');
       return response;
     }
 
@@ -196,7 +202,7 @@ async function doFetch(event: FetchEvent): Promise<Response> {
   }
 
   // These commands all require a loaded trace.
-  if (relativePath === '/contexts' || relativePath.startsWith('/snapshotInfo/') || relativePath.startsWith('/closest-screenshot/') || relativePath.startsWith('/sha1/')) {
+  if (relativePath === '/contexts' || relativePath.startsWith('/snapshotInfo/') || relativePath.startsWith('/closest-screenshot/') || relativePath.startsWith('/file/')) {
     if (!client)
       return new Response('Sub-resource without a client', { status: 500 });
 
@@ -212,19 +218,23 @@ async function doFetch(event: FetchEvent): Promise<Response> {
     }
 
     if (relativePath.startsWith('/snapshotInfo/')) {
-      const pageOrFrameId = relativePath.substring('/snapshotInfo/'.length);
-      return loadedTrace!.snapshotServer.serveSnapshotInfo(pageOrFrameId, url.searchParams);
+      const callId = decodeURIComponent(relativePath.substring('/snapshotInfo/'.length));
+      return loadedTrace!.snapshotServer.serveSnapshotInfo(callId, url.searchParams);
     }
 
     if (relativePath.startsWith('/closest-screenshot/')) {
-      const pageOrFrameId = relativePath.substring('/closest-screenshot/'.length);
-      return loadedTrace!.snapshotServer.serveClosestScreenshot(pageOrFrameId, url.searchParams);
+      const callId = decodeURIComponent(relativePath.substring('/closest-screenshot/'.length));
+      return loadedTrace!.snapshotServer.serveClosestScreenshot(callId, url.searchParams);
     }
 
-    if (relativePath.startsWith('/sha1/')) {
-      const blob = await loadedTrace!.traceLoader.resourceForSha1(relativePath.slice('/sha1/'.length));
+    if (relativePath.startsWith('/file/')) {
+      // The trace viewer never shows these files in a frame. Only a snapshot that navigates itself does.
+      // A trace viewer that is in a frame itself still downloads attachments, and a download has a file name.
+      if (['iframe', 'frame', 'embed', 'object'].includes(request.destination) && !url.searchParams.has('dn'))
+        return new Response(null, { status: 403 });
+      const blob = await loadedTrace!.traceLoader.resourceEntry(relativePath.slice('/file/'.length));
       if (blob)
-        return new Response(blob, { status: 200, headers: downloadHeaders(url.searchParams) });
+        return new Response(blob, { status: 200, headers: fileHeaders(url.searchParams) });
       return new Response(null, { status: 404 });
     }
   }
@@ -233,12 +243,26 @@ async function doFetch(event: FetchEvent): Promise<Response> {
   return fetch(event.request);
 }
 
-function downloadHeaders(searchParams: URLSearchParams): Headers | undefined {
+// Reading resets the counters, so every response is a delta.
+function takeCoverage(): IstanbulCoverage {
+  const coverage: IstanbulCoverage = (self as any).__coverage__ || {};
+  const result = JSON.parse(JSON.stringify(coverage));
+  for (const file of Object.values(coverage)) {
+    takeCounters(file.s);
+    takeCounters(file.f);
+    takeBranchCounters(file.b);
+  }
+  return result;
+}
+
+function fileHeaders(searchParams: URLSearchParams): Headers {
+  const headers = new Headers();
+  // Trace files can have content from the pages under test. Do not run them as pages in the trace viewer origin.
+  headers.set('Content-Security-Policy', 'sandbox');
   const name = searchParams.get('dn');
   const contentType = searchParams.get('dct');
   if (!name)
-    return;
-  const headers = new Headers();
+    return headers;
   headers.set('Content-Disposition', `attachment; filename="attachment"; filename*=UTF-8''${encodeURIComponent(name)}`);
   if (contentType)
     headers.set('Content-Type', contentType);

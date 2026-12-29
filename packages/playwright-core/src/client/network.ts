@@ -14,31 +14,36 @@
  * limitations under the License.
  */
 
+import fs from 'fs';
+
 import { assert } from '@isomorphic/assert';
 import { headersObjectToArray } from '@isomorphic/headers';
 import { resolveGlobToRegexPattern, serializeURLMatch, urlMatches } from '@isomorphic/urlMatch';
 import { LongStandingScope, ManualPromise } from '@isomorphic/manualPromise';
 import { MultiMap } from '@isomorphic/multimap';
-import { isString } from '@isomorphic/rtti';
-import { rewriteErrorMessage } from '@isomorphic/stackTrace';
+import { isRegExp, isString } from '@isomorphic/rtti';
+import { rewriteErrorMessage } from '@utils/stackTrace';
 import { getMimeTypeForPath } from '@isomorphic/mimeType';
+import { currentZone } from '@utils/zones';
 import { Worker } from './worker';
 import { Waiter } from './waiter';
 import { Frame } from './frame';
 import { APIResponse } from './fetch';
 import { Events } from './events';
 import { isTargetClosedError } from './errors';
-import { ChannelOwner } from './channelOwner';
+import { ChannelOwner, apiCall, internal } from './channelOwner';
+import { TimeoutSettings, kNoTimeout } from './timeoutSettings';
 
 import type { BrowserContext } from './browserContext';
+import type { EventEmitter } from './eventEmitter';
 import type { Page } from './page';
 import type { Headers, RemoteAddr, SecurityDetails, WaitForEventOptions } from './types';
 import type { Serializable } from '../../types/structs';
 import type * as api from '../../types/types';
 import type { HeadersArray } from '@isomorphic/types';
 import type { URLMatch } from '@isomorphic/urlMatch';
-import type * as channels from '@protocol/channels';
-import type { Platform, Zone } from '@isomorphic/platform';
+import type * as channels from './channels';
+import type { Zone } from '@utils/zones';
 
 export type NetworkCookie = {
   name: string,
@@ -68,6 +73,20 @@ export type ClearNetworkCookieOptions = {
   domain?: string | RegExp,
   path?: string | RegExp,
 };
+
+export function toClearCookiesParams(options: ClearNetworkCookieOptions): channels.BrowserContextClearCookiesParams {
+  return {
+    name: isString(options.name) ? options.name : undefined,
+    nameRegexSource: isRegExp(options.name) ? options.name.source : undefined,
+    nameRegexFlags: isRegExp(options.name) ? options.name.flags : undefined,
+    domain: isString(options.domain) ? options.domain : undefined,
+    domainRegexSource: isRegExp(options.domain) ? options.domain.source : undefined,
+    domainRegexFlags: isRegExp(options.domain) ? options.domain.flags : undefined,
+    path: isString(options.path) ? options.path : undefined,
+    pathRegexSource: isRegExp(options.path) ? options.path.source : undefined,
+    pathRegexFlags: isRegExp(options.path) ? options.path.flags : undefined,
+  };
+}
 
 type SerializedFallbackOverrides = {
   url?: string;
@@ -133,7 +152,7 @@ export class Request extends ChannelOwner<channels.RequestChannel> implements ap
   }
 
   postData(): string | null {
-    return (this._fallbackOverrides.postDataBuffer || this._initializer.postData)?.toString('utf-8') || null;
+    return (this._fallbackOverrides.postDataBuffer ?? this._initializer.postData)?.toString('utf-8') ?? null;
   }
 
   postDataBuffer(): Buffer | null {
@@ -174,32 +193,32 @@ export class Request extends ChannelOwner<channels.RequestChannel> implements ap
     if (this._fallbackOverrides.headers)
       return RawHeaders._fromHeadersObjectLossy(this._fallbackOverrides.headers);
 
-    if (!this._actualHeadersPromise) {
-      this._actualHeadersPromise = this._wrapApiCall(async () => {
-        return new RawHeaders((await this._channel.rawRequestHeaders()).headers);
-      }, { internal: true });
-    }
+    if (!this._actualHeadersPromise)
+      this._actualHeadersPromise = this._channel.rawRequestHeaders({}, kNoTimeout).then(result => new RawHeaders(result.headers));
     return await this._actualHeadersPromise;
   }
 
+  @internal
   async allHeaders(): Promise<Headers> {
     return (await this._actualHeaders()).headers();
   }
 
+  @internal
   async headersArray(): Promise<HeadersArray> {
     return (await this._actualHeaders()).headersArray();
   }
 
+  @internal
   async headerValue(name: string): Promise<string | null> {
     return (await this._actualHeaders()).get(name);
   }
 
   async response(): Promise<Response | null> {
-    return Response.fromNullable((await this._channel.response()).response);
+    return Response.fromNullable((await this._channel.response({}, kNoTimeout)).response);
   }
 
   async _internalResponse(): Promise<Response | null> {
-    return Response.fromNullable((await this._channel.response()).response);
+    return Response.fromNullable((await this._channel.response({}, kNoTimeout)).response);
   }
 
   existingResponse(): Response | null {
@@ -258,7 +277,7 @@ export class Request extends ChannelOwner<channels.RequestChannel> implements ap
     const response = await this.response();
     if (!response)
       throw new Error('Unable to fetch sizes for failed request');
-    return (await response._channel.sizes()).sizes;
+    return (await response._channel.sizes({}, kNoTimeout)).sizes;
   }
 
   _setResponseEndTiming(responseEndTiming: number) {
@@ -298,8 +317,8 @@ export class Request extends ChannelOwner<channels.RequestChannel> implements ap
 
 export class Route extends ChannelOwner<channels.RouteChannel> implements api.Route {
   private _handlingPromise: ManualPromise<boolean> | null = null;
+  private _didThrowPromise: ManualPromise<void> | null = null;
   _context!: BrowserContext;
-  _didThrow: boolean = false;
 
   static from(route: channels.RouteChannel): Route {
     return (route as any)._object;
@@ -320,9 +339,10 @@ export class Route extends ChannelOwner<channels.RouteChannel> implements api.Ro
     return await this.request()._targetClosedScope().safeRace(promise);
   }
 
-  async _startHandling(): Promise<boolean> {
+  _startHandling(): { handledPromise: Promise<boolean>, didThrowPromise: Promise<void> } {
     this._handlingPromise = new ManualPromise();
-    return await this._handlingPromise;
+    this._didThrowPromise = new ManualPromise();
+    return { handledPromise: this._handlingPromise, didThrowPromise: this._didThrowPromise };
   }
 
   async fallback(options: FallbackOverrides = {}) {
@@ -333,20 +353,19 @@ export class Route extends ChannelOwner<channels.RouteChannel> implements api.Ro
 
   async abort(errorCode?: string) {
     await this._handleRoute(async () => {
-      await this._raceWithTargetClose(this._channel.abort({ errorCode }));
+      await this._raceWithTargetClose(this._channel.abort({ errorCode }, kNoTimeout));
     });
   }
 
   async _redirectNavigationRequest(url: string) {
     await this._handleRoute(async () => {
-      await this._raceWithTargetClose(this._channel.redirectNavigationRequest({ url }));
+      await this._raceWithTargetClose(this._channel.redirectNavigationRequest({ url }, kNoTimeout));
     });
   }
 
-  async fetch(options: FallbackOverrides & { maxRedirects?: number, maxRetries?: number, timeout?: number } = {}): Promise<APIResponse> {
-    return await this._wrapApiCall(async () => {
-      return await this._context.request._innerFetch({ request: this.request(), data: options.postData, ...options });
-    });
+  @apiCall()
+  async fetch(options: FallbackOverrides & { maxRedirects?: number, maxRetries?: number, timeout?: number, signal?: AbortSignal } = {}): Promise<APIResponse> {
+    return await this._context.request._innerFetch({ request: this.request(), data: options.postData, ...options });
   }
 
   async fulfill(options: { response?: api.APIResponse, status?: number, headers?: Headers, contentType?: string, body?: string | Buffer, json?: any, path?: string } = {}) {
@@ -357,11 +376,12 @@ export class Route extends ChannelOwner<channels.RouteChannel> implements api.Ro
 
   private async _handleRoute(callback: () => Promise<void>) {
     this._checkNotHandled();
+    const didThrowPromise = this._didThrowPromise!;
     try {
       await callback();
       this._reportHandled(true);
     } catch (e) {
-      this._didThrow = true;
+      didThrowPromise.resolve();
       throw e;
     }
   }
@@ -389,7 +409,7 @@ export class Route extends ChannelOwner<channels.RouteChannel> implements api.Ro
     let isBase64 = false;
     let length = 0;
     if (options.path) {
-      const buffer = await this._platform.fs().promises.readFile(options.path);
+      const buffer = await fs.promises.readFile(options.path);
       body = buffer.toString('base64');
       isBase64 = true;
       length = buffer.length;
@@ -407,8 +427,8 @@ export class Route extends ChannelOwner<channels.RouteChannel> implements api.Ro
       headers[header.toLowerCase()] = String(headersOption![header]);
     if (options.contentType)
       headers['content-type'] = String(options.contentType);
-    else if (options.json)
-      headers['content-type'] = 'application/json';
+    else if (options.json !== undefined)
+      headers['content-type'] ??= 'application/json';
     else if (options.path)
       headers['content-type'] = getMimeTypeForPath(options.path) || 'application/octet-stream';
     if (length && !('content-length' in headers))
@@ -420,7 +440,7 @@ export class Route extends ChannelOwner<channels.RouteChannel> implements api.Ro
       body,
       isBase64,
       fetchResponseUid
-    }));
+    }, kNoTimeout));
   }
 
   async continue(options: FallbackOverrides = {}) {
@@ -435,9 +455,14 @@ export class Route extends ChannelOwner<channels.RouteChannel> implements api.Ro
       throw new Error('Route is already handled!');
   }
 
+  _isHandled(): boolean {
+    return !this._handlingPromise;
+  }
+
   _reportHandled(done: boolean) {
     const chain = this._handlingPromise!;
     this._handlingPromise = null;
+    this._didThrowPromise = null;
     chain.resolve(done);
   }
 
@@ -449,7 +474,7 @@ export class Route extends ChannelOwner<channels.RouteChannel> implements api.Ro
       headers: options.headers ? headersObjectToArray(options.headers) : undefined,
       postData: options.postDataBuffer,
       isFallback,
-    }));
+    }, kNoTimeout));
   }
 }
 
@@ -490,14 +515,14 @@ export class WebSocketRoute extends ChannelOwner<channels.WebSocketRouteChannel>
       },
 
       close: async (options: { code?: number, reason?: string } = {}) => {
-        await this._channel.closeServer({ ...options, wasClean: true }).catch(() => {});
+        await this._channel.closeServer({ ...options, wasClean: true }, kNoTimeout).catch(() => {});
       },
 
       send: (message: string | Buffer) => {
         if (isString(message))
-          this._channel.sendToServer({ message, isBase64: false }).catch(() => {});
+          this._channel.sendToServer({ message, isBase64: false }, kNoTimeout).catch(() => {});
         else
-          this._channel.sendToServer({ message: message.toString('base64'), isBase64: true }).catch(() => {});
+          this._channel.sendToServer({ message: message.toString('base64'), isBase64: true }, kNoTimeout).catch(() => {});
       },
 
       async [Symbol.asyncDispose]() {
@@ -509,28 +534,28 @@ export class WebSocketRoute extends ChannelOwner<channels.WebSocketRouteChannel>
       if (this._onPageMessage)
         this._onPageMessage(isBase64 ? Buffer.from(message, 'base64') : message);
       else if (this._connected)
-        this._channel.sendToServer({ message, isBase64 }).catch(() => {});
+        this._channel.sendToServer({ message, isBase64 }, kNoTimeout).catch(() => {});
     });
 
     this._channel.on('messageFromServer', ({ message, isBase64 }) => {
       if (this._onServerMessage)
         this._onServerMessage(isBase64 ? Buffer.from(message, 'base64') : message);
       else
-        this._channel.sendToPage({ message, isBase64 }).catch(() => {});
+        this._channel.sendToPage({ message, isBase64 }, kNoTimeout).catch(() => {});
     });
 
     this._channel.on('closePage', ({ code, reason, wasClean }) => {
       if (this._onPageClose)
         this._onPageClose(code, reason);
       else
-        this._channel.closeServer({ code, reason, wasClean }).catch(() => {});
+        this._channel.closeServer({ code, reason, wasClean }, kNoTimeout).catch(() => {});
     });
 
     this._channel.on('closeServer', ({ code, reason, wasClean }) => {
       if (this._onServerClose)
         this._onServerClose(code, reason);
       else
-        this._channel.closePage({ code, reason, wasClean }).catch(() => {});
+        this._channel.closePage({ code, reason, wasClean }, kNoTimeout).catch(() => {});
     });
   }
 
@@ -543,22 +568,22 @@ export class WebSocketRoute extends ChannelOwner<channels.WebSocketRouteChannel>
   }
 
   async close(options: { code?: number, reason?: string } = {}) {
-    await this._channel.closePage({ ...options, wasClean: true }).catch(() => {});
+    await this._channel.closePage({ ...options, wasClean: true }, kNoTimeout).catch(() => {});
   }
 
   connectToServer() {
     if (this._connected)
       throw new Error('Already connected to the server');
     this._connected = true;
-    this._channel.connect().catch(() => {});
+    this._channel.connect({}, kNoTimeout).catch(() => {});
     return this._server;
   }
 
   send(message: string | Buffer) {
     if (isString(message))
-      this._channel.sendToPage({ message, isBase64: false }).catch(() => {});
+      this._channel.sendToPage({ message, isBase64: false }, kNoTimeout).catch(() => {});
     else
-      this._channel.sendToPage({ message: message.toString('base64'), isBase64: true }).catch(() => {});
+      this._channel.sendToPage({ message: message.toString('base64'), isBase64: true }, kNoTimeout).catch(() => {});
   }
 
   onMessage(handler: (message: string | Buffer) => any) {
@@ -578,7 +603,7 @@ export class WebSocketRoute extends ChannelOwner<channels.WebSocketRouteChannel>
       return;
     // Ensure that websocket is "open" and can send messages without an actual server connection.
     // If this happens after the page has been closed, ignore the error.
-    await this._channel.ensureOpened().catch(() => {});
+    await this._channel.ensureOpened({}, kNoTimeout).catch(() => {});
   }
 }
 
@@ -698,7 +723,7 @@ export class Response extends ChannelOwner<channels.ResponseChannel> implements 
   async _actualHeaders(): Promise<RawHeaders> {
     if (!this._actualHeadersPromise) {
       this._actualHeadersPromise = (async () => {
-        return new RawHeaders((await this._channel.rawResponseHeaders()).headers);
+        return new RawHeaders((await this._channel.rawResponseHeaders({}, kNoTimeout)).headers);
       })();
     }
     return await this._actualHeadersPromise;
@@ -725,7 +750,7 @@ export class Response extends ChannelOwner<channels.ResponseChannel> implements 
   }
 
   async body(): Promise<Buffer> {
-    return (await this._channel.body()).binary;
+    return (await this._channel.body({}, kNoTimeout)).binary;
   }
 
   async text(): Promise<string> {
@@ -747,20 +772,21 @@ export class Response extends ChannelOwner<channels.ResponseChannel> implements 
   }
 
   async serverAddr(): Promise<RemoteAddr|null> {
-    return (await this._channel.serverAddr()).value || null;
+    return (await this._channel.serverAddr({}, kNoTimeout)).value || null;
   }
 
   async securityDetails(): Promise<SecurityDetails|null> {
-    return (await this._channel.securityDetails()).value || null;
+    return (await this._channel.securityDetails({}, kNoTimeout)).value || null;
   }
 
   async httpVersion(): Promise<string> {
-    return (await this._channel.httpVersion()).value;
+    return (await this._channel.httpVersion({}, kNoTimeout)).value;
   }
 }
 
 export class WebSocket extends ChannelOwner<channels.WebSocketChannel> implements api.WebSocket {
-  private _page: Page;
+  private _page: Page | undefined;
+  private _worker: Worker | undefined;
   private _isClosed: boolean;
 
   static from(webSocket: channels.WebSocketChannel): WebSocket {
@@ -770,7 +796,8 @@ export class WebSocket extends ChannelOwner<channels.WebSocketChannel> implement
   constructor(parent: ChannelOwner, type: string, guid: string, initializer: channels.WebSocketInitializer) {
     super(parent, type, guid, initializer);
     this._isClosed = false;
-    this._page = parent as Page;
+    this._worker = parent instanceof Worker ? parent : undefined;
+    this._page = this._worker ? this._worker._page : parent as Page;
     this._channel.on('frameSent', event => {
       if (event.opcode === 1)
         this.emit(Events.WebSocket.FrameSent, { payload: event.data });
@@ -798,21 +825,24 @@ export class WebSocket extends ChannelOwner<channels.WebSocketChannel> implement
     return this._isClosed;
   }
 
+  @apiCall()
   async waitForEvent(event: string, optionsOrPredicate: WaitForEventOptions = {}): Promise<any> {
-    return await this._wrapApiCall(async () => {
-      const timeout = this._page._timeoutSettings.timeout(typeof optionsOrPredicate === 'function' ? {} : optionsOrPredicate);
-      const predicate = typeof optionsOrPredicate === 'function' ? optionsOrPredicate : optionsOrPredicate.predicate;
-      const waiter = Waiter.createForEvent(this, event);
-      waiter.rejectOnTimeout(timeout, `Timeout ${timeout}ms exceeded while waiting for event "${event}"`);
-      if (event !== Events.WebSocket.Error)
-        waiter.rejectOnEvent(this, Events.WebSocket.Error, new Error('Socket error'));
-      if (event !== Events.WebSocket.Close)
-        waiter.rejectOnEvent(this, Events.WebSocket.Close, new Error('Socket closed'));
-      waiter.rejectOnEvent(this._page, Events.Page.Close, () => this._page._closeErrorWithReason());
-      const result = await waiter.waitForEvent(this, event, predicate as any);
-      waiter.dispose();
-      return result;
-    });
+    const timeoutSettings = this._page?._timeoutSettings ?? this._worker?._context?._timeoutSettings ?? new TimeoutSettings();
+    const timeoutOptions = timeoutSettings.timeout(typeof optionsOrPredicate === 'function' ? {} : optionsOrPredicate);
+    const predicate = typeof optionsOrPredicate === 'function' ? optionsOrPredicate : optionsOrPredicate.predicate;
+    const waiter = Waiter.createForEvent(this, event);
+    waiter.rejectOnTimeout(timeoutOptions, `Timeout ${timeoutOptions.timeout}ms exceeded while waiting for event "${event}"`);
+    if (event !== Events.WebSocket.Error)
+      waiter.rejectOnEvent(this, Events.WebSocket.Error, new Error('Socket error'));
+    if (event !== Events.WebSocket.Close)
+      waiter.rejectOnEvent(this, Events.WebSocket.Close, new Error('Socket closed'));
+    if (this._page)
+      waiter.rejectOnEvent(this._page, Events.Page.Close, () => this._page!._closeErrorWithReason());
+    if (this._worker)
+      waiter.rejectOnEvent(this._worker, Events.Worker.Close, () => this._worker!._closeErrorWithReason());
+    const result = await waiter.waitForEvent(this, event, predicate as any);
+    waiter.dispose();
+    return result;
   }
 }
 
@@ -831,15 +861,15 @@ export class RouteHandler {
   readonly url: URLMatch;
   readonly handler: RouteHandlerCallback;
   private _ignoreException: boolean = false;
-  private _activeInvocations: Set<{ complete: Promise<void>, route: Route }> = new Set();
+  private _activeInvocations = new Set<ManualPromise<void>>();
   private _savedZone: Zone;
 
-  constructor(platform: Platform, baseURL: string | undefined, url: URLMatch, handler: RouteHandlerCallback, times: number = Number.MAX_SAFE_INTEGER) {
+  constructor(baseURL: string | undefined, url: URLMatch, handler: RouteHandlerCallback, times: number = Number.MAX_SAFE_INTEGER) {
     this._baseURL = baseURL;
     this._times = times;
     this.url = url;
     this.handler = handler;
-    this._savedZone = platform.zones.current().pop();
+    this._savedZone = currentZone().without('apiZone');
     // Eagerly validate string globs so that invalid patterns throw at the call site
     // (e.g. page.route()) rather than silently aborting requests later.
     if (typeof url === 'string')
@@ -865,15 +895,17 @@ export class RouteHandler {
     return urlMatches(this._baseURL, requestURL, this.url);
   }
 
-  public async handle(route: Route): Promise<boolean> {
-    return await this._savedZone.run(async () => this._handleImpl(route));
+  // The owner is the page or the context that the route was added to.
+  public async handle(route: Route, owner: EventEmitter): Promise<boolean> {
+    return await this._savedZone.run(async () => this._handleImpl(route, owner));
   }
 
-  private async _handleImpl(route: Route): Promise<boolean> {
-    const handlerInvocation = { complete: new ManualPromise(), route } ;
-    this._activeInvocations.add(handlerInvocation);
+  private async _handleImpl(route: Route, owner: EventEmitter): Promise<boolean> {
+    const { handledPromise, didThrowPromise } = route._startHandling();
+    const complete = new ManualPromise<void>();
+    this._activeInvocations.add(complete);
     try {
-      return await this._handleInternal(route);
+      return await this._handleInternal(route, handledPromise, didThrowPromise, complete);
     } catch (e) {
       // If the handler was stopped (without waiting for completion), we ignore all exceptions.
       if (this._ignoreException)
@@ -883,10 +915,18 @@ export class RouteHandler {
         // Give user a hint!
         rewriteErrorMessage(e, `"${e.message}" while running route callback.\nConsider awaiting \`await page.unrouteAll({ behavior: 'ignoreErrors' })\`\nbefore the end of the test to ignore remaining routes in flight.`);
       }
-      throw e;
+      if (!owner.listenerCount('error'))
+        throw e;
+      owner.emit('error', e);
+      // The handler has completed the request or fell back before it failed.
+      if (route._isHandled())
+        return await handledPromise;
+      // Abort the request, so that a handler that blocks requests does not let them through.
+      await route.abort().catch(() => {});
+      return true;
     } finally {
-      handlerInvocation.complete.resolve();
-      this._activeInvocations.delete(handlerInvocation);
+      complete.resolve();
+      this._activeInvocations.delete(complete);
     }
   }
 
@@ -895,27 +935,21 @@ export class RouteHandler {
     // - wait for the current handler invocations to finish
     // - or do not wait, if the user opted out of it, but swallow all exceptions
     //   that happen after the unroute/close.
-    if (behavior === 'ignoreErrors') {
+    if (behavior === 'ignoreErrors')
       this._ignoreException = true;
-    } else {
-      const promises = [];
-      for (const activation of this._activeInvocations) {
-        if (!activation.route._didThrow)
-          promises.push(activation.complete);
-      }
-      await Promise.all(promises);
-    }
+    else
+      await Promise.all(this._activeInvocations);
   }
 
-  private async _handleInternal(route: Route): Promise<boolean> {
+  private async _handleInternal(route: Route, handledPromise: Promise<boolean>, didThrowPromise: Promise<void>, complete: ManualPromise<void>): Promise<boolean> {
     ++this.handledCount;
-    const handledPromise = route._startHandling();
     // Extract handler into a variable to avoid [RouteHandler.handler] in the stack.
     const handler = this.handler;
-    const [handled] = await Promise.all([
-      handledPromise,
-      handler(route, route.request()),
-    ]);
+    const handlerPromise = Promise.resolve(handler(route, route.request()));
+    // unrouteAll({ behavior: 'wait' }) does not wait for a handler that has returned after its route call failed,
+    // because such a handler usually does not complete the request. The handler can still complete it later.
+    Promise.all([handlerPromise, didThrowPromise]).then(() => complete.resolve(), () => {});
+    const [handled] = await Promise.all([handledPromise, handlerPromise]);
     return handled;
   }
 

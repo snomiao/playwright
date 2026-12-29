@@ -57,6 +57,21 @@ class Workspace {
     return this._packages;
   }
 
+  /**
+   * Public packages, each listed after the workspace packages it depends on.
+   * @returns {PWPackage[]}
+   */
+  publicPackagesInDependencyOrder() {
+    const ordered = new Set();
+    const visit = pkg => {
+      for (const dep of Object.keys(pkg.packageJSON.dependencies || {}))
+        this._packages.filter(p => p.name === dep).forEach(visit);
+      ordered.add(pkg);
+    };
+    this._packages.forEach(visit);
+    return [...ordered].filter(pkg => !pkg.isPrivate);
+  }
+
   async version() {
     const workspacePackageJSON = await readJSON(path.join(this._rootDir, 'package.json'));
     return workspacePackageJSON.version;
@@ -194,26 +209,6 @@ const workspace = new Workspace(ROOT_PATH, [
     path: path.join(ROOT_PATH, 'packages', 'playwright-browser-chromium'),
     files: LICENCE_FILES,
   }),
-  new PWPackage({
-    name: '@playwright/experimental-ct-core',
-    path: path.join(ROOT_PATH, 'packages', 'playwright-ct-core'),
-    files: ['LICENSE'],
-  }),
-  new PWPackage({
-    name: '@playwright/experimental-ct-react',
-    path: path.join(ROOT_PATH, 'packages', 'playwright-ct-react'),
-    files: ['LICENSE'],
-  }),
-  new PWPackage({
-    name: '@playwright/experimental-ct-react17',
-    path: path.join(ROOT_PATH, 'packages', 'playwright-ct-react17'),
-    files: ['LICENSE'],
-  }),
-  new PWPackage({
-    name: '@playwright/experimental-ct-vue',
-    path: path.join(ROOT_PATH, 'packages', 'playwright-ct-vue'),
-    files: ['LICENSE'],
-  }),
 ]);
 
 if (require.main === module) {
@@ -239,10 +234,9 @@ async function parseCLI() {
         die(`\n  ERROR: package-lock.json lockfileVersion must be 3`);
     },
     '--list-public-package-paths': () => {
-      for (const pkg of workspace.packages()) {
-        if (!pkg.isPrivate)
-          console.log(pkg.path);
-      }
+      // Dependency order: packages are published, and their dist-tags moved, after their dependencies.
+      for (const pkg of workspace.publicPackagesInDependencyOrder())
+        console.log(pkg.path);
     },
     '--get-version': async (version) => {
       console.log(await workspace.version());

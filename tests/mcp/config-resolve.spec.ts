@@ -17,13 +17,26 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { mock } from 'node:test';
+
+import { Command } from 'commander';
 
 import { test, expect } from './fixtures';
 
 import { tools } from '../../packages/playwright-core/lib/coreBundle';
 import type { Config } from '../../packages/playwright-core/src/tools/mcp/config.d';
 
-const { resolveCLIConfigForCLI, resolveCLIConfigForMCP, isSystemDirectory, outputDir } = tools;
+const { decorateMCPCommand, resolveCLIConfigForCLI, resolveCLIConfigForMCP, isSystemDirectory, outputDir } = tools;
+
+// Parses the command line the same way the mcp server entry point does, without starting the server.
+async function parseCLIOptions(argv: string[]): Promise<any> {
+  const command = new Command();
+  decorateMCPCommand(command);
+  let options: any;
+  command.action(o => { options = o; });
+  await command.parseAsync(argv, { from: 'user' });
+  return options;
+}
 
 // Empty env to isolate tests from the host environment.
 const emptyEnv = {};
@@ -83,6 +96,25 @@ test.describe('browserName and channel', () => {
     expect(config.browser.launchOptions.channel).toBeUndefined();
   });
 
+  test('malformed JSON config throws instead of falling back to INI', {
+    annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/41893' },
+  }, async ({}, testInfo) => {
+    const configFile = testInfo.outputPath('config.json');
+    // Trailing comma makes this invalid JSON; it must not be silently parsed as INI.
+    await fs.promises.writeFile(configFile, '{ "browser": { "browserName": "firefox", } }');
+    await expect(resolveCLIConfigForMCP({ config: configFile }, emptyEnv)).rejects.toThrow();
+  });
+
+  test('INI config starting with a section header still parses', {
+    annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/41893' },
+  }, async ({}, testInfo) => {
+    const configFile = testInfo.outputPath('config.cfg');
+    // A leading `[section]` is INI, not JSON — it must not be treated as malformed JSON.
+    await fs.promises.writeFile(configFile, '[browser]\nbrowserName = firefox\n');
+    const config = await resolveCLIConfigForMCP({ config: configFile }, emptyEnv);
+    expect(config.browser.browserName).toBe('firefox');
+  });
+
   test('config file browserName + channel are both preserved', async ({}, testInfo) => {
     const configFile = testInfo.outputPath('config.json');
     const fileConfig: Config = {
@@ -107,6 +139,11 @@ test.describe('browserName and channel', () => {
 // ---------------------------------------------------------------------------
 
 test.describe('sandbox', () => {
+  test('chromium sandbox enabled by default', async () => {
+    const config = await resolveCLIConfigForMCP({}, emptyEnv);
+    expect(config.browser.launchOptions.chromiumSandbox).toBe(true);
+  });
+
   test('chromium sandbox enabled for chrome channel', async () => {
     const config = await resolveCLIConfigForMCP({ browser: 'chrome' }, emptyEnv);
     expect(config.browser.launchOptions.chromiumSandbox).toBe(true);
@@ -115,6 +152,19 @@ test.describe('sandbox', () => {
   test('chromium sandbox for chrome-for-testing channel', async () => {
     const config = await resolveCLIConfigForMCP({ browser: 'chromium' }, emptyEnv);
     expect(config.browser.launchOptions.channel).toBe('chrome-for-testing');
+    if (process.platform === 'linux')
+      expect(config.browser.launchOptions.chromiumSandbox).toBe(false);
+    else
+      expect(config.browser.launchOptions.chromiumSandbox).toBe(true);
+  });
+
+  test('chromium sandbox disabled for browserName chromium without channel', {
+    annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/42452' },
+  }, async ({}, testInfo) => {
+    const configFile = testInfo.outputPath('config.json');
+    await fs.promises.writeFile(configFile, JSON.stringify({ browser: { browserName: 'chromium' } }));
+    const config = await resolveCLIConfigForMCP({ config: configFile }, emptyEnv);
+    expect(config.browser.launchOptions.channel).toBeUndefined();
     if (process.platform === 'linux')
       expect(config.browser.launchOptions.chromiumSandbox).toBe(false);
     else
@@ -134,6 +184,22 @@ test.describe('sandbox', () => {
   test('explicit --no-sandbox overrides default', async () => {
     const config = await resolveCLIConfigForMCP({ browser: 'chrome', sandbox: false }, emptyEnv);
     expect(config.browser.launchOptions.chromiumSandbox).toBe(false);
+  });
+
+  test('--sandbox on the command line enables the sandbox', async () => {
+    const config = await resolveCLIConfigForMCP(await parseCLIOptions(['--browser=chromium', '--sandbox']), emptyEnv);
+    expect(config.browser.launchOptions.channel).toBe('chrome-for-testing');
+    expect(config.browser.launchOptions.chromiumSandbox).toBe(true);
+  });
+
+  test('--no-sandbox on the command line disables the sandbox', async () => {
+    const config = await resolveCLIConfigForMCP(await parseCLIOptions(['--browser=chrome', '--no-sandbox']), emptyEnv);
+    expect(config.browser.launchOptions.chromiumSandbox).toBe(false);
+  });
+
+  test('no sandbox flag on the command line leaves the value unset', async () => {
+    const options = await parseCLIOptions(['--browser=chrome']);
+    expect(options.sandbox).toBeUndefined();
   });
 });
 
@@ -189,6 +255,77 @@ test.describe('viewport', () => {
   });
 });
 
+test('config file preserves context media preferences', async ({}, testInfo) => {
+  const configFile = testInfo.outputPath('config.json');
+  const fileConfig: Config = {
+    browser: {
+      contextOptions: {
+        colorScheme: 'dark',
+        contrast: 'more',
+        forcedColors: 'active',
+        reducedMotion: 'reduce',
+      },
+    },
+  };
+  await fs.promises.writeFile(configFile, JSON.stringify(fileConfig));
+  const config = await resolveCLIConfigForMCP({ config: configFile }, emptyEnv);
+  expect(config.browser.contextOptions).toMatchObject(fileConfig.browser!.contextOptions!);
+});
+
+test.describe('device emulation', () => {
+  test('--mobile defaults to a Chromium mobile device', async () => {
+    const config = await resolveCLIConfigForMCP({ mobile: true }, emptyEnv);
+    expect(config.browser.contextOptions.isMobile).toBe(true);
+    expect(config.browser.contextOptions.userAgent).toContain('Pixel 10');
+  });
+
+  test('--mobile with a Chromium channel picks a Chromium mobile device', async () => {
+    const config = await resolveCLIConfigForMCP({ mobile: true, browser: 'msedge' }, emptyEnv);
+    expect(config.browser.contextOptions.isMobile).toBe(true);
+    expect(config.browser.contextOptions.userAgent).toContain('Pixel 10');
+  });
+
+  test('--mobile with WebKit picks a WebKit mobile device', async () => {
+    const config = await resolveCLIConfigForMCP({ mobile: true, browser: 'webkit' }, emptyEnv);
+    expect(config.browser.contextOptions.isMobile).toBe(true);
+    expect(config.browser.contextOptions.userAgent).toContain('iPhone');
+  });
+
+  test('explicit viewport still wins over --mobile', {
+    annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-mcp/issues/1834' },
+  }, async () => {
+    const defaults = await resolveCLIConfigForMCP({ mobile: true }, emptyEnv);
+    const config = await resolveCLIConfigForMCP({ mobile: true, viewportSize: { width: 800, height: 600 }, userAgent: 'custom-agent' }, emptyEnv);
+    expect(config.browser.contextOptions.isMobile).toBe(true);
+    expect(config.browser.contextOptions.viewport).toEqual({ width: 800, height: 600 });
+    expect(config.browser.contextOptions.userAgent).toBe('custom-agent');
+    const nextConfig = await resolveCLIConfigForMCP({ mobile: true }, emptyEnv);
+    expect(nextConfig.browser.contextOptions).toEqual(defaults.browser.contextOptions);
+  });
+
+  test('--mobile via env var', async () => {
+    const config = await resolveCLIConfigForMCP({}, { PLAYWRIGHT_MCP_MOBILE: '1' });
+    expect(config.browser.contextOptions.isMobile).toBe(true);
+    expect(config.browser.contextOptions.userAgent).toContain('Pixel 10');
+  });
+
+  test('--mobile is rejected with Firefox', async () => {
+    await expect(resolveCLIConfigForMCP({ mobile: true, browser: 'firefox' }, emptyEnv))
+        .rejects.toThrow('--mobile is not supported with the Firefox browser.');
+  });
+
+  test('invalid device options are rejected', {
+    annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-mcp/issues/1834' },
+  }, async () => {
+    await expect(resolveCLIConfigForMCP({ mobile: true, device: 'iPhone 15' }, emptyEnv))
+        .rejects.toThrow('Cannot use --mobile together with --device');
+    await expect(resolveCLIConfigForMCP({ device: 'iPhone 99' }, emptyEnv))
+        .rejects.toThrow('Unknown device "iPhone 99"');
+    await expect(resolveCLIConfigForMCP({ device: 'iPhone 99', userAgent: 'custom-agent' }, emptyEnv))
+        .rejects.toThrow('Unknown device "iPhone 99"');
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Shared behavior — merge order and config file
 // ---------------------------------------------------------------------------
@@ -218,22 +355,136 @@ test.describe('merge order', () => {
     expect(config.browser.isolated).toBe(true);
   });
 
-  test('env overrides config file', async ({}, testInfo) => {
+  test('INI config preserves string map values', {
+    annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44719' },
+  }, async ({}, testInfo) => {
+    const configFile = testInfo.outputPath('config.ini');
+    await fs.promises.writeFile(configFile, `
+      secrets.PIN = "0123"
+      secrets.ZERO = 0
+      secrets.ENABLED = false
+      browser.contextOptions.extraHTTPHeaders.X-Id = 42
+      browser.cdpHeaders.X-Token = "007"
+      browser.launchOptions.env.FOO = 1e3
+      browser.remoteEndpoint.headers.X-Remote = 42
+      timeouts.action = 12345
+      browser.contextOptions.javaScriptEnabled = false
+    `);
+    const config = await resolveCLIConfigForMCP({ config: configFile }, emptyEnv);
+    expect(config).toMatchObject({
+      secrets: { PIN: '0123', ZERO: '0', ENABLED: 'false' },
+      browser: {
+        contextOptions: { extraHTTPHeaders: { 'X-Id': '42' }, javaScriptEnabled: false },
+        cdpHeaders: { 'X-Token': '007' },
+        launchOptions: { env: { FOO: '1e3' } },
+        remoteEndpoint: { headers: { 'X-Remote': '42' } },
+      },
+      timeouts: { action: 12345 },
+    });
+  });
+
+  test('config file paths resolve against the config dir, cli and env paths against cwd', {
+    annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-mcp/issues/1836' },
+  }, async ({}, testInfo) => {
+    const configDir = testInfo.outputPath('config');
+    await fs.promises.mkdir(configDir);
+    const configFile = path.join(configDir, 'config.json');
+    const fileConfig: Config = {
+      outputDir: 'artifacts',
+      browser: {
+        userDataDir: 'profile',
+        launchOptions: {
+          executablePath: 'browser',
+          tracesDir: 'traces',
+          downloadsPath: 'downloads',
+          artifactsDir: testInfo.outputPath('absolute-artifacts'),
+        },
+        contextOptions: {
+          storageState: 'state.json',
+          recordHar: { path: 'recording.har' },
+          recordVideo: { dir: 'videos' },
+          clientCertificates: [{ origin: 'https://example.com', certPath: 'cert.pem', keyPath: 'key.pem', pfxPath: 'cert.pfx' }],
+        },
+      },
+    };
+    await fs.promises.writeFile(configFile, JSON.stringify(fileConfig));
+    const config = await resolveCLIConfigForMCP({ config: configFile }, emptyEnv);
+    expect(config.outputDir).toBe(path.join(configDir, 'artifacts'));
+    expect(config.browser).toMatchObject({
+      userDataDir: path.join(configDir, 'profile'),
+      launchOptions: {
+        executablePath: path.join(configDir, 'browser'),
+        tracesDir: path.join(configDir, 'traces'),
+        downloadsPath: path.join(configDir, 'downloads'),
+        artifactsDir: testInfo.outputPath('absolute-artifacts'),
+      },
+      contextOptions: {
+        storageState: path.join(configDir, 'state.json'),
+        recordHar: { path: path.join(configDir, 'recording.har') },
+        recordVideo: { dir: path.join(configDir, 'videos') },
+        clientCertificates: [{
+          origin: 'https://example.com',
+          certPath: path.join(configDir, 'cert.pem'),
+          keyPath: path.join(configDir, 'key.pem'),
+          pfxPath: path.join(configDir, 'cert.pfx'),
+        }],
+      },
+    });
+
+    const overridden = await resolveCLIConfigForMCP({
+      config: configFile, outputDir: 'cli-output', executablePath: 'cli-browser',
+    }, {
+      PLAYWRIGHT_MCP_USER_DATA_DIR: 'env-profile',
+      PLAYWRIGHT_MCP_STORAGE_STATE: 'env-state.json',
+    });
+    expect(overridden.outputDir).toBe(path.resolve('cli-output'));
+    expect(overridden.browser.launchOptions.executablePath).toBe(path.resolve('cli-browser'));
+    expect(overridden.browser.userDataDir).toBe(path.resolve('env-profile'));
+    expect(overridden.browser.contextOptions.storageState).toBe(path.resolve('env-state.json'));
+  });
+
+  test('inline storage state in the config file is kept', async ({}, testInfo) => {
     const configFile = testInfo.outputPath('config.json');
-    await fs.promises.writeFile(configFile, JSON.stringify({ timeouts: { navigation: 1000 } }));
-    const config = await resolveCLIConfigForMCP({ config: configFile }, {
+    const storageState = { cookies: [], origins: [] };
+    await fs.promises.writeFile(configFile, JSON.stringify({ browser: { contextOptions: { storageState } } }));
+    const config = await resolveCLIConfigForMCP({ config: configFile }, emptyEnv);
+    expect(config.browser.contextOptions.storageState).toEqual(storageState);
+  });
+
+  test('symlinked config file resolves paths next to the real file', async ({}, testInfo) => {
+    test.skip(process.platform === 'win32', 'Creating symlinks requires elevated privileges on Windows.');
+    const realDir = testInfo.outputPath('real');
+    const linkDir = testInfo.outputPath('link');
+    await fs.promises.mkdir(realDir);
+    await fs.promises.mkdir(linkDir);
+    await fs.promises.writeFile(path.join(realDir, 'config.json'), JSON.stringify({ browser: { contextOptions: { storageState: 'state.json' } } }));
+    await fs.promises.symlink(path.join(realDir, 'config.json'), path.join(linkDir, 'config.json'));
+    const config = await resolveCLIConfigForMCP({ config: path.join(linkDir, 'config.json') }, emptyEnv);
+    expect(config.browser.contextOptions.storageState).toBe(path.join(realDir, 'state.json'));
+  });
+
+  test('env overrides config file', {
+    annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43038' },
+  }, async ({}, testInfo) => {
+    const configFile = testInfo.outputPath('config.json');
+    await fs.promises.writeFile(configFile, JSON.stringify({ timeouts: { navigation: 1000 }, tabGroup: true }));
+    const config = await resolveCLIConfigForMCP({ ...await parseCLIOptions([]), config: configFile }, {
       PLAYWRIGHT_MCP_TIMEOUT_NAVIGATION: '45000',
+      PLAYWRIGHT_MCP_NO_TAB_GROUP: '1',
     });
     expect(config.timeouts.navigation).toBe(45000);
+    expect(config.tabGroup).toBe(false);
   });
 
   test('cli overrides env', async () => {
-    const config = await resolveCLIConfigForMCP({ timeoutAction: 3000, browser: 'firefox' }, {
+    const config = await resolveCLIConfigForMCP({ ...await parseCLIOptions(['--no-tab-group']), timeoutAction: 3000, browser: 'firefox' }, {
       PLAYWRIGHT_MCP_TIMEOUT_ACTION: '9000',
       PLAYWRIGHT_MCP_BROWSER: 'webkit',
+      PLAYWRIGHT_MCP_NO_TAB_GROUP: '0',
     });
     expect(config.timeouts.action).toBe(3000);
     expect(config.browser.browserName).toBe('firefox');
+    expect(config.tabGroup).toBe(false);
   });
 
   test('file browser.cdpHeaders preserved when env unset', async ({}, testInfo) => {
@@ -247,6 +498,21 @@ test.describe('merge order', () => {
     await fs.promises.writeFile(configFile, JSON.stringify(fileConfig));
     const config = await resolveCLIConfigForMCP({ config: configFile }, emptyEnv);
     expect(config.browser.cdpHeaders).toEqual({ Authorization: 'Bearer token-from-file' });
+  });
+
+  test('env browser.cdpHeaders overrides config file and preserves colons in values', async ({}, testInfo) => {
+    const configFile = testInfo.outputPath('config.json');
+    const fileConfig: Config = {
+      browser: {
+        cdpEndpoint: 'ws://example.invalid',
+        cdpHeaders: { Authorization: 'Bearer token-from-file' },
+      },
+    };
+    await fs.promises.writeFile(configFile, JSON.stringify(fileConfig));
+    const config = await resolveCLIConfigForMCP({ config: configFile }, {
+      PLAYWRIGHT_MCP_CDP_HEADERS: 'X-Forwarded-Proto: value:with:colons',
+    });
+    expect(config.browser.cdpHeaders).toEqual({ 'X-Forwarded-Proto': 'value:with:colons' });
   });
 });
 
@@ -264,6 +530,25 @@ test.describe('validation', () => {
 // ---------------------------------------------------------------------------
 // Output directory — fallback for unsuitable cwd, throw on explicit system dir
 // ---------------------------------------------------------------------------
+
+test('outputDir checks Windows directory writability once per session', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44138' },
+}, ({}, testInfo) => {
+  test.skip(process.platform !== 'win32', 'Windows directory permissions require a write probe.');
+  const cwd = testInfo.outputPath('workspace');
+  fs.mkdirSync(cwd);
+  const options = { config: {}, cwd };
+  const writeFile = mock.method(fs, 'writeFileSync');
+  try {
+    expect(outputDir(options)).toBe(path.join(cwd, '.playwright-mcp'));
+    expect(outputDir(options)).toBe(path.join(cwd, '.playwright-mcp'));
+    expect(writeFile.mock.callCount()).toBe(1);
+    expect(outputDir({ config: {}, cwd })).toBe(path.join(cwd, '.playwright-mcp'));
+    expect(writeFile.mock.callCount()).toBe(2);
+  } finally {
+    writeFile.mock.restore();
+  }
+});
 
 test.describe('outputDir', () => {
   test.skip(process.platform === 'win32', 'POSIX-specific cases');
@@ -333,10 +618,21 @@ test.describe('resolveCLIConfigForMCP', () => {
   });
 
   test('cli timeout overrides defaults', async () => {
-    const config = await resolveCLIConfigForMCP({ timeoutAction: 10000, timeoutNavigation: 30000 }, emptyEnv);
+    const config = await resolveCLIConfigForMCP({ timeoutAction: 10000, timeoutNavigation: 30000, idleTimeout: 60000 }, emptyEnv);
     expect(config.timeouts.action).toBe(10000);
     expect(config.timeouts.navigation).toBe(30000);
     expect(config.timeouts.expect).toBe(5000);
+    expect(config.timeouts.idle).toBe(60000);
+  });
+
+  test('idle timeout is unset by default and comes from the config file or env', async ({}, testInfo) => {
+    expect((await resolveCLIConfigForMCP({}, emptyEnv)).timeouts.idle).toBeUndefined();
+
+    const configFile = testInfo.outputPath('config.json');
+    await fs.promises.writeFile(configFile, JSON.stringify({ timeouts: { idle: 1000 } }));
+    expect((await resolveCLIConfigForMCP({ config: configFile }, emptyEnv)).timeouts.idle).toBe(1000);
+
+    expect((await resolveCLIConfigForMCP({ config: configFile }, { ...emptyEnv, PLAYWRIGHT_MCP_IDLE_TIMEOUT: '2000' })).timeouts.idle).toBe(2000);
   });
 
   test('cli timeout overrides config file timeout', async ({}, testInfo) => {
@@ -513,6 +809,28 @@ test.describe('resolveCLIConfigForCLI - config file discovery', () => {
     await fs.promises.writeFile(configFile, JSON.stringify(fileConfig));
     const config = await resolveCLI(testInfo.outputPath('profiles'), 'default', { config: configFile }) as any;
     expect(config.network?.allowedOrigins).toEqual(['https://example.com']);
+  });
+
+  test('config file resolves relative paths against its directory', {
+    annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-mcp/issues/1836' },
+  }, async ({}, testInfo) => {
+    const configDir = testInfo.outputPath('config');
+    await fs.promises.mkdir(configDir);
+    const configFile = path.join(configDir, 'config.json');
+    await fs.promises.writeFile(configFile, JSON.stringify({ outputDir: 'artifacts', browser: { userDataDir: 'profile' } }));
+    const config = await resolveCLI(testInfo.outputPath('profiles'), 'default', { config: configFile });
+    expect(config.outputDir).toBe(path.join(configDir, 'artifacts'));
+    expect(config.browser.userDataDir).toBe(path.join(configDir, 'profile'));
+  });
+
+  test('global config resolves relative paths against its directory', async ({}, testInfo) => {
+    const fakeHome = testInfo.outputPath('home');
+    const globalConfigDir = path.join(fakeHome, '.playwright');
+    await fs.promises.mkdir(globalConfigDir, { recursive: true });
+    await fs.promises.writeFile(path.join(globalConfigDir, 'cli.config.json'), JSON.stringify({ outputDir: 'artifacts', browser: { userDataDir: 'profile' } }));
+    const config = await resolveCLIConfigForCLI(testInfo.outputPath('profiles'), 'default', {}, { PWTEST_CLI_GLOBAL_CONFIG: fakeHome });
+    expect(config.outputDir).toBe(path.join(globalConfigDir, 'artifacts'));
+    expect(config.browser.userDataDir).toBe(path.join(globalConfigDir, 'profile'));
   });
 });
 

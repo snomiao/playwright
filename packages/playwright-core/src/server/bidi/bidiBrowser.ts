@@ -23,6 +23,7 @@ import { bidiBytesValueToString } from './bidiNetworkManager';
 import { BidiPage, kPlaywrightBindingChannel } from './bidiPage';
 import { PageBinding } from '../page';
 import * as bidi from './third_party/bidiProtocol';
+import * as rawBidiInsertTextSource from '../../generated/bidiInsertTextSource';
 
 import type { RegisteredListener } from '@utils/eventsHelper';
 import type { BrowserOptions } from '../browser';
@@ -30,12 +31,21 @@ import type { SdkObject } from '../instrumentation';
 import type { InitScript, Page } from '../page';
 import type { ConnectionTransport } from '../transport';
 import type * as types from '../types';
+import type { HttpCredentials } from '@protocol/structs';
 import type { BidiSession } from './bidiConnection';
-import type * as channels from '@protocol/channels';
+import type * as channels from '../channels';
 
+
+export type BidiBrowserOptions = {
+  // Authenticate against a proxy with a Proxy-Authorization header on every request,
+  // or by answering the proxy's auth challenge with the credentials.
+  proxyAuthentication: 'header' | 'credentials',
+  shouldProxyLoopback?: (bypass: string | undefined) => boolean,
+};
 
 export class BidiBrowser extends Browser {
   private readonly _connection: BidiConnection;
+  readonly _bidiOptions: BidiBrowserOptions;
   readonly _browserSession: BidiSession;
   private _bidiSessionInfo!: bidi.Session.NewResult;
   readonly _contexts = new Map<string, BidiBrowserContext>();
@@ -43,8 +53,8 @@ export class BidiBrowser extends Browser {
   private readonly _eventListeners: RegisteredListener[];
   private _cacheBehavior: bidi.Network.SetCacheBehaviorParameters['cacheBehavior'] = 'default';
 
-  static async connect(parent: SdkObject, transport: ConnectionTransport, options: BrowserOptions): Promise<BidiBrowser> {
-    const browser = new BidiBrowser(parent, transport, options);
+  static async connect(parent: SdkObject, transport: ConnectionTransport, options: BrowserOptions, bidiOptions: BidiBrowserOptions): Promise<BidiBrowser> {
+    const browser = new BidiBrowser(parent, transport, options, bidiOptions);
     if ((options as any).__testHookOnConnectToBrowser)
       await (options as any).__testHookOnConnectToBrowser();
 
@@ -52,7 +62,7 @@ export class BidiBrowser extends Browser {
       capabilities: {
         alwaysMatch: {
           'acceptInsecureCerts': options.persistent?.internalIgnoreHTTPSErrors || options.persistent?.ignoreHTTPSErrors,
-          'proxy': getProxyConfiguration(options.originalLaunchOptions.proxyOverride ?? options.proxy),
+          'proxy': getProxyConfiguration(options.originalLaunchOptions.proxyOverride ?? options.proxy, bidiOptions),
           'unhandledPromptBehavior': {
             default: bidi.Session.UserPromptHandlerType.Ignore,
           },
@@ -87,14 +97,15 @@ export class BidiBrowser extends Browser {
       browser._defaultContext = context;
       await context.initialize();
       // Create default page as we cannot get access to the existing one.
-      const page = await browser._defaultContext.doCreateNewPage();
+      const page = await browser._defaultContext.doCreateNewPage({});
       await page.waitForInitializedOrError();
     }
     return browser;
   }
 
-  constructor(parent: SdkObject, transport: ConnectionTransport, options: BrowserOptions) {
+  constructor(parent: SdkObject, transport: ConnectionTransport, options: BrowserOptions, bidiOptions: BidiBrowserOptions) {
     super(parent, options);
+    this._bidiOptions = bidiOptions;
     this._connection = new BidiConnection(transport, this._onDisconnect.bind(this), options.protocolLogger, options.browserLogsCollector);
     this._browserSession = this._connection.browserSession;
     this._eventListeners = [
@@ -111,7 +122,7 @@ export class BidiBrowser extends Browser {
     const proxy = options.proxyOverride || options.proxy;
     const { userContext } = await this._browserSession.send('browser.createUserContext', {
       acceptInsecureCerts: options.internalIgnoreHTTPSErrors || options.ignoreHTTPSErrors,
-      proxy: getProxyConfiguration(proxy),
+      proxy: getProxyConfiguration(proxy, this._bidiOptions),
     });
     const context = new BidiBrowserContext(this, userContext, options);
     await context.initialize();
@@ -143,7 +154,7 @@ export class BidiBrowser extends Browser {
     }
   }
 
-  private _onBrowsingContextCreated(event: bidi.BrowsingContext.Info) {
+  private _onBrowsingContextCreated(event: bidi.BrowsingContext.ContextCreatedParameters) {
     if (event.parent) {
       const parentFrameId = event.parent;
       const page = this._findPageForFrame(parentFrameId);
@@ -164,10 +175,10 @@ export class BidiBrowser extends Browser {
       context = this._defaultContext as BidiBrowserContext;
     if (!context)
       return;
-    context.doGrantGlobalPermissionsForURL(event.url);
+    context.doGrantGlobalPermissionsForURL(event.url).catch(() => {});
     const session = this._connection.createMainFrameBrowsingContextSession(event.context);
     const opener = event.originalOpener && this._findPageForFrame(event.originalOpener);
-    const page = new BidiPage(context, session, opener || null);
+    const page = new BidiPage(context, session, opener || null, event.hasPlannedNavigation);
     page._page.mainFrame()._url = event.url;
     this._bidiPages.set(event.context, page);
   }
@@ -215,7 +226,8 @@ export class BidiBrowserContext extends BrowserContext {
 
   constructor(browser: BidiBrowser, browserContextId: string | undefined, options: types.BrowserContextOptions) {
     super(browser, options, browserContextId);
-    this.authenticateProxyViaHeader();
+    if (browser._bidiOptions.proxyAuthentication === 'header')
+      this.authenticateProxyViaHeader();
   }
 
   private _bidiPages() {
@@ -226,6 +238,7 @@ export class BidiBrowserContext extends BrowserContext {
     const promises: Promise<any>[] = [
       super.initialize(),
     ];
+    promises.push(this.extendInjectedScript(rawBidiInsertTextSource.source));
     const downloadBehavior: bidi.Browser.DownloadBehavior = this._options.acceptDownloads === 'accept' ?
       { type: 'allowed', destinationFolder: this._browser.options.downloadsPath } :
       { type: 'denied' };
@@ -234,6 +247,7 @@ export class BidiBrowserContext extends BrowserContext {
       userContexts: [this._userContextId()],
     }));
     promises.push(this.doUpdateDefaultViewport());
+    promises.push(this.doUpdateDefaultEmulatedMedia());
     if (this._options.geolocation)
       promises.push(this.setGeolocation(this._options.geolocation));
     if (this._options.locale) {
@@ -267,12 +281,16 @@ export class BidiBrowserContext extends BrowserContext {
     return this._bidiPages().map(bidiPage => bidiPage._page);
   }
 
-  override async doCreateNewPage(): Promise<Page> {
+  override async doCreateNewPage(options: { background?: boolean }): Promise<Page> {
     const { context } = await this._browser._browserSession.send('browsingContext.create', {
       type: bidi.BrowsingContext.CreateType.Window,
+      background: options.background,
       userContext: this._browserContextId,
     });
-    return this._browser._bidiPages.get(context)!._page;
+    const page = this._browser._bidiPages.get(context)!._page;
+    page.frameManager.frameLifecycleEvent(context, 'domcontentloaded');
+    page.frameManager.frameLifecycleEvent(context, 'load');
+    return page;
   }
 
   async doGetCookies(urls: string[]): Promise<channels.NetworkCookie[]> {
@@ -325,8 +343,11 @@ export class BidiBrowserContext extends BrowserContext {
   async doGrantPermissions(origin: string, permissions: string[]) {
     if (origin === 'null')
       return;
+    const protocolPermissions = permissions.flatMap(
+        permission => permission === 'local-network-access' ? ['local-network', 'loopback-network'] : permission
+    );
     const currentPermissions = this._originToPermissions.get(origin) || [];
-    const toGrant = permissions.filter(permission => !currentPermissions.includes(permission));
+    const toGrant = protocolPermissions.filter(permission => !currentPermissions.includes(permission));
     this._originToPermissions.set(origin, [...currentPermissions, ...toGrant]);
     if (origin === '*') {
       await Promise.all(this._bidiPages().flatMap(page =>
@@ -404,7 +425,7 @@ export class BidiBrowserContext extends BrowserContext {
     });
   }
 
-  async doSetHTTPCredentials(httpCredentials?: types.Credentials): Promise<void> {
+  async doSetHTTPCredentials(httpCredentials?: HttpCredentials[]): Promise<void> {
     this._options.httpCredentials = httpCredentials;
     for (const page of this.pages())
       await (page.delegate as BidiPage).updateHttpCredentials();
@@ -475,6 +496,17 @@ export class BidiBrowserContext extends BrowserContext {
   }
 
   override async doUpdateDefaultEmulatedMedia() {
+    const features = this._options;
+    const colorScheme =
+      features.colorScheme === 'no-override'
+        ? null
+        : features.colorScheme === 'no-preference'
+          ? undefined
+          : features.colorScheme;
+    await this._browser._browserSession.send('emulation.setMediaFeaturesOverride', {
+      features: { 'prefers-color-scheme': colorScheme },
+      userContexts: [this._userContextId()],
+    });
   }
 
   override async doExposePlaywrightBinding() {
@@ -506,8 +538,6 @@ export class BidiBrowserContext extends BrowserContext {
     }));
     await Promise.all(promises);
   }
-
-  onClosePersistent() {}
 
   override async clearCache(): Promise<void> {
   }
@@ -555,7 +585,7 @@ function toBidiSameSite(sameSite: channels.SetNetworkCookie['sameSite']): bidi.N
   return bidi.Network.SameSite.None;
 }
 
-function getProxyConfiguration(proxySettings?: types.ProxySettings): bidi.Session.ManualProxyConfiguration | undefined {
+function getProxyConfiguration(proxySettings: types.ProxySettings | undefined, bidiOptions: BidiBrowserOptions): bidi.Session.ManualProxyConfiguration | undefined {
   if (!proxySettings)
     return undefined;
 
@@ -581,10 +611,13 @@ function getProxyConfiguration(proxySettings?: types.ProxySettings): bidi.Sessio
     default:
       throw new Error('Invalid proxy server protocol: ' + proxySettings.server);
   }
-  const bypass = proxySettings.bypass ?? process.env.PLAYWRIGHT_PROXY_BYPASS_FOR_TESTING;
-  if (bypass)
-    proxy.noProxy = bypass.split(',');
-  // TODO: support authentication.
+  const noProxy = proxySettings.bypass ? proxySettings.bypass.split(',') : [];
+  if (bidiOptions.shouldProxyLoopback?.(proxySettings.bypass))
+    noProxy.unshift('<-loopback>');
+  else if (!proxySettings.bypass && process.env.PLAYWRIGHT_PROXY_BYPASS_FOR_TESTING)
+    noProxy.push(...process.env.PLAYWRIGHT_PROXY_BYPASS_FOR_TESTING.split(','));
+  if (noProxy.length)
+    proxy.noProxy = noProxy;
 
   return proxy;
 }

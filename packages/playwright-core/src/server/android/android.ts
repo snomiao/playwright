@@ -24,7 +24,6 @@ import { PipeTransport } from '@utils/pipeTransport';
 import { createGuid } from '@utils/crypto';
 import { isUnderTest } from '@utils/debug';
 import { getPackageManagerExecCommand } from '@utils/env';
-import { makeWaitForNextTask } from '@utils/task';
 import { RecentLogsCollector } from '@utils/debugLogger';
 import { removeFolders } from '@utils/fileUtils';
 import { gracefullyCloseSet } from '@utils/processLauncher';
@@ -40,7 +39,7 @@ import { registry } from '../registry';
 import type { BrowserOptions, BrowserProcess } from '../browser';
 import type { BrowserContext } from '../browserContext';
 import type * as types from '../types';
-import type * as channels from '@protocol/channels';
+import type * as channels from '../channels';
 import type * as stream from 'stream';
 
 const ARTIFACTS_FOLDER = path.join(os.tmpdir(), 'playwright-artifacts-');
@@ -231,21 +230,18 @@ export class AndroidDevice extends SdkObject {
   }
 
   async send(progress: Progress, method: string, params: any = {}): Promise<any> {
-    return await progress.race(this._send(method, params));
+    // The driver waits for the selector for "timeout" ms, use the timeout of the call.
+    return await progress.race(this._send(method, { ...params, timeout: progress.timeout }));
   }
 
   private async _send(method: string, params: any = {}): Promise<any> {
-    params = {
-      ...params,
-      // Patch the timeout in, just in case it's missing in one of the commands.
-      timeout: params.timeout || 0,
-    };
+    params = { ...params };
     if (params.androidSelector) {
       params.selector = params.androidSelector;
       delete params.androidSelector;
     }
     const driver = await this._driver();
-    if (!driver)
+    if (!driver || this._isClosed)
       throw new Error('Device is closed');
     const id = ++this._lastId;
     const result = new Promise((fulfill, reject) => this._callbacks.set(id, { fulfill, reject }));
@@ -265,6 +261,9 @@ export class AndroidDevice extends SdkObject {
       clearTimeout(this._pollingWebViews);
     for (const connection of this._browserConnections)
       await connection.close();
+    for (const callback of this._callbacks.values())
+      callback.reject(new Error('Device closed'));
+    this._callbacks.clear();
     if (this._driverPromise) {
       const driver = await this._driver();
       driver?.close();
@@ -326,10 +325,10 @@ export class AndroidDevice extends SdkObject {
     const webView = this._webViews.get(socketName);
     if (!webView)
       throw new Error('WebView has been closed');
-    return await this._connectToBrowser(progress, socketName);
+    return await this._connectToBrowser(progress, socketName, {}, /* isWebView */ true);
   }
 
-  private async _connectToBrowser(progress: Progress, socketName: string, options: types.BrowserContextOptions = {}): Promise<BrowserContext> {
+  private async _connectToBrowser(progress: Progress, socketName: string, options: types.BrowserContextOptions = {}, isWebView?: boolean): Promise<BrowserContext> {
     const socket = await this._waitForLocalAbstract(progress, socketName);
     try {
       const androidBrowser = new AndroidBrowser(this, socket);
@@ -360,6 +359,7 @@ export class AndroidDevice extends SdkObject {
         protocolLogger: helper.debugProtocolLogger(),
         browserLogsCollector: new RecentLogsCollector(),
         originalLaunchOptions: {},
+        isWebView,
       };
       validateBrowserContextOptions(options, browserOptions);
 
@@ -464,7 +464,7 @@ export class AndroidDevice extends SdkObject {
     const procs = (await this._backend.runCommand(`shell:ps -A | grep ${pid}`)).toString().split('\n');
     for (const proc of procs) {
       const match = proc.match(/[^\s]+\s+(\d+).*$/);
-      if (!match)
+      if (!match || Number(match[1]) !== pid)
         continue;
       pkg = proc.substring(proc.lastIndexOf(' ') + 1);
     }
@@ -476,7 +476,6 @@ class AndroidBrowser extends EventEmitter {
   readonly device: AndroidDevice;
   private _socket: SocketBackend;
   private _receiver: stream.Writable;
-  private _waitForNextTask = makeWaitForNextTask();
   onmessage?: (message: any) => void;
   onclose?: () => void;
 
@@ -486,14 +485,14 @@ class AndroidBrowser extends EventEmitter {
     this.device = device;
     this._socket = socket;
     this._socket.on('close', () => {
-      this._waitForNextTask(() => {
+      setImmediate(() => {
         if (this.onclose)
           this.onclose();
       });
     });
     this._receiver = new wsReceiver() as stream.Writable;
     this._receiver.on('message', message => {
-      this._waitForNextTask(() => {
+      setImmediate(() => {
         if (this.onmessage)
           this.onmessage(JSON.parse(message));
       });

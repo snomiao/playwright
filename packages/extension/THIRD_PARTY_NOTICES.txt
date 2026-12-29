@@ -3,7 +3,7 @@ Third-party software bundled in the rechrome extension
 Playwright extension: Apache-2.0; see LICENSE and NOTICE.
 
 
-react 19.2.1 (MIT)
+react 19.2.7 (MIT)
 https://github.com/facebook/react
 
 MIT License
@@ -29,7 +29,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-react-dom 19.2.1 (MIT)
+react-dom 19.2.7 (MIT)
 https://github.com/facebook/react
 
 MIT License

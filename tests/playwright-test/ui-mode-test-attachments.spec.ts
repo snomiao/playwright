@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { test, expect, retries } from './ui-mode-fixtures';
+import { test, expect, retries, traceFrame } from './ui-mode-fixtures';
 
 test.describe.configure({ mode: 'parallel', retries });
 
@@ -33,17 +33,17 @@ test('should contain text attachment', async ({ runUITest }) => {
   });
   await page.getByText('attach test').click();
   await page.getByTitle('Run all').click();
-  await expect(page.getByTestId('status-line')).toHaveText('1/1 passed (100%)');
-  await page.getByText('Attachments').click();
+  await expect(page.getByTestId('status-line')).toHaveText('1/1 (100%) — 1 passed');
+  await traceFrame(page).getByText('Attachments').click();
 
-  await page.locator('.tab-attachments').getByText('text attachment').click();
-  await expect(page.locator('.tab-attachments')).toContainText('hi tester!');
-  await page.locator('.tab-attachments').getByText('file attachment').first().click();
-  await expect(page.locator('.tab-attachments')).not.toContainText('attach test');
+  await traceFrame(page).locator('.tab-attachments').getByText('text attachment').click();
+  await expect(traceFrame(page).locator('.tab-attachments')).toContainText('hi tester!');
+  await traceFrame(page).locator('.tab-attachments').getByText('file attachment').first().click();
+  await expect(traceFrame(page).locator('.tab-attachments')).not.toContainText('attach test');
 
   {
     const downloadPromise = page.waitForEvent('download');
-    await page.getByRole('link', { name: 'download' }).first().click();
+    await traceFrame(page).getByRole('link', { name: 'download' }).first().click();
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toBe('file attachment');
     expect((await readAllFromStream(await download.createReadStream())).toString()).toContain('attach test');
@@ -51,7 +51,7 @@ test('should contain text attachment', async ({ runUITest }) => {
 
   {
     const downloadPromise = page.waitForEvent('download');
-    await page.getByRole('link', { name: 'download' }).nth(1).click();
+    await traceFrame(page).getByRole('link', { name: 'download' }).nth(1).click();
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toBe('file attachment 2');
     expect((await readAllFromStream(await download.createReadStream())).toString()).toContain('attach test');
@@ -69,10 +69,10 @@ test('should contain binary attachment', async ({ runUITest }) => {
   });
   await page.getByText('attach test').click();
   await page.getByTitle('Run all').click();
-  await expect(page.getByTestId('status-line')).toHaveText('1/1 passed (100%)');
-  await page.getByText('Attachments').click();
+  await expect(page.getByTestId('status-line')).toHaveText('1/1 (100%) — 1 passed');
+  await traceFrame(page).getByText('Attachments').click();
   const downloadPromise = page.waitForEvent('download');
-  await page.getByRole('link', { name: 'download' }).click();
+  await traceFrame(page).getByRole('link', { name: 'download' }).click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe('data');
   expect(await readAllFromStream(await download.createReadStream())).toEqual(Buffer.from([1, 2, 3]));
@@ -89,11 +89,11 @@ test('should contain string attachment', async ({ runUITest }) => {
   });
   await page.getByText('attach test').click();
   await page.getByTitle('Run all').click();
-  await expect(page.getByTestId('status-line')).toHaveText('1/1 passed (100%)');
-  await page.getByText('Attachments').click();
-  await page.getByText('note', { exact: true }).click();
+  await expect(page.getByTestId('status-line')).toHaveText('1/1 (100%) — 1 passed');
+  await traceFrame(page).getByText('Attachments').click();
+  await traceFrame(page).getByText('note', { exact: true }).click();
   const downloadPromise = page.waitForEvent('download');
-  await page.locator('.expandable-title', { hasText: 'note' }).getByRole('link').click();
+  await traceFrame(page).locator('.expandable-title', { hasText: 'note' }).getByRole('link').click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe('note');
   expect((await readAllFromStream(await download.createReadStream())).toString()).toEqual('text42');
@@ -103,6 +103,7 @@ test('should linkify string attachments', async ({ runUITest, server }) => {
   server.setRoute('/one.html', (req, res) => res.end());
   server.setRoute('/two.html', (req, res) => res.end());
   server.setRoute('/three.html', (req, res) => res.end());
+  server.setRoute('/four.html', (req, res) => res.end());
 
   const { page } = await runUITest({
     'a.test.ts': `
@@ -111,15 +112,16 @@ test('should linkify string attachments', async ({ runUITest, server }) => {
         await test.info().attach('Inline url: ${server.PREFIX + '/one.html'}');
         await test.info().attach('Second', { body: 'Inline link ${server.PREFIX + '/two.html'} to be highlighted.' });
         await test.info().attach('Third', { body: '[markdown link](${server.PREFIX + '/three.html'})', contentType: 'text/markdown' });
+        await test.info().attach('Fourth', { body: 'Script javascript://%0Aopener.document.title=42 and page ${server.PREFIX + '/four.html'}' });
       });
     `,
   });
   await page.getByText('attach test').click();
   await page.getByTitle('Run all').click();
-  await expect(page.getByTestId('status-line')).toHaveText('1/1 passed (100%)');
-  await page.getByText('Attachments').click();
+  await expect(page.getByTestId('status-line')).toHaveText('1/1 (100%) — 1 passed');
+  await traceFrame(page).getByText('Attachments').click();
 
-  const attachmentsPane = page.locator('.attachments-tab');
+  const attachmentsPane = traceFrame(page).locator('.attachments-tab');
 
   {
     const url = server.PREFIX + '/one.html';
@@ -146,6 +148,16 @@ test('should linkify string attachments', async ({ runUITest, server }) => {
     const popup = await promise;
     await expect(popup).toHaveURL(url);
   }
+
+  {
+    await attachmentsPane.getByLabel('Fourth').click();
+    await attachmentsPane.getByText('javascript://%0Aopener.document.title=42').click();
+    const url = server.PREFIX + '/four.html';
+    const promise = page.waitForEvent('popup');
+    await attachmentsPane.getByText(url).click();
+    await expect(await promise).toHaveURL(url);
+    await expect(page).not.toHaveTitle('42');
+  }
 });
 
 test('should link from attachment step to attachments view', async ({ runUITest }) => {
@@ -162,14 +174,14 @@ test('should link from attachment step to attachments view', async ({ runUITest 
 
   await page.getByText('attach test').click();
   await page.getByTitle('Run all').click();
-  await expect(page.getByTestId('status-line')).toHaveText('1/1 passed (100%)');
-  await page.getByRole('tab', { name: 'Attachments' }).click();
+  await expect(page.getByTestId('status-line')).toHaveText('1/1 (100%) — 1 passed');
+  await traceFrame(page).getByRole('tab', { name: 'Attachments' }).click();
 
-  const panel = page.getByRole('tabpanel', { name: 'Attachments' });
+  const panel = traceFrame(page).getByRole('tabpanel', { name: 'Attachments' });
   const attachment = panel.getByLabel('my-attachment');
-  await page.getByRole('treeitem', { name: 'attach "spacer-1"' }).getByLabel('Open Attachment').click();
+  await traceFrame(page).getByRole('treeitem', { name: 'attach "spacer-1"' }).getByLabel('Open Attachment').click();
   await expect(attachment).not.toBeInViewport();
-  await page.getByRole('treeitem', { name: 'attach "my-attachment"' }).getByLabel('Open Attachment').click();
+  await traceFrame(page).getByRole('treeitem', { name: 'attach "my-attachment"' }).getByLabel('Open Attachment').click();
   await expect(attachment).toBeInViewport();
 });
 
@@ -193,10 +205,10 @@ test('attachments from inside boxed fixture should be visible', { annotation: { 
   }, { reporter: 'line' }, {});
   await page.getByText('my test').click();
   await page.getByTitle('Run all').click();
-  await expect(page.getByTestId('status-line')).toHaveText('1/1 passed (100%)');
+  await expect(page.getByTestId('status-line')).toHaveText('1/1 (100%) — 1 passed');
 
-  await page.getByRole('treeitem', { name: 'attach "my attachment"' }).getByLabel('Open Attachment').click();
-  await expect(page.getByRole('tabpanel', { name: 'Attachments' })).toMatchAriaSnapshot(`
+  await traceFrame(page).getByRole('treeitem', { name: 'attach "my attachment"' }).getByLabel('Open Attachment').click();
+  await expect(traceFrame(page).getByRole('tabpanel', { name: 'Attachments' })).toMatchAriaSnapshot(`
     - tabpanel:
       - button /my attachment/
   `);

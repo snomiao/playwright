@@ -135,7 +135,7 @@ export class ExtensionProtocolV2 implements ExtensionProtocolHandler {
         return { result: {} };
       }
       case 'Target.createTarget':
-        return { result: await this._model.createTarget(params?.url) };
+        return { result: await this._model.createTarget(params?.url, params?.background) };
       case 'Target.closeTarget':
         return { result: await this._model.closeTarget(params?.targetId) };
       case 'Target.getTargetInfo':

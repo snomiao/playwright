@@ -48,6 +48,7 @@ export type Config = {
     /**
      * Path to a user data directory for browser profile persistence.
      * Temporary directory is created by default.
+     * Relative paths are resolved against the config file's directory.
      */
     userDataDir?: string;
 
@@ -56,6 +57,7 @@ export type Config = {
      * @see https://playwright.dev/docs/api/class-browsertype#browser-type-launch-persistent-context
      *
      * This is useful for settings options like `channel`, `headless`, `executablePath`, etc.
+     * Relative paths are resolved against the config file's directory.
      */
     launchOptions?: playwright.LaunchOptions;
 
@@ -63,11 +65,12 @@ export type Config = {
      * Context options for the browser context.
      *
      * This is useful for settings options like `viewport`.
+     * Relative paths are resolved against the config file's directory.
      */
     contextOptions?: playwright.BrowserContextOptions;
 
     /**
-     * Chrome DevTools Protocol endpoint to connect to an existing browser instance in case of Chromium family browsers.
+     * Chrome DevTools Protocol (CDP) endpoint to connect to an existing browser instance. Works with any browser that supports CDP.
      */
     cdpEndpoint?: string;
 
@@ -82,20 +85,33 @@ export type Config = {
     cdpTimeout?: number;
 
     /**
-     * Remote endpoint to connect to an existing Playwright server.
+     * Remote endpoint to connect to an existing Playwright server. May be a
+     * WebSocket URL string, or a [ConnectOptions] object that mirrors the
+     * `connectOptions` shape used by the test runner. When passed as an object,
+     * `exposeNetwork`, `headers`, `slowMo`, and `timeout` are forwarded to the
+     * underlying connect call.
      */
-    remoteEndpoint?: string;
+    remoteEndpoint?: string | playwright.ConnectOptions & { endpoint: string };
 
     /**
      * Paths to TypeScript files to add as initialization scripts for Playwright page.
+     * Relative paths are resolved against the config file's directory.
      */
     initPage?: string[];
 
     /**
      * Paths to JavaScript files to add as initialization scripts.
      * The scripts will be evaluated in every page before any of the page's scripts.
+     * Relative paths are resolved against the config file's directory.
      */
     initScript?: string[];
+
+    /**
+     * Bind the browser, so that the Playwright dashboard and other Playwright clients,
+     * for example `playwright-cli attach`, can connect to it. Pass a string to bind the browser
+     * under that name, `true` uses the name of the MCP client. Defaults to false.
+     */
+    bind?: boolean | string;
   },
 
   /**
@@ -104,6 +120,41 @@ export type Config = {
    * Requires the "Playwright Extension" to be installed.
    */
   extension?: boolean;
+
+  /**
+   * Group controlled tabs when using the extension. Defaults to true.
+   */
+  tabGroup?: boolean;
+
+  /**
+   * Name of the session. With the extension, it is the title of the tab group for controlled tabs,
+   * which defaults to "Playwright · <client name>".
+   */
+  sessionName?: string;
+
+  /**
+   * Only with the extension and a token: resume the only free gray tab group whose title
+   * matches the explicit session name. Otherwise, start with a blank tab. Defaults to false.
+   */
+  resumeSession?: boolean;
+
+  /**
+   * Color of the session: blue, red, yellow, green, pink, purple, cyan or orange. With the extension,
+   * it is the color of the tab group for controlled tabs, which defaults to the first color that no other client uses.
+   */
+  sessionColor?: string;
+
+  /**
+   * Do not activate controlled tabs or focus the browser window when using the extension.
+   * Defaults to false.
+   */
+  background?: boolean;
+
+  /**
+   * Only with the extension: close the tabs of the session when the client disconnects.
+   * This includes the tabs that the user picked for the session. Defaults to false.
+   */
+  closeTabsOnDisconnect?: boolean;
 
   server?: {
     /**
@@ -117,7 +168,7 @@ export type Config = {
     host?: string;
 
     /**
-     * The hosts this server is allowed to serve from. Defaults to the host server is bound to.
+     * The hosts this server is allowed to serve from. Defaults to localhost, loopback IPs and the host passed via --host; other hosts must be listed explicitly.
      * This is not for CORS, but rather for the DNS rebinding protection.
      */
     allowedHosts?: string[];
@@ -138,6 +189,12 @@ export type Config = {
   saveSession?: boolean;
 
   /**
+   * Whether to collect and expose the tools that a page registers through the
+   * experimental WebMCP API. Enabled by default.
+   */
+  webmcp?: boolean;
+
+  /**
    * Reuse the same browser context between all connected HTTP clients.
    */
   sharedBrowserContext?: boolean;
@@ -150,9 +207,32 @@ export type Config = {
   secrets?: Record<string, string>;
 
   /**
-   * The directory to save output files.
+   * Names of URL query and fragment parameters, for example `access_token` or `code`, whose values
+   * are replaced with `<redacted>` in the tool responses. Use it for session and grant values that
+   * are minted at runtime and cannot be listed in `secrets`. Like `secrets`, it is a convenience
+   * and not a security feature.
+   */
+  redactUrlParams?: string[];
+
+  /**
+   * Show Cookie, Set-Cookie, Authorization and Proxy-Authorization values in error call logs.
+   * These values are replaced with `<redacted>` by default. Configured secrets are still redacted.
+   * Like `secrets`, this is a convenience and not a security feature.
+   */
+  showSensitiveHeaders?: boolean;
+
+  /**
+   * The directory for automatically named output files, for example a screenshot taken without an
+   * explicit file name. Files with an explicit name are resolved against the workspace root instead
+   * and are not affected by this option.
+   * Relative paths are resolved against the config file's directory.
    */
   outputDir?: string;
+
+  /**
+   * Threshold for evicting old output files, in bytes.
+   */
+  outputMaxSize?: number;
 
   console?: {
     /**
@@ -201,18 +281,42 @@ export type Config = {
      * Configures default expect timeout: https://playwright.dev/docs/test-timeouts#expect-timeout. Defaults to 5000ms.
      */
     expect?: number;
+
+    /**
+     * How long to wait after each action for triggered work (navigations, requests) to settle before responding. Defaults to 500ms.
+     */
+    settle?: number;
+
+    /**
+     * Close the browser after this many milliseconds without a tool call, and relaunch it on the next one.
+     * Defaults to one hour for headless browsers Playwright launched, and to no timeout for headed or attached ones. Pass 0 to disable.
+     * The CLI shuts the whole session down instead of relaunching.
+     */
+    idle?: number;
   };
 
   /**
-   * Whether to send image responses to the client. Can be "allow", "omit", or "auto". Defaults to "auto", which sends images if the client can display them.
+   * Whether to send image responses to the client. Can be "allow", "omit", or "only". Defaults to "allow".
+   * With "only", a response that carries an image consists of the image parts alone, without the text part.
    */
-  imageResponses?: 'allow' | 'omit';
+  imageResponses?: 'allow' | 'omit' | 'only';
+
+  /**
+   * How file paths are rendered in tool results. Can be "relative" to the workspace root or "absolute". Defaults to "relative".
+   */
+  filePaths?: 'relative' | 'absolute';
 
   snapshot?: {
     /**
      * When taking snapshots for responses, specifies the mode to use.
      */
     mode?: 'full' | 'none';
+
+    /**
+     * Whether to include each element's bounding box as [box=x,y,width,height] in snapshots.
+     * Coordinates are viewport-relative, in CSS pixels (Element.getBoundingClientRect).
+     */
+    boxes?: boolean;
   };
 
   /**
@@ -224,7 +328,14 @@ export type Config = {
   allowUnrestrictedFileAccess?: boolean;
 
   /**
+   * Do not ask the client for its workspace roots, use the current working directory
+   * as the workspace root instead. Use this with clients that advertise roots, but
+   * can not answer the roots request.
+   */
+  ignoreRoots?: boolean;
+
+  /**
    * Specify the language to use for code generation.
    */
-  codegen?: 'typescript' | 'none';
+  codegen?: 'typescript' | 'python' | 'java' | 'csharp' | 'none';
 };

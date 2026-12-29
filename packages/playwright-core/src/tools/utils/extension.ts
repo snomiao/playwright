@@ -17,45 +17,103 @@
 import fs from 'fs';
 import path from 'path';
 
+// The server has the same check in server/chromium/crExtensionProfile.ts, because tools and the server
+// cannot import each other. Keep the two checks the same.
+
 // Also pinned via the "key" field in packages/extension/manifest.json.
 // PLAYWRIGHT_MCP_EXTENSION_ID overrides the default so callers can use a custom-built extension.
 export const playwrightExtensionId = process.env.PLAYWRIGHT_MCP_EXTENSION_ID || 'mmlmfjhmonkocbjadbfplnigmagldckm';
 
 export const playwrightExtensionInstallUrl = `https://chromewebstore.google.com/detail/playwright-extension/${playwrightExtensionId}`;
 
-export async function isPlaywrightExtensionInstalled(userDataDir: string): Promise<boolean> {
-  // Chrome stores profiles as `Default` and `Profile <N>` subdirs of the user data dir;
-  // the extension may be installed into any of them.
+async function listProfileDirectories(userDataDir: string): Promise<string[]> {
   let entries: string[];
   try {
     entries = await fs.promises.readdir(userDataDir);
   } catch {
-    return false;
+    return [];
   }
-  for (const entry of entries) {
-    if (entry !== 'Default' && !entry.startsWith('Profile '))
-      continue;
-    if (await isExtensionInstalledInProfile(path.join(userDataDir, entry)))
+  const profiles = entries.filter(entry => entry === 'Default' || /^Profile \d+$/.test(entry));
+  profiles.sort((a, b) => profileRank(a) - profileRank(b));
+  return profiles;
+}
+
+function profileRank(profile: string): number {
+  return profile === 'Default' ? -1 : parseInt(profile.slice('Profile '.length), 10);
+}
+
+async function readLocalStateProfile(userDataDir: string): Promise<any> {
+  try {
+    const localState = JSON.parse(await fs.promises.readFile(path.join(userDataDir, 'Local State'), 'utf-8'));
+    return localState?.profile;
+  } catch {
+    return undefined;
+  }
+}
+
+export type BrowserProfile = {
+  dirName: string;
+  name: string;
+  extensionInstalled: boolean;
+};
+
+export async function listBrowserProfiles(userDataDir: string): Promise<BrowserProfile[]> {
+  const [dirNames, localStateProfile] = await Promise.all([
+    listProfileDirectories(userDataDir),
+    readLocalStateProfile(userDataDir),
+  ]);
+  return await Promise.all(dirNames.map(async dirName => ({
+    dirName,
+    name: profileDisplayName(localStateProfile?.info_cache?.[dirName]) ?? dirName,
+    extensionInstalled: await isExtensionInstalledInProfile(path.join(userDataDir, dirName)),
+  })));
+}
+
+// Without a profile directory, the extension may be in any profile.
+export async function isPlaywrightExtensionInstalled(userDataDir: string, profileDirectory?: string): Promise<boolean> {
+  for (const dirName of profileDirectory ? [profileDirectory] : await listProfileDirectories(userDataDir)) {
+    if (await isExtensionInstalledInProfile(path.join(userDataDir, dirName)))
       return true;
   }
   return false;
 }
 
-async function isExtensionInstalledInProfile(profileDir: string): Promise<boolean> {
-  // Covers three install shapes: web store drops the extension into <profile>/Extensions/<id>;
-  // `--load-extension` does not, and only shows up as the id inside <profile>/Preferences;
-  // a GUI "Load unpacked" install is recorded in <profile>/Secure Preferences instead.
+function profileDisplayName(info: any): string | undefined {
+  const name = nonEmptyString(info?.name);
+  const email = nonEmptyString(info?.user_name);
+  if (!email)
+    return name;
+  const accountName = nonEmptyString(info?.gaia_name) ?? name;
+  return accountName ? `${accountName} (${email})` : email;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value ? value : undefined;
+}
+
+export async function isExtensionInstalledInProfile(profileDir: string): Promise<boolean> {
+  // Web store installs unpack into <profile>/Extensions/<id>; `--load-extension` and
+  // a GUI "Load unpacked" only leave a settings record in the preferences.
   if (await pathExists(path.join(profileDir, 'Extensions', playwrightExtensionId)))
     return true;
-  for (const prefsFile of ['Preferences', 'Secure Preferences']) {
-    try {
-      const prefs = await fs.promises.readFile(path.join(profileDir, prefsFile), 'utf-8');
-      if (prefs.includes(`"${playwrightExtensionId}"`))
-        return true;
-    } catch {
-    }
+  // `extensions.settings` lives in Preferences or Secure Preferences depending on the platform.
+  for (const fileName of ['Preferences', 'Secure Preferences']) {
+    if (await hasExtensionSettingsRecord(path.join(profileDir, fileName)))
+      return true;
   }
   return false;
+}
+
+async function hasExtensionSettingsRecord(prefsPath: string): Promise<boolean> {
+  let prefs: any;
+  try {
+    prefs = JSON.parse(await fs.promises.readFile(prefsPath, 'utf-8'));
+  } catch {
+    return false;
+  }
+  // Uninstalling leaves an orphaned empty settings record behind, so require a populated one.
+  const record = prefs?.extensions?.settings?.[playwrightExtensionId];
+  return !!record && typeof record === 'object' && Object.keys(record).length > 0;
 }
 
 async function pathExists(p: string): Promise<boolean> {

@@ -22,6 +22,8 @@
 
 import { monotonicTime } from './time';
 
+export const kMaxTimeout = 2147483647; // 2^31-1
+
 export async function raceAgainstDeadline<T>(cb: () => Promise<T>, deadline: number): Promise<{ result: T, timedOut: false } | { timedOut: true }> {
   let timer: NodeJS.Timeout | undefined;
   // Note: not including "await" here truncates the async stack inside cb(), so always include it.
@@ -32,14 +34,14 @@ export async function raceAgainstDeadline<T>(cb: () => Promise<T>, deadline: num
     new Promise<{ timedOut: true }>(resolve => {
       if (!deadline)
         return;
-      timer = setTimeout(() => resolve({ timedOut: true }), deadline - monotonicTime());
+      timer = setTimeout(() => resolve({ timedOut: true }), Math.max(0, Math.min(deadline - monotonicTime(), kMaxTimeout)));
     }),
   ]).finally(() => {
     clearTimeout(timer);
   });
 }
 
-export async function pollAgainstDeadline<T>(callback: () => Promise<{ continuePolling: boolean, result: T }>, deadline: number, pollIntervals: number[] = [100, 250, 500, 1000]): Promise<{ result?: T, timedOut: boolean }> {
+export async function pollAgainstDeadline<T>(callback: () => Promise<{ continuePolling: boolean, result: T }>, deadline: number, [...pollIntervals]: number[] = [100, 250, 500, 1000]): Promise<{ result?: T, timedOut: boolean }> {
   const lastPollInterval = pollIntervals.pop() ?? 1000;
   let lastResult: T|undefined;
   const wrappedCallback = () => Promise.resolve().then(callback);

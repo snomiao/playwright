@@ -19,7 +19,7 @@ import { nullProgress } from './progress';
 
 import type { BrowserContext } from './browserContext';
 import type { InitScript } from './page';
-import type { Progress } from '@protocol/progress';
+import type { Progress } from './progress';
 
 export class Clock {
   private _browserContext: BrowserContext;
@@ -117,8 +117,11 @@ export class Clock {
  * to clock.tick()
  */
 function parseTicks(value: number | string): number {
-  if (typeof value === 'number')
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value))
+      throw new Error(`Invalid ticks: ${value}`);
     return value;
+  }
   if (!value)
     return 0;
   const str = value;
@@ -148,10 +151,8 @@ function parseTicks(value: number | string): number {
 function parseTime(epoch: string | number | undefined): number {
   if (!epoch)
     return 0;
-  if (typeof epoch === 'number')
-    return epoch;
   const parsed = new Date(epoch);
   if (!isFinite(parsed.getTime()))
     throw new Error(`Invalid date: ${epoch}`);
-  return parsed.getTime();
+  return typeof epoch === 'number' ? epoch : parsed.getTime();
 }

@@ -15,6 +15,11 @@
  * limitations under the License.
  */
 
+import fs from 'fs';
+import * as inspector from 'inspector';
+import path from 'path';
+
+import { assertionAbortedMessage } from '@isomorphic/abortSignal';
 import { assert } from '@isomorphic/assert';
 import { headersObjectToArray } from '@isomorphic/headers';
 import { trimStringWithEllipsis  } from '@isomorphic/stringUtils';
@@ -22,28 +27,30 @@ import { urlMatches, urlMatchesEqual } from '@isomorphic/urlMatch';
 import { LongStandingScope } from '@isomorphic/manualPromise';
 import { isObject, isRegExp, isString } from '@isomorphic/rtti';
 import { Artifact } from './artifact';
-import { ChannelOwner } from './channelOwner';
-import { evaluationScript } from './clientHelper';
+import { ChannelOwner, apiCall, internal } from './channelOwner';
+import { evaluationScript, initScriptSourceWithExposedFunctions } from './clientHelper';
 import { Coverage } from './coverage';
 import { DisposableObject, DisposableStub } from './disposable';
 import { Download } from './download';
 import { ElementHandle, determineScreenshotType } from './elementHandle';
-import { TargetClosedError, isTargetClosedError, parseError, serializeError } from './errors';
+import { AbortError, PlaywrightError, TargetClosedError, isTargetClosedError, parseError, serializeError } from './errors';
 import { Events } from './events';
 import { FileChooser } from './fileChooser';
 import { Frame, verifyLoadState } from './frame';
-import { HarRouter } from './harRouter';
+import { HarRouter, createHarUpdateHandler } from './harRouter';
 import { Keyboard, Mouse, Touchscreen } from './input';
-import { assertMaxArguments, parseResult, serializeArgument } from './jsHandle';
+import { WebStorage } from './webStorage';
+import { assertEvaluateOptions, assertMaxArguments, parseResult, serializeArgument } from './jsHandle';
 import { Request, Response, Route, RouteHandler, WebSocket,  WebSocketRoute, WebSocketRouteHandler, validateHeaders } from './network';
 import { Video } from './video';
 import { Screencast } from './screencast';
 import { Waiter } from './waiter';
 import { Worker } from './worker';
-import { TimeoutSettings } from './timeoutSettings';
+import { TimeoutSettings, kNoTimeout } from './timeoutSettings';
 import { mkdirIfNeeded } from './fileUtils';
 import { ConsoleMessage } from './consoleMessage';
 import type { BrowserContext } from './browserContext';
+import type { EvaluateOptions, ExposeFunctionsOptions } from './jsHandle';
 import type { Clock } from './clock';
 import type { APIRequestContext } from './fetch';
 import type { WaitForNavigationOptions } from './frame';
@@ -52,9 +59,11 @@ import type { RouteHandlerCallback, WebSocketRouteHandlerCallback } from './netw
 import type { FilePayload, Headers, LifecycleEvent, SelectOption, SelectOptionOptions, Size, TimeoutOptions, WaitForEventOptions, WaitForFunctionOptions } from './types';
 import type * as structs from '../../types/structs';
 import type * as api from '../../types/types';
+import type { AriaSnapshotJSON } from '@isomorphic/ariaSnapshot';
 import type { ByRoleOptions } from '@isomorphic/locatorUtils';
 import type { URLMatch } from '@isomorphic/urlMatch';
-import type * as channels from '@protocol/channels';
+import type * as channels from './channels';
+import type { WebMCP } from './webmcp';
 
 type PDFOptions = Omit<channels.PagePdfParams, 'width' | 'height' | 'margin'> & {
   width?: string | number,
@@ -72,8 +81,10 @@ export type ExpectScreenshotOptions = Omit<channels.PageExpectScreenshotOptions,
   expected?: Buffer,
   locator?: api.Locator,
   timeout: number,
+  signal?: AbortSignal,
   isNot: boolean,
   mask?: api.Locator[],
+  title?: string,
 };
 
 export class Page extends ChannelOwner<channels.PageChannel> implements api.Page {
@@ -97,7 +108,9 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
   readonly touchscreen: Touchscreen;
   readonly clock: Clock;
   readonly screencast: Screencast;
-
+  readonly localStorage: WebStorage;
+  readonly sessionStorage: WebStorage;
+  readonly webmcp: WebMCP;
 
   readonly _bindings = new Map<string, (source: structs.BindingSource, ...args: any[]) => any>();
   readonly _timeoutSettings: TimeoutSettings;
@@ -108,6 +121,7 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
   private _harRouters: HarRouter[] = [];
 
   private _locatorHandlers = new Map<number, { locator: Locator, handler: (locator: Locator) => any, times: number | undefined }>();
+  private _evaluateCallbacks: { name: string, disposable: DisposableObject }[] = [];
 
   static from(page: channels.PageChannel): Page {
     return (page as any)._object;
@@ -121,21 +135,24 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     super(parent, type, guid, initializer);
     this._instrumentation.onPage(this);
     this._browserContext = parent as unknown as BrowserContext;
-    this._timeoutSettings = new TimeoutSettings(this._platform, this._browserContext._timeoutSettings);
+    this._timeoutSettings = new TimeoutSettings(this._browserContext._timeoutSettings);
 
     this.keyboard = new Keyboard(this);
     this.mouse = new Mouse(this);
     this.request = this._browserContext.request;
     this.touchscreen = new Touchscreen(this);
     this.clock = this._browserContext.clock;
+    this.localStorage = new WebStorage(this, 'local');
+    this.sessionStorage = new WebStorage(this, 'session');
 
     this._mainFrame = Frame.from(initializer.mainFrame);
     this._mainFrame._page = this;
+    this.webmcp = this._mainFrame.webmcp;
     this._frames.add(this._mainFrame);
     this._viewportSize = initializer.viewportSize;
     this._closed = initializer.isClosed;
     this._opener = Page.fromNullable(initializer.opener);
-    this._video = new Video(this, this._connection, initializer.video ? Artifact.from(initializer.video) : undefined);
+    this._video = new Video(this._connection, initializer.video ? Artifact.from(initializer.video) : undefined);
     this.screencast = new Screencast(this);
 
     this._channel.on('bindingCall', ({ binding }) => this._onBinding(BindingCall.from(binding)));
@@ -155,6 +172,7 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     this._channel.on('webSocketRoute', ({ webSocketRoute }) => this._onWebSocketRoute(WebSocketRoute.from(webSocketRoute)));
     this._channel.on('viewportSizeChanged', ({ viewportSize }) => this._viewportSize = viewportSize);
     this._channel.on('webSocket', ({ webSocket }) => this.emit(Events.Page.WebSocket, WebSocket.from(webSocket)));
+    this._channel.on('webmcpToolsUpdated', ({ frame }) => Frame.from(frame).webmcp.emit(Events.WebMCP.ToolsUpdated));
     this._channel.on('worker', ({ worker }) => this._onWorker(Worker.from(worker)));
 
     this.coverage = new Coverage(this._channel);
@@ -164,12 +182,15 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
 
     this._setEventToSubscriptionMapping(new Map<string, channels.PageUpdateSubscriptionParams['event']>([
       [Events.Page.Console, 'console'],
+      [`${Events.Page.Console}:omitArgs`, 'consoleText'],
       [Events.Page.Dialog, 'dialog'],
+      [Events.Page.DialogClosed, 'dialogClosed'],
       [Events.Page.Request, 'request'],
       [Events.Page.Response, 'response'],
       [Events.Page.RequestFinished, 'requestFinished'],
       [Events.Page.RequestFailed, 'requestFailed'],
       [Events.Page.FileChooser, 'fileChooser'],
+      [Events.WebMCP.ToolsUpdated, 'webmcpToolsUpdated'],
     ]));
   }
 
@@ -193,8 +214,8 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
 
   private async _onRoute(route: Route) {
     route._context = this.context();
-    const routeHandlers = this._routes.slice();
-    for (const routeHandler of routeHandlers) {
+    const routeHandlers = this._routes;
+    for (const routeHandler of routeHandlers.slice()) {
       // If the page was closed we stall all requests right away.
       if (this._closeWasCalled || this._browserContext.isClosed())
         return;
@@ -205,9 +226,10 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
         continue;
       if (routeHandler.willExpire())
         this._routes.splice(index, 1);
-      const handled = await routeHandler.handle(route);
-      if (!this._routes.length)
-        this._updateInterceptionPatterns({ internal: true }).catch(() => {});
+      const handled = await routeHandler.handle(route, this);
+      // unrouteAll() replaces _routes and updates interception after waiting for handlers.
+      if (routeHandlers === this._routes && !this._routes.length)
+        this._disableInterception().catch(() => {});
       if (handled)
         return;
     }
@@ -297,16 +319,16 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
   }
 
   async pickLocator(): Promise<Locator> {
-    const { selector } = await this._channel.pickLocator({});
+    const { selector } = await this._channel.pickLocator({}, kNoTimeout);
     return this.locator(selector);
   }
 
   async cancelPickLocator(): Promise<void> {
-    await this._channel.cancelPickLocator({});
+    await this._channel.cancelPickLocator({}, kNoTimeout);
   }
 
   async hideHighlight(): Promise<void> {
-    await this._channel.hideHighlight({});
+    await this._channel.hideHighlight({}, kNoTimeout);
   }
 
   async $(selector: string, options?: { strict?: boolean }): Promise<ElementHandle<SVGElement | HTMLElement> | null> {
@@ -323,9 +345,9 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     return await this._mainFrame.dispatchEvent(selector, type, eventInit, options);
   }
 
-  async evaluateHandle<R, Arg>(pageFunction: structs.PageFunction<Arg, R>, arg?: Arg): Promise<structs.SmartHandle<R>> {
-    assertMaxArguments(arguments.length, 2);
-    return await this._mainFrame.evaluateHandle(pageFunction, arg);
+  async evaluateHandle<R, Arg>(pageFunction: structs.PageFunction<Arg, R>, arg?: Arg, options?: EvaluateOptions): Promise<structs.SmartHandle<R>> {
+    assertMaxArguments(arguments.length, 3);
+    return await this._mainFrame.evaluateHandle(pageFunction, arg, options);
   }
 
   async $eval<R, Arg>(selector: string, pageFunction: structs.PageFunctionOn<Element, Arg, R>, arg?: Arg): Promise<R> {
@@ -351,29 +373,48 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
   }
 
   async exposeFunction(name: string, callback: Function) {
-    const result = await this._channel.exposeBinding({ name });
+    const result = await this._channel.exposeBinding({ name }, kNoTimeout);
     const binding = (source: structs.BindingSource, ...args: any[]) => callback(...args);
     this._bindings.set(name, binding);
     return DisposableObject.from(result.disposable);
   }
 
   async exposeBinding(name: string, callback: (source: structs.BindingSource, ...args: any[]) => any) {
-    const result = await this._channel.exposeBinding({ name });
+    const result = await this._channel.exposeBinding({ name }, kNoTimeout);
     this._bindings.set(name, callback);
     return DisposableObject.from(result.disposable);
   }
 
+  async _exposeCallbackBinding(name: string, callback: Function): Promise<DisposableObject> {
+    this._bindings.set(name, (source, ...args) => callback(...args));
+    const result = await this._channel.exposeBinding({ name, noGlobal: true }, kNoTimeout);
+    return DisposableObject.from(result.disposable);
+  }
+
+  async _exposeEvaluateCallback(name: string, callback: Function) {
+    const disposable = await this._exposeCallbackBinding(name, callback);
+    this._evaluateCallbacks.push({ name, disposable });
+  }
+
+  _eraseEvaluateCallbacks() {
+    for (const { name, disposable } of this._evaluateCallbacks) {
+      this._bindings.delete(name);
+      disposable.dispose().catch(() => {});
+    }
+    this._evaluateCallbacks = [];
+  }
+
   async setExtraHTTPHeaders(headers: Headers) {
     validateHeaders(headers);
-    await this._channel.setExtraHTTPHeaders({ headers: headersObjectToArray(headers) });
+    await this._channel.setExtraHTTPHeaders({ headers: headersObjectToArray(headers) }, kNoTimeout);
   }
 
   url(): string {
     return this._mainFrame.url();
   }
 
-  async content(): Promise<string> {
-    return await this._mainFrame.content();
+  async content(options?: channels.FrameContentOptions): Promise<string> {
+    return await this._mainFrame.content(options);
   }
 
   async setContent(html: string, options?: channels.FrameSetContentOptions & TimeoutOptions): Promise<void> {
@@ -386,7 +427,7 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
 
   async reload(options: channels.PageReloadOptions & TimeoutOptions = {}): Promise<Response | null> {
     const waitUntil = verifyLoadState('waitUntil', options.waitUntil === undefined ? 'load' : options.waitUntil);
-    return Response.fromNullable((await this._channel.reload({ ...options, waitUntil, timeout: this._timeoutSettings.navigationTimeout(options) })).response);
+    return Response.fromNullable((await this._channel.reload({ ...options, waitUntil }, this._timeoutSettings.navigationTimeout(options))).response);
   }
 
   async addLocatorHandler(locator: Locator, handler: (locator: Locator) => any, options: { times?: number, noWaitAfter?: boolean } = {}): Promise<void> {
@@ -394,7 +435,7 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
       throw new Error(`Locator must belong to the main frame of this page`);
     if (options.times === 0)
       return;
-    const { uid } = await this._channel.registerLocatorHandler({ selector: locator._selector, noWaitAfter: options.noWaitAfter });
+    const { uid } = await this._channel.registerLocatorHandler({ selector: locator.selectorForQuery(), noWaitAfter: options.noWaitAfter }, kNoTimeout);
     this._locatorHandlers.set(uid, { locator, handler, times: options.times });
   }
 
@@ -411,15 +452,16 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     } finally {
       if (remove)
         this._locatorHandlers.delete(uid);
-      this._channel.resolveLocatorHandlerNoReply({ uid, remove }).catch(() => {});
+      this._channel.resolveLocatorHandlerNoReply({ uid, remove }, kNoTimeout).catch(() => {});
     }
   }
 
+  @apiCall()
   async removeLocatorHandler(locator: Locator): Promise<void> {
     for (const [uid, data] of this._locatorHandlers) {
       if (data.locator._equals(locator)) {
         this._locatorHandlers.delete(uid);
-        await this._channel.unregisterLocatorHandler({ uid }).catch(() => {});
+        await this._channel.unregisterLocatorHandler({ uid }, kNoTimeout).catch(() => {});
       }
     }
   }
@@ -436,6 +478,7 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     return await this._mainFrame.waitForURL(url, options);
   }
 
+  @apiCall()
   async waitForRequest(urlOrPredicate: string | RegExp | ((r: Request) => boolean | Promise<boolean>), options: TimeoutOptions = {}): Promise<Request> {
     const predicate = async (request: Request) => {
       if (isString(urlOrPredicate) || isRegExp(urlOrPredicate))
@@ -444,9 +487,10 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     };
     const trimmedUrl = trimUrl(urlOrPredicate);
     const logLine = trimmedUrl ? `waiting for request ${trimmedUrl}` : undefined;
-    return await this._waitForEvent(Events.Page.Request, { predicate, timeout: options.timeout }, logLine);
+    return await this._waitForEvent(Events.Page.Request, { predicate, timeout: options.timeout, signal: options.signal }, logLine);
   }
 
+  @apiCall()
   async waitForResponse(urlOrPredicate: string | RegExp | ((r: Response) => boolean | Promise<boolean>), options: TimeoutOptions = {}): Promise<Response> {
     const predicate = async (response: Response) => {
       if (isString(urlOrPredicate) || isRegExp(urlOrPredicate))
@@ -455,9 +499,10 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     };
     const trimmedUrl = trimUrl(urlOrPredicate);
     const logLine = trimmedUrl ? `waiting for response ${trimmedUrl}` : undefined;
-    return await this._waitForEvent(Events.Page.Response, { predicate, timeout: options.timeout }, logLine);
+    return await this._waitForEvent(Events.Page.Response, { predicate, timeout: options.timeout, signal: options.signal }, logLine);
   }
 
+  @apiCall()
   async waitForEvent(event: string, optionsOrPredicate: WaitForEventOptions = {}): Promise<any> {
     return await this._waitForEvent(event, optionsOrPredicate, `waiting for event "${event}"`);
   }
@@ -467,35 +512,33 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
   }
 
   private async _waitForEvent(event: string, optionsOrPredicate: WaitForEventOptions, logLine?: string): Promise<any> {
-    return await this._wrapApiCall(async () => {
-      const timeout = this._timeoutSettings.timeout(typeof optionsOrPredicate === 'function' ? {} : optionsOrPredicate);
-      const predicate = typeof optionsOrPredicate === 'function' ? optionsOrPredicate : optionsOrPredicate.predicate;
-      const waiter = Waiter.createForEvent(this, event);
-      if (logLine)
-        waiter.log(logLine);
-      waiter.rejectOnTimeout(timeout, `Timeout ${timeout}ms exceeded while waiting for event "${event}"`);
-      if (event !== Events.Page.Crash)
-        waiter.rejectOnEvent(this, Events.Page.Crash, new Error('Page crashed'));
-      if (event !== Events.Page.Close)
-        waiter.rejectOnEvent(this, Events.Page.Close, () => this._closeErrorWithReason());
-      const result = await waiter.waitForEvent(this, event, predicate as any);
-      waiter.dispose();
-      return result;
-    });
+    const timeoutOptions = this._timeoutSettings.timeout(typeof optionsOrPredicate === 'function' ? {} : optionsOrPredicate);
+    const predicate = typeof optionsOrPredicate === 'function' ? optionsOrPredicate : optionsOrPredicate.predicate;
+    const waiter = Waiter.createForEvent(this, event);
+    if (logLine)
+      waiter.log(logLine);
+    waiter.rejectOnTimeout(timeoutOptions, `Timeout ${timeoutOptions.timeout}ms exceeded while waiting for event "${event}"`);
+    if (event !== Events.Page.Crash)
+      waiter.rejectOnEvent(this, Events.Page.Crash, new Error('Page crashed'));
+    if (event !== Events.Page.Close)
+      waiter.rejectOnEvent(this, Events.Page.Close, () => this._closeErrorWithReason());
+    const result = await waiter.waitForEvent(this, event, predicate as any);
+    waiter.dispose();
+    return result;
   }
 
   async goBack(options: channels.PageGoBackOptions & TimeoutOptions = {}): Promise<Response | null> {
     const waitUntil = verifyLoadState('waitUntil', options.waitUntil === undefined ? 'load' : options.waitUntil);
-    return Response.fromNullable((await this._channel.goBack({ ...options, waitUntil, timeout: this._timeoutSettings.navigationTimeout(options) })).response);
+    return Response.fromNullable((await this._channel.goBack({ ...options, waitUntil }, this._timeoutSettings.navigationTimeout(options))).response);
   }
 
   async goForward(options: channels.PageGoForwardOptions & TimeoutOptions = {}): Promise<Response | null> {
     const waitUntil = verifyLoadState('waitUntil', options.waitUntil === undefined ? 'load' : options.waitUntil);
-    return Response.fromNullable((await this._channel.goForward({ ...options, waitUntil, timeout: this._timeoutSettings.navigationTimeout(options) })).response);
+    return Response.fromNullable((await this._channel.goForward({ ...options, waitUntil }, this._timeoutSettings.navigationTimeout(options))).response);
   }
 
   async requestGC() {
-    await this._channel.requestGC();
+    await this._channel.requestGC({}, kNoTimeout);
   }
 
   async emulateMedia(options: { media?: 'screen' | 'print' | null, colorScheme?: 'dark' | 'light' | 'no-preference' | null, reducedMotion?: 'reduce' | 'no-preference' | null, forcedColors?: 'active' | 'none' | null, contrast?: 'no-preference' | 'more' | null } = {}) {
@@ -505,31 +548,35 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
       reducedMotion: options.reducedMotion === null ? 'no-override' : options.reducedMotion,
       forcedColors: options.forcedColors === null ? 'no-override' : options.forcedColors,
       contrast: options.contrast === null ? 'no-override' : options.contrast,
-    });
+    }, kNoTimeout);
   }
 
   async setViewportSize(viewportSize: Size) {
     this._viewportSize = viewportSize;
-    await this._channel.setViewportSize({ viewportSize });
+    await this._channel.setViewportSize({ viewportSize }, kNoTimeout);
   }
 
   viewportSize(): Size | null {
     return this._viewportSize || null;
   }
 
-  async evaluate<R, Arg>(pageFunction: structs.PageFunction<Arg, R>, arg?: Arg): Promise<R> {
-    assertMaxArguments(arguments.length, 2);
-    return await this._mainFrame.evaluate(pageFunction, arg);
+  async evaluate<R, Arg>(pageFunction: structs.PageFunction<Arg, R>, arg?: Arg, options?: EvaluateOptions): Promise<R> {
+    assertMaxArguments(arguments.length, 3);
+    return await this._mainFrame.evaluate(pageFunction, arg, options);
   }
 
-  async addInitScript(script: Function | string | { path?: string, content?: string }, arg?: any) {
-    const source = await evaluationScript(this._platform, script, arg);
-    return DisposableObject.from((await this._channel.addInitScript({ source })).disposable);
+  async addInitScript(script: Function | string | { path?: string, content?: string }, arg?: any, options?: ExposeFunctionsOptions) {
+    assertEvaluateOptions(options);
+    if (options?.exposeFunctions)
+      return await addInitScriptWithExposedFunctions(this, script, arg);
+    const source = await evaluationScript(script, arg);
+    return DisposableObject.from((await this._channel.addInitScript({ source }, kNoTimeout)).disposable);
   }
 
+  @apiCall({ title: 'Route requests' })
   async route(url: URLMatch, handler: RouteHandlerCallback, options: { times?: number } = {}): Promise<DisposableStub> {
-    this._routes.unshift(new RouteHandler(this._platform, this._browserContext._options.baseURL, url, handler, options.times));
-    await this._updateInterceptionPatterns({ title: 'Route requests' });
+    this._routes.unshift(new RouteHandler(this._browserContext._options.baseURL, url, handler, options.times));
+    await this._updateInterceptionPatterns();
     return new DisposableStub(() => this.unroute(url, handler));
   }
 
@@ -538,7 +585,7 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     if (!localUtils)
       throw new Error('Route from har is not supported in thin clients');
     if (options.update) {
-      await this._browserContext.tracing._recordIntoHAR(har, this, options);
+      await this.route(options.url || '**/*', await createHarUpdateHandler(this._browserContext.tracing, har, this, options));
       return;
     }
     const harRouter = await HarRouter.create(localUtils, har, options.notFound || 'abort', { urlMatch: options.url });
@@ -546,9 +593,10 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     await harRouter.addPageRoute(this);
   }
 
+  @apiCall({ title: 'Route WebSockets' })
   async routeWebSocket(url: URLMatch, handler: WebSocketRouteHandlerCallback): Promise<void> {
     this._webSocketRoutes.unshift(new WebSocketRouteHandler(this._browserContext._options.baseURL, url, handler));
-    await this._updateWebSocketInterceptionPatterns({ title: 'Route WebSockets' });
+    await this._updateWebSocketInterceptionPatterns();
   }
 
   private _disposeHarRouters() {
@@ -556,11 +604,13 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     this._harRouters = [];
   }
 
+  @apiCall({ title: 'Unroute requests' })
   async unrouteAll(options?: { behavior?: 'wait'|'ignoreErrors'|'default' }): Promise<void> {
     await this._unrouteInternal(this._routes, [], options?.behavior);
     this._disposeHarRouters();
   }
 
+  @apiCall({ title: 'Unroute requests' })
   async unroute(url: URLMatch, handler?: RouteHandlerCallback): Promise<void> {
     const removed = [];
     const remaining = [];
@@ -579,53 +629,73 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
       const promises = removed.map(routeHandler => routeHandler.stop(behavior));
       await Promise.all(promises);
     }
-    await this._updateInterceptionPatterns({ title: 'Unroute requests' });
+    await this._updateInterceptionPatterns();
   }
 
-  private async _updateInterceptionPatterns(options: { internal: true } | { title: string }) {
+  @internal
+  private async _disableInterception() {
+    await this._updateInterceptionPatterns();
+  }
+
+  private async _updateInterceptionPatterns() {
     const patterns = RouteHandler.prepareInterceptionPatterns(this._routes);
-    await this._wrapApiCall(() => this._channel.setNetworkInterceptionPatterns({ patterns }), options);
+    await this._channel.setNetworkInterceptionPatterns({ patterns }, kNoTimeout);
   }
 
-  private async _updateWebSocketInterceptionPatterns(options: { internal: true } | { title: string }) {
+  private async _updateWebSocketInterceptionPatterns() {
     const patterns = WebSocketRouteHandler.prepareInterceptionPatterns(this._webSocketRoutes);
-    await this._wrapApiCall(() => this._channel.setWebSocketInterceptionPatterns({ patterns }), options);
+    await this._channel.setWebSocketInterceptionPatterns({ patterns }, kNoTimeout);
   }
 
   async screenshot(options: Omit<channels.PageScreenshotOptions, 'mask'> & TimeoutOptions & { path?: string, mask?: api.Locator[] } = {}): Promise<Buffer> {
     const mask = options.mask as Locator[] | undefined;
-    const copy: channels.PageScreenshotParams = { ...options, mask: undefined, timeout: this._timeoutSettings.timeout(options) };
+    const copy: channels.PageScreenshotParams = { ...options, mask: undefined };
     if (!copy.type)
       copy.type = determineScreenshotType(options);
     if (mask) {
       copy.mask = mask.map(locator => ({
         frame: locator._frame._channel,
-        selector: locator._selector,
+        selector: locator.selectorForQuery(),
       }));
     }
-    const result = await this._channel.screenshot(copy);
+    const result = await this._channel.screenshot(copy, this._timeoutSettings.timeout(options));
     if (options.path) {
-      await mkdirIfNeeded(this._platform, options.path);
-      await this._platform.fs().promises.writeFile(options.path, result.binary);
+      await mkdirIfNeeded(options.path);
+      await fs.promises.writeFile(options.path, result.binary);
     }
     return result.binary;
   }
 
   async _expectScreenshot(options: ExpectScreenshotOptions): Promise<{ actual?: Buffer, previous?: Buffer, diff?: Buffer, errorMessage?: string, log?: string[], timedOut?: boolean}> {
-    const mask = options?.mask ? options?.mask.map(locator => ({
-      frame: (locator as Locator)._frame._channel,
-      selector: (locator as Locator)._selector,
-    })) : undefined;
-    const locator = options.locator ? {
-      frame: (options.locator as Locator)._frame._channel,
-      selector: (options.locator as Locator)._selector,
-    } : undefined;
-    return await this._channel.expectScreenshot({
-      ...options,
-      isNot: !!options.isNot,
-      locator,
-      mask,
-    });
+    const { timeout, signal, title, ...optionsWithoutTimeout } = options;
+    return await this._wrapApiCall(async () => {
+      const mask = options?.mask ? options?.mask.map(locator => ({
+        frame: (locator as Locator)._frame._channel,
+        selector: (locator as Locator).selectorForQuery(),
+      })) : undefined;
+      const locator = options.locator ? {
+        frame: (options.locator as Locator)._frame._channel,
+        selector: (options.locator as Locator).selectorForQuery(),
+      } : undefined;
+      try {
+        const result = await this._channel.expectScreenshot({
+          ...optionsWithoutTimeout,
+          isNot: !!options.isNot,
+          locator,
+          mask,
+        }, { timeout, signal });
+        return { actual: result.actual };
+      } catch (e) {
+        if (e instanceof AbortError)
+          return { errorMessage: 'Error: ' + assertionAbortedMessage(e.cause) };
+        if (!(e instanceof PlaywrightError))
+          throw e;
+        const details = e.details as channels.PageExpectScreenshotErrorDetails;
+        if (!details.customErrorMessage)
+          throw e;
+        return { ...details, errorMessage: details.customErrorMessage };
+      }
+    }, { title });
   }
 
   async title(): Promise<string> {
@@ -633,7 +703,7 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
   }
 
   async bringToFront(): Promise<void> {
-    await this._channel.bringToFront();
+    await this._channel.bringToFront({}, kNoTimeout);
   }
 
   async [Symbol.asyncDispose]() {
@@ -647,8 +717,10 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     try {
       if (this._ownedContext)
         await this._ownedContext.close();
+      else if (options.runBeforeUnload)
+        await this._channel.runBeforeUnload({}, kNoTimeout);
       else
-        await this._channel.close(options);
+        await this._channel.close({ reason: options.reason }, kNoTimeout);
     } catch (e) {
       if (isTargetClosedError(e) && !options.runBeforeUnload)
         return;
@@ -681,20 +753,20 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
   }
 
   async clearConsoleMessages(): Promise<void> {
-    await this._channel.clearConsoleMessages();
+    await this._channel.clearConsoleMessages({}, kNoTimeout);
   }
 
   async consoleMessages(options?: { filter?: 'all' | 'since-navigation' }): Promise<ConsoleMessage[]> {
-    const { messages } = await this._channel.consoleMessages({ filter: options?.filter });
-    return messages.map(message => new ConsoleMessage(this._platform, message, this, null));
+    const { messages } = await this._channel.consoleMessages({ filter: options?.filter }, kNoTimeout);
+    return messages.map(message => new ConsoleMessage(message, this, null));
   }
 
   async clearPageErrors(): Promise<void> {
-    await this._channel.clearPageErrors();
+    await this._channel.clearPageErrors({}, kNoTimeout);
   }
 
   async pageErrors(options?: { filter?: 'all' | 'since-navigation' }): Promise<Error[]> {
-    const { errors } = await this._channel.pageErrors({ filter: options?.filter });
+    const { errors } = await this._channel.pageErrors({ filter: options?.filter }, kNoTimeout);
     return errors.map(error => parseError(error));
   }
 
@@ -718,6 +790,10 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     return this.mainFrame().getByPlaceholder(text, options);
   }
 
+  getByRef(ref: string): Locator {
+    return this.locator(`aria-ref=${ref}`);
+  }
+
   getByText(text: string | RegExp, options?: { exact?: boolean }): Locator {
     return this.mainFrame().getByText(text, options);
   }
@@ -730,7 +806,7 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
     return this.mainFrame().getByRole(role, options);
   }
 
-  frameLocator(selector: string): FrameLocator {
+  frameLocator(selector?: string): FrameLocator {
     return this.mainFrame().frameLocator(selector);
   }
 
@@ -823,7 +899,7 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
   }
 
   async requests() {
-    const { requests } = await this._channel.requests();
+    const { requests } = await this._channel.requests({}, kNoTimeout);
     return requests.map(request => Request.from(request));
   }
 
@@ -832,14 +908,15 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
   }
 
   async pause(_options?: { __testHookKeepTestTimeout: boolean }) {
-    if (this._platform.isJSDebuggerAttached())
+    const isJSDebuggerAttached = !!inspector.url();
+    if (isJSDebuggerAttached)
       return;
     const defaultNavigationTimeout = this._browserContext._timeoutSettings.defaultNavigationTimeout();
     const defaultTimeout = this._browserContext._timeoutSettings.defaultTimeout();
     this._browserContext.setDefaultNavigationTimeout(0);
     this._browserContext.setDefaultTimeout(0);
     this._instrumentation?.onWillPause({ keepTestTimeout: !!_options?.__testHookKeepTestTimeout });
-    await this._closedOrCrashedScope.safeRace(this.context()._channel.pause());
+    await this._closedOrCrashedScope.safeRace(this.context()._channel.pause({}, kNoTimeout));
     this._browserContext.setDefaultNavigationTimeout(defaultNavigationTimeout);
     this._browserContext.setDefaultTimeout(defaultTimeout);
   }
@@ -857,22 +934,26 @@ export class Page extends ChannelOwner<channels.PageChannel> implements api.Page
       if (options.margin && typeof options.margin[index] === 'number')
         transportOptions.margin![index] = transportOptions.margin![index] + 'px';
     }
-    const result = await this._channel.pdf(transportOptions);
+    const result = await this._channel.pdf(transportOptions, kNoTimeout);
     if (options.path) {
-      const platform = this._platform;
-      await platform.fs().promises.mkdir(platform.path().dirname(options.path), { recursive: true });
-      await platform.fs().promises.writeFile(options.path, result.pdf);
+      await fs.promises.mkdir(path.dirname(options.path), { recursive: true });
+      await fs.promises.writeFile(options.path, result.pdf);
     }
     return result.pdf;
   }
 
-  async ariaSnapshot(options: TimeoutOptions & { mode?: 'ai' | 'default', depth?: number, boxes?: boolean, _track?: string } = {}): Promise<string> {
-    const result = await this.mainFrame()._channel.ariaSnapshot({ timeout: this._timeoutSettings.timeout(options), track: options._track, mode: options.mode, depth: options.depth, boxes: options.boxes });
+  async ariaSnapshot(options: TimeoutOptions & { mode?: 'ai' | 'default', depth?: number, boxes?: boolean } = {}): Promise<string> {
+    const result = await this.mainFrame()._channel.ariaSnapshot({ mode: options.mode, depth: options.depth, boxes: options.boxes }, this._timeoutSettings.timeout(options));
+    return result.snapshot;
+  }
+
+  async ariaSnapshotJSON(options: TimeoutOptions & { mode?: 'ai' | 'default', depth?: number, boxes?: boolean } = {}): Promise<AriaSnapshotJSON> {
+    const result = await this.mainFrame()._channel.ariaSnapshotJSON({ mode: options.mode, depth: options.depth, boxes: options.boxes }, this._timeoutSettings.timeout(options));
     return result.snapshot;
   }
 
   async _setDockTile(image: Buffer) {
-    await this._channel.setDockTile({ image });
+    await this._channel.setDockTile({ image }, kNoTimeout);
   }
 }
 
@@ -894,9 +975,9 @@ export class BindingCall extends ChannelOwner<channels.BindingCallChannel> {
         frame
       };
       const result = await func(source, ...this._initializer.args.map(parseResult));
-      this._channel.resolve({ result: serializeArgument(result) }).catch(() => {});
+      this._channel.resolve({ result: serializeArgument(result) }, kNoTimeout).catch(() => {});
     } catch (e) {
-      this._channel.reject({ error: serializeError(e) }).catch(() => {});
+      this._channel.reject({ error: serializeError(e) }, kNoTimeout).catch(() => {});
     }
   }
 }
@@ -906,4 +987,24 @@ function trimUrl(param: any): string | undefined {
     return `/${trimStringWithEllipsis(param.source, 50)}/${param.flags}`;
   if (isString(param))
     return `"${trimStringWithEllipsis(param, 50)}"`;
+}
+
+export async function addInitScriptWithExposedFunctions(owner: Page | BrowserContext, script: Function | string | { path?: string, content?: string }, arg: any): Promise<DisposableStub> {
+  if (typeof script !== 'function')
+    throw new Error('Passing functions requires the init script to be a function');
+  const callbacks: { name: string, disposable: DisposableObject }[] = [];
+  const source = await owner._wrapApiCall(async () => {
+    return await initScriptSourceWithExposedFunctions(script, arg, async (name, callback) => {
+      const disposable = await owner._exposeCallbackBinding(name, callback);
+      callbacks.push({ name, disposable });
+    });
+  }, { internal: true });
+  const initScriptDisposable = DisposableObject.from((await owner._channel.addInitScript({ source }, kNoTimeout)).disposable);
+  return new DisposableStub(async () => {
+    for (const { name, disposable } of callbacks) {
+      owner._bindings.delete(name);
+      disposable.dispose().catch(() => {});
+    }
+    await initScriptDisposable.dispose();
+  });
 }

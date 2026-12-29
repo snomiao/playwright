@@ -14,14 +14,15 @@
  * limitations under the License.
  */
 
-import { serializeAsCallArgument } from '@isomorphic/utilityScriptSerializers';
+import { nodeBase64 } from '@isomorphic/typedArrays';
+import { parseEvaluationResultValue, serializeAsCallArgument } from '@isomorphic/utilityScriptSerializers';
 import { LongStandingScope } from '@isomorphic/manualPromise';
 import { isUnderTest } from '@utils/debug';
 import { SdkObject } from './instrumentation';
 import * as rawUtilityScriptSource from '../generated/utilityScriptSource';
 
 import type * as dom from './dom';
-import type { Progress } from '@protocol/progress';
+import type { Progress } from './progress';
 import type { UtilityScript } from '@injected/utilityScript';
 
 interface TaggedAsJSHandle<T> {
@@ -31,7 +32,7 @@ interface TaggedAsElementHandle<T> {
   __elementhandle: T;
 }
 type NoHandles<Arg> = Arg extends TaggedAsJSHandle<any> ? never : (Arg extends object ? { [Key in keyof Arg]: NoHandles<Arg[Key]> } : Arg);
-type Unboxed<Arg> =
+export type Unboxed<Arg> =
   Arg extends TaggedAsElementHandle<infer T> ? T :
     Arg extends TaggedAsJSHandle<infer T> ? T :
       Arg extends NoHandles<Arg> ? Arg :
@@ -49,7 +50,7 @@ export type SmartHandle<T> = T extends Node ? dom.ElementHandle<T> : JSHandle<T>
 export interface ExecutionContextDelegate {
   rawEvaluateJSON(expression: string): Promise<any>;
   rawEvaluateHandle(context: ExecutionContext, expression: string): Promise<JSHandle>;
-  evaluateWithArguments(expression: string, returnByValue: boolean, utilityScript: JSHandle, values: any[], handles: JSHandle[]): Promise<any>;
+  callFunction(functionDeclaration: string, returnByValue: boolean, utilityScript: JSHandle, handles: JSHandle[]): Promise<any>;
   getProperties(object: JSHandle): Promise<Map<string, JSHandle>>;
   releaseHandle(handle: JSHandle): Promise<void>;
   shouldPrependErrorPrefix(): boolean;
@@ -60,15 +61,17 @@ export class ExecutionContext extends SdkObject {
   private _utilityScriptPromise: Promise<JSHandle> | undefined;
   private _contextDestroyedScope = new LongStandingScope();
   readonly worldNameForTest: string;
+  private _noUtilityWorld: boolean | undefined;
 
-  constructor(parent: SdkObject, delegate: ExecutionContextDelegate, worldNameForTest: string) {
+  constructor(parent: SdkObject, delegate: ExecutionContextDelegate, worldNameForTest: string, options?: { noUtilityWorld?: boolean }) {
     super(parent, 'execution-context');
     this.worldNameForTest = worldNameForTest;
+    this._noUtilityWorld = options?.noUtilityWorld;
     this.delegate = delegate;
   }
 
-  contextDestroyed(reason: string) {
-    this._contextDestroyedScope.close(new Error(reason));
+  contextDestroyed(reason: string | Error) {
+    this._contextDestroyedScope.close(typeof reason === 'string' ? new Error(reason) : reason);
   }
 
   async raceAgainstContextDestroyed<T>(promise: Promise<T>): Promise<T> {
@@ -83,9 +86,10 @@ export class ExecutionContext extends SdkObject {
     return this.raceAgainstContextDestroyed(this.delegate.rawEvaluateHandle(this, expression));
   }
 
-  async _evaluateWithArguments(expression: string, returnByValue: boolean, values: any[], handles: JSHandle[]): Promise<any> {
+  async _callUtilityScript(functionDeclaration: string, returnByValue: boolean, handles: JSHandle[]): Promise<any> {
     const utilityScript = await this._utilityScript();
-    return this.raceAgainstContextDestroyed(this.delegate.evaluateWithArguments(expression, returnByValue, utilityScript, values, handles));
+    const result = await this.raceAgainstContextDestroyed(this.delegate.callFunction(functionDeclaration, returnByValue, utilityScript, handles));
+    return returnByValue ? parseEvaluationResultValue(result, [], [], nodeBase64) : result;
   }
 
   getProperties(object: JSHandle): Promise<Map<string, JSHandle>> {
@@ -102,8 +106,10 @@ export class ExecutionContext extends SdkObject {
 
   private _utilityScript(): Promise<JSHandle<UtilityScript>> {
     if (!this._utilityScriptPromise) {
+      const globalsSnapshot = this._noUtilityWorld ? mainWorldGlobalsSnapshotSource : '';
       const source = `
       (() => {
+        ${globalsSnapshot}
         const module = {};
         ${rawUtilityScriptSource.source}
         return new (module.exports.UtilityScript())(globalThis, ${isUnderTest()});
@@ -200,8 +206,7 @@ export class JSHandle<T = any> extends SdkObject {
   private async _jsonValue(): Promise<T> {
     if (!this._objectId)
       return this._value;
-    const script = `(utilityScript, ...args) => utilityScript.jsonValue(...args)`;
-    return this._context._evaluateWithArguments(script, true, [true], [this]);
+    return this._context._callUtilityScript(`(utilityScript, value) => utilityScript.jsonValue(value)`, true, [this]);
   }
 
   asElement(): dom.ElementHandle | null {
@@ -217,6 +222,10 @@ export class JSHandle<T = any> extends SdkObject {
       if ((globalThis as any).leakedJSHandles)
         (globalThis as any).leakedJSHandles.delete(this);
     }
+  }
+
+  [Symbol.dispose]() {
+    this.dispose();
   }
 
   override toString(): string {
@@ -268,7 +277,7 @@ export async function evaluateExpression(context: ExecutionContext, expression: 
       return { h: pushHandle(adopted) };
     }
     return { fallThrough: handle };
-  }));
+  }, { base64: nodeBase64 }));
 
   const utilityScriptObjects: JSHandle[] = [];
   for (const handle of await Promise.all(handles)) {
@@ -278,13 +287,13 @@ export async function evaluateExpression(context: ExecutionContext, expression: 
   }
 
   // See UtilityScript for arguments.
-  const utilityScriptValues = [options.isFunction, options.returnByValue, expression, args.length, ...args];
-
-  const script = `(utilityScript, ...args) => utilityScript.evaluate(...args)`;
+  const returnByValue = !!options.returnByValue;
+  const script = `(utilityScript, ...handles) => utilityScript.evaluate(${options.isFunction}, ${returnByValue}, ${JSON.stringify(expression)}, ${JSON.stringify(args)}, handles)`;
   try {
-    return await context._evaluateWithArguments(script, options.returnByValue || false, utilityScriptValues, utilityScriptObjects);
+    return await context._callUtilityScript(script, returnByValue, utilityScriptObjects);
   } finally {
-    toDispose.map(handlePromise => handlePromise.then(handle => handle.dispose()));
+    for (const handlePromise of toDispose)
+      void handlePromise.then(handle => handle.dispose());
   }
 }
 
@@ -357,3 +366,34 @@ export function sparseArrayToString(entries: { name: string, value?: any }[]): s
 
   return '[' + tokens.join(', ') + ']';
 }
+
+// Builtins that are frequently replaced or polyfilled by libraries (Prototype.js, MooTools,
+// core-js, es6-shim, Sentry/Bugsnag, XRegExp, Web Components / Promise polyfills, etc.).
+// Snapshotting the constructor reference protects the injected bundle from those overrides.
+const snapshottedFunctionBuiltins = [
+  // DOM
+  'Node', 'Element', 'NodeFilter', 'HTMLElement', 'Document', 'ShadowRoot',
+  'MutationObserver', 'Event', 'CustomEvent', 'EventTarget',
+  // JS standard
+  'Map', 'Set', 'WeakMap', 'WeakSet', 'Promise', 'Symbol',
+  'Error', 'TypeError', 'RegExp', 'Array', 'Object',
+];
+
+// Non-callable globals (objects) — Prototype.js historically replaced JSON.
+const snapshottedObjectBuiltins = ['JSON', 'Math'];
+
+// Timer builtins are routinely overridden by frameworks and fake-timer shims; the
+// snapshot lets injected code schedule real tasks regardless. They are only added
+// to the snapshot object below, not to the main-world `const` block, so they never
+// shadow timers inside the injected bundle.
+const snapshottedTimerBuiltins = ['setTimeout'];
+
+export const saveGlobalsSnapshotSource = `window.__pwSnapshotGlobals = {
+${[...snapshottedFunctionBuiltins, ...snapshottedObjectBuiltins, ...snapshottedTimerBuiltins].map(n => `  ${n}: window.${n}`).join(',\n')}
+};`;
+
+export const mainWorldGlobalsSnapshotSource = `
+  const __snap = globalThis.__pwSnapshotGlobals || {};
+${snapshottedFunctionBuiltins.map(n => `  const ${n} = (typeof globalThis.${n} === 'function' ? globalThis.${n} : __snap.${n});`).join('\n')}
+${snapshottedObjectBuiltins.map(n => `  const ${n} = (typeof globalThis.${n} === 'object' && globalThis.${n} ? globalThis.${n} : __snap.${n});`).join('\n')}
+`;

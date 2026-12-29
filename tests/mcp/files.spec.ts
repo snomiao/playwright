@@ -19,7 +19,7 @@ import path from 'path';
 
 import { test, expect, parseResponse } from './fixtures';
 
-test('browser_file_upload', async ({ client, server }, testInfo) => {
+test('browser_file_upload', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44091' } }, async ({ client, server }, testInfo) => {
   server.setContent('/', `
     <input type="file" />
     <button>Button</button>
@@ -101,6 +101,114 @@ test('browser_file_upload', async ({ client, server }, testInfo) => {
       modalState: expect.stringContaining(`- [File chooser]: can be handled by browser_file_upload`),
     });
   }
+
+  {
+    // Omitted paths cancel the chooser and keep the selected file.
+    expect(await client.callTool({
+      name: 'browser_file_upload',
+      arguments: {},
+    })).toHaveResponse({
+      code: undefined,
+      modalState: undefined,
+    });
+
+    expect(await client.callTool({
+      name: 'browser_evaluate',
+      arguments: { function: '() => document.querySelector("input").files.length' },
+    })).toHaveResponse({
+      result: `1`,
+    });
+  }
+});
+
+test('browser_file_upload is blocked by an open dialog', async ({ client, server }, testInfo) => {
+  server.setContent('/', `<input type="file" onclick="setTimeout(() => alert('Alert'), 100)">`, 'text/html');
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  expect(await client.callTool({
+    name: 'browser_click',
+    arguments: { target: 'input' },
+  })).toHaveResponse({
+    modalState: expect.stringContaining(`- [File chooser]: can be handled by browser_file_upload`),
+  });
+
+  await expect.poll(() => client.callTool({
+    name: 'browser_snapshot',
+  })).toHaveResponse({
+    modalState: expect.stringContaining(`- ["alert" dialog with message "Alert"]: can be handled by browser_handle_dialog`),
+  });
+
+  const filePath = testInfo.outputPath('test.txt');
+  await fs.writeFile(filePath, 'Hello, world!');
+
+  expect(await client.callTool({
+    name: 'browser_file_upload',
+    arguments: { paths: [filePath] },
+  })).toHaveResponse({
+    isError: true,
+    error: `Error: Tool "browser_file_upload" does not handle the modal state.`,
+    modalState: expect.stringContaining(`- [File chooser]: can be handled by browser_file_upload`),
+  });
+
+  await client.callTool({
+    name: 'browser_handle_dialog',
+    arguments: { accept: true },
+  });
+
+  expect(await client.callTool({
+    name: 'browser_file_upload',
+    arguments: { paths: [filePath] },
+  })).toHaveResponse({
+    code: expect.stringContaining(`await fileChooser.setFiles(`),
+    modalState: undefined,
+  });
+
+  expect(await client.callTool({
+    name: 'browser_evaluate',
+    arguments: { function: `() => document.querySelector('input').files.length` },
+  })).toHaveResponse({
+    result: `1`,
+  });
+});
+
+test('browser_file_upload keeps chooser when setFiles fails', async ({ client, server }, testInfo) => {
+  server.setContent('/', `<input type="file" />`, 'text/html');
+
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  await client.callTool({
+    name: 'browser_click',
+    arguments: {
+      element: 'Textbox',
+      target: 'e2',
+    },
+  });
+
+  const missing = testInfo.outputPath('missing.txt');
+  const failed = await client.callTool({
+    name: 'browser_file_upload',
+    arguments: { paths: [missing] },
+  });
+  expect(failed).toHaveResponse({
+    isError: true,
+    modalState: expect.stringContaining(`[File chooser]`),
+  });
+
+  const filePath = testInfo.outputPath('retry.txt');
+  await fs.writeFile(filePath, 'retry');
+  const retried = await client.callTool({
+    name: 'browser_file_upload',
+    arguments: { paths: [filePath] },
+  });
+  expect(retried).toHaveResponse({
+    modalState: undefined,
+  });
 });
 
 test('clicking on download link emits download', async ({ startClient, server }, testInfo) => {
@@ -158,6 +266,49 @@ test('navigating to download link emits download', async ({ startClient, server,
     },
   })).toHaveResponse({
     events: expect.stringMatching(`- Downloaded file test\.txt to|- Downloading file test\.txt`),
+  });
+});
+
+test('closing browser during download does not crash the server', async ({ startClient, server }, testInfo) => {
+  // Persistent Chromium on macOS does not quit while a download is in progress.
+  const { client } = await startClient({
+    config: { outputDir: testInfo.outputPath('output'), browser: { isolated: true } },
+  });
+
+  server.setContent('/', `<a href="/download" download="test.txt">Download</a>`, 'text/html');
+  server.setRoute('/download', (req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': 'attachment; filename=test.txt',
+    });
+    // Never finish the response so that the download stays in progress.
+    res.write('a'.repeat(4096));
+  });
+
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+  let events = parseResponse(await client.callTool({
+    name: 'browser_click',
+    arguments: { element: 'Download link', target: 'e2' },
+  })).events ?? '';
+  await expect.poll(async () => {
+    events += parseResponse(await client.callTool({ name: 'browser_snapshot' })).events ?? '';
+    return events;
+  }).toContain('- Downloading file test.txt ...');
+
+  expect(await client.callTool({ name: 'browser_close' })).toHaveResponse({
+    result: expect.stringContaining('No open tabs'),
+  });
+  // Give the pending download a chance to fail after the browser is gone.
+  await new Promise(f => setTimeout(f, 1000));
+
+  expect(await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  })).toHaveResponse({
+    snapshot: expect.stringContaining(`- link "Download" [ref=e2]`),
   });
 });
 
@@ -290,6 +441,46 @@ test('file upload is restricted to cwd if no roots are configured', async ({ sta
   });
 });
 
+test('file upload resolves relative paths against the root', async ({ startClient, server }, testInfo) => {
+  const rootDir = testInfo.outputPath('workspace');
+  await fs.mkdir(rootDir, { recursive: true });
+  await fs.writeFile(path.join(rootDir, 'inside.txt'), 'Inside root');
+
+  const { client } = await startClient({
+    roots: [
+      {
+        name: 'workspace',
+        uri: `file://${rootDir}`,
+      }
+    ],
+  });
+
+  server.setContent('/', `<input type="file" />`, 'text/html');
+
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  await client.callTool({
+    name: 'browser_click',
+    arguments: {
+      element: 'Textbox',
+      target: 'e2',
+    },
+  });
+
+  // The file lives in the root, not in the server's cwd.
+  expect(await client.callTool({
+    name: 'browser_file_upload',
+    arguments: {
+      paths: ['inside.txt'],
+    },
+  })).toHaveResponse({
+    code: expect.stringContaining(JSON.stringify(path.join(rootDir, 'inside.txt'))),
+  });
+});
+
 test('file upload unrestricted when flag is set', async ({ startClient, server }, testInfo) => {
   const rootDir = testInfo.outputPath('workspace');
   await fs.mkdir(rootDir, { recursive: true });
@@ -334,6 +525,63 @@ test('file upload unrestricted when flag is set', async ({ startClient, server }
     },
   })).toHaveResponse({
     code: expect.stringContaining(`await fileChooser.setFiles(`),
+  });
+});
+
+test('file upload follows symlinks when checking workspace roots', async ({ startClient, server }, testInfo) => {
+  test.skip(process.platform === 'win32', 'Creating symlinks requires elevated privileges on Windows');
+
+  const rootDir = testInfo.outputPath('workspace');
+  await fs.mkdir(rootDir, { recursive: true });
+  const fileInsideRoot = path.join(rootDir, 'inside.txt');
+  await fs.writeFile(fileInsideRoot, 'Inside root');
+  await fs.symlink(fileInsideRoot, path.join(rootDir, 'inside-link.txt'));
+  const fileOutsideRoot = testInfo.outputPath('outside.txt');
+  await fs.writeFile(fileOutsideRoot, 'Outside root');
+  await fs.symlink(fileOutsideRoot, path.join(rootDir, 'outside-link.txt'));
+  // Root reached through a symlink, like /tmp on macOS.
+  const rootLink = testInfo.outputPath('workspace-link');
+  await fs.symlink(rootDir, rootLink);
+
+  const { client } = await startClient({
+    roots: [
+      {
+        name: 'workspace',
+        uri: `file://${rootLink}`,
+      }
+    ],
+  });
+
+  server.setContent('/', `<input type="file" />`, 'text/html');
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+  await client.callTool({
+    name: 'browser_click',
+    arguments: { element: 'Textbox', target: 'e2' },
+  });
+
+  // Should succeed - symlink points inside the root
+  expect(await client.callTool({
+    name: 'browser_file_upload',
+    arguments: { paths: ['inside-link.txt'] },
+  })).toHaveResponse({
+    code: expect.stringContaining(JSON.stringify(path.join(rootLink, 'inside-link.txt'))),
+  });
+
+  await client.callTool({
+    name: 'browser_click',
+    arguments: { element: 'Textbox', target: 'e2' },
+  });
+
+  // Should fail - symlink points outside the root
+  expect(await client.callTool({
+    name: 'browser_file_upload',
+    arguments: { paths: ['outside-link.txt'] },
+  })).toHaveResponse({
+    isError: true,
+    error: expect.stringMatching('File access denied: .* is outside allowed roots'),
   });
 });
 

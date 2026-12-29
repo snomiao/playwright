@@ -1,3 +1,6 @@
+// Copyright (c) 2026 rechrome contributors.
+// SPDX-License-Identifier: Apache-2.0
+
 import { expect, test } from 'bun:test';
 
 test('profile recovery retires only same-attempt unclaimed pages and never reloads', async () => {

@@ -69,32 +69,6 @@ test('should fire close event when the app quits itself', async ({ launchElectro
   expect([...events].sort()).toEqual(['application(close)', 'context(close)', 'process(exit)']);
 });
 
-test('should force-kill the app when close timeout fires', async ({ launchElectronApp }) => {
-  const electronApp = await launchElectronApp('electron-app-hang-on-close.js');
-  const events = [];
-  electronApp.on('close', () => events.push('application(close)'));
-  electronApp.process().on('exit', () => events.push('process(exit)'));
-  const start = Date.now();
-  await electronApp.close({ timeout: 1000 });
-  const elapsed = Date.now() - start;
-  // Should not wait much longer than the timeout itself.
-  expect(elapsed).toBeLessThan(10000);
-  expect([...events].sort()).toEqual(['application(close)', 'process(exit)']);
-  // A second call should be a noop and not throw.
-  await electronApp.close({ timeout: 1000 });
-});
-
-test('should not force-kill the app when close completes within timeout', async ({ launchElectronApp }) => {
-  const electronApp = await launchElectronApp('electron-app.js');
-  const events = [];
-  electronApp.on('close', () => events.push('application(close)'));
-  electronApp.process().on('exit', code => events.push(`process(exit:${code})`));
-  await electronApp.close({ timeout: 30000 });
-  expect(events).toContain('application(close)');
-  // Exit code 0 indicates a graceful shutdown (force-kill would yield null).
-  expect(events).toContain('process(exit:0)');
-});
-
 test('should fire console events', async ({ launchElectronApp }) => {
   const electronApp = await launchElectronApp('electron-app.js');
   const messages = [];
@@ -149,8 +123,10 @@ test('should dispatch ready event', async ({ launchElectronApp }) => {
   ]);
 });
 
-test('should script application', async ({ launchElectronApp }) => {
-  const app = await launchElectronApp('electron-app.js');
+test('should script application', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44272' },
+}, async ({ launchElectronApp }) => {
+  const app = await launchElectronApp('electron-app.js', [], { env: { ELECTRON_RUN_AS_NODE: '1' } });
   const appPath = await app.evaluate(async ({ app }) => app.getAppPath());
   expect(appPath).toBe(path.resolve(__dirname));
 });
@@ -360,6 +336,16 @@ test('should be able to get the first window when with a delayed navigation', as
   await expect(page.locator('h1')).toHaveText('Foobar');
 });
 
+test('should be able to get the first window with a delayed navigation when launched via executablePath', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43247' },
+}, async ({ launchElectronApp }) => {
+  // Like a packaged app: without our loader, the window is created while Playwright is still connecting.
+  const app = await launchElectronApp('electron-window-app-delayed-loadURL.js', [], { executablePath: require('electron/index.js') });
+  const page = await app.firstWindow();
+  await expect(page).toHaveURL('data:text/html,<h1>Foobar</h1>');
+  await expect(page.locator('h1')).toHaveText('Foobar');
+});
+
 test('should detach debugger on app-initiated exit', async ({ launchElectronApp }) => {
   const electronApp = await launchElectronApp('electron-app.js');
   const closePromise = new Promise(f => electronApp.process().on('close', f));
@@ -402,7 +388,7 @@ test('should report downloads', async ({ launchElectronApp, electronMajorVersion
     res.end(`Hello world`);
   });
 
-  const app = await launchElectronApp('electron-window-app.js');
+  const app = await launchElectronApp('electron-window-app.js', [], { acceptDownloads: true });
   const window = await app.firstWindow();
   await window.setContent(`<a href="${server.PREFIX}/download">download</a>`);
   const [download] = await Promise.all([

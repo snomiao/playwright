@@ -23,7 +23,7 @@ import { forAnyCommand } from './ariaRefs';
 import { defineTabTool, defineTool } from './tool';
 import { elementSchema, optionalElementSchema } from './snapshot';
 
-import type { SubmittedAnnotationFrame } from '@dashboard/dashboardChannel';
+import type { AnnotateResult } from '../dashboard/dashboardController';
 
 const resume = defineTool({
   capability: 'devtools',
@@ -49,10 +49,16 @@ const resume = defineTool({
         }
       };
       browserContext.debugger.on('pausedstatechanged', listener);
+      browserContext.once('close', () => {
+        browserContext.debugger.off('pausedstatechanged', listener);
+        resolve();
+      });
     });
 
     if (params.location) {
-      const [file, lineStr] = params.location.split(':');
+      // Split at the last colon, but not at the drive letter of a Windows path like "C:\tests\example.spec.ts".
+      const separator = params.location.lastIndexOf(':');
+      const [file, lineStr] = separator > 1 ? [params.location.slice(0, separator), params.location.slice(separator + 1)] : [params.location, ''];
       let location;
       if (lineStr) {
         const line = Number(lineStr);
@@ -132,7 +138,7 @@ const annotate = defineTabTool({
     const daemonArgs = [daemonScript, `--pageId=${pageId}`];
 
     // Spawn the dashboard daemon (idempotent — the singleton socket guards against duplicates).
-    const daemon = spawn(process.execPath, daemonArgs, { detached: true, stdio: 'ignore' });
+    const daemon = spawn(process.execPath, daemonArgs, { detached: true, stdio: 'ignore', windowsHide: true });
     daemon.unref();
 
     // Spawn the annotate client in JSON mode to capture the raw payload over stdout.
@@ -158,11 +164,12 @@ const annotate = defineTabTool({
       response.addTextResult('No annotations were submitted.');
       return;
     }
-    const { frames, feedback } = JSON.parse(text) as { frames: SubmittedAnnotationFrame[]; feedback: string };
-    if (!frames || frames.length === 0) {
+    const result = JSON.parse(text) as AnnotateResult;
+    if (result.type !== 'submitted' || result.frames.length === 0) {
       response.addTextResult('No annotations were submitted.');
       return;
     }
+    const { frames, feedback } = result;
     const date = new Date();
     if (feedback)
       response.addTextResult(feedback);

@@ -48,7 +48,7 @@ async function expectEvent(page: Page, expected: any) {
   expect(received).toEqual(expected);
 }
 
-it('should dispatch wheel events @smoke', async ({ page, server }) => {
+it('MO-017 should dispatch wheel events @smoke', async ({ page, server }) => {
   await page.setContent(`<div style="width: 5000px; height: 5000px;"></div>`);
   await page.mouse.move(50, 60);
   await listenForWheelEvents(page, 'div');
@@ -67,7 +67,7 @@ it('should dispatch wheel events @smoke', async ({ page, server }) => {
   });
 });
 
-it('should dispatch wheel events after popup was opened @smoke', async ({ page, server }) => {
+it('MO-018 should dispatch wheel events after popup was opened @smoke', async ({ page, server }) => {
   await page.setContent(`
     <div style="width: 5000px; height: 5000px;"></div>
   `);
@@ -92,7 +92,7 @@ it('should dispatch wheel events after popup was opened @smoke', async ({ page, 
   });
 });
 
-it('should dispatch wheel event on svg element', async ({ page, browserName, headless, isLinux }) => {
+it('MO-019 should dispatch wheel event on svg element', async ({ page, browserName, headless, isLinux }) => {
   it.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/15566' });
   await page.setContent(`
     <body>
@@ -125,14 +125,14 @@ it('should dispatch wheel event on svg element', async ({ page, browserName, hea
   });
 });
 
-it('should scroll when nobody is listening', async ({ page, server }) => {
+it('MO-020 should scroll when nobody is listening', async ({ page, server }) => {
   await page.goto(server.PREFIX + '/input/scrollable.html');
   await page.mouse.move(50, 60);
   await page.mouse.wheel(0, 100);
   await page.waitForFunction('window.scrollY === 100');
 });
 
-it('should set the modifiers', async ({ page }) => {
+it('MO-021 should set the modifiers', async ({ page }) => {
   await page.setContent(`<div style="width: 5000px; height: 5000px;"></div>`);
   await page.mouse.move(50, 60);
   await listenForWheelEvents(page, 'div');
@@ -151,7 +151,7 @@ it('should set the modifiers', async ({ page }) => {
   });
 });
 
-it('should scroll horizontally', async ({ page }) => {
+it('MO-022 should scroll horizontally', async ({ page }) => {
   await page.setContent(`<div style="width: 5000px; height: 5000px;"></div>`);
   await page.mouse.move(50, 60);
   await listenForWheelEvents(page, 'div');
@@ -170,7 +170,7 @@ it('should scroll horizontally', async ({ page }) => {
   await page.waitForFunction('window.scrollX === 100');
 });
 
-it('should work when the event is canceled', async ({ page }) => {
+it('MO-023 should work when the event is canceled', async ({ page }) => {
   await page.setContent(`<div style="width: 5000px; height: 5000px;"></div>`);
   await page.mouse.move(50, 60);
   await listenForWheelEvents(page, 'div');
@@ -195,6 +195,37 @@ it('should work when the event is canceled', async ({ page }) => {
   await page.waitForFunction(`!!window['lastEvent']`);
   // Ensure that it did not.
   expect(await page.evaluate('window.scrollY')).toBe(0);
+});
+
+it('MO-024 should scroll the element that was just added under the mouse', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44714' },
+}, async ({ page, browserName }) => {
+  await page.setContent(`
+    <style>body { margin: 0 }</style>
+    <div style="height: 5000px;"></div>
+  `);
+  await page.mouse.move(50, 60);
+
+  // The wheel must not act on the layout from before the change. This depends
+  // on timing, so do it a number of times, each time with a new element.
+  for (let i = 0; i < 5; i++) {
+    // Change the layout immediately after a frame, so that the page does not
+    // paint the change for some time.
+    await rafraf(page);
+    await page.evaluate(() => {
+      document.querySelector('#scroller')?.remove();
+      const scroller = document.createElement('div');
+      scroller.id = 'scroller';
+      scroller.style.cssText = 'position: fixed; left: 0; top: 0; width: 300px; height: 300px; overflow: auto;';
+      scroller.innerHTML = '<div style="height: 3000px;"></div>';
+      document.body.appendChild(scroller);
+    });
+    await page.mouse.wheel(0, 100);
+    await expect.poll(() => page.evaluate(() => ({
+      scroller: document.querySelector('#scroller').scrollTop,
+      page: window.scrollY,
+    }))).toEqual({ scroller: 100, page: 0 });
+  }
 });
 
 async function listenForWheelEvents(page: Page, selector: string) {

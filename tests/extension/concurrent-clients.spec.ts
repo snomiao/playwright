@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+// eslint-disable-next-line spaced-comment
+/// <reference types="chrome" />
+
 import { test, expect, connectAndNavigate, startWithExtensionFlag, extensionId } from './extension-fixtures';
 import fs from 'fs/promises';
 import path from 'path';

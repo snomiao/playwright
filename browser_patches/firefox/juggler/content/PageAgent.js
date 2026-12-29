@@ -9,6 +9,7 @@ const Cr = Components.results;
 const Cu = Components.utils;
 
 const {Helper} = ChromeUtils.importESModule('chrome://juggler/content/Helper.js');
+const {filePicker} = ChromeUtils.importESModule('chrome://juggler/content/content/FilePicker.js');
 const {NetUtil} = ChromeUtils.importESModule('resource://gre/modules/NetUtil.sys.mjs');
 const {setTimeout} = ChromeUtils.importESModule('resource://gre/modules/Timer.sys.mjs');
 
@@ -49,6 +50,34 @@ class WorkerData {
     this._browserWorker.dispose();
     helper.removeListeners(this._eventListeners);
   }
+}
+
+// Scrolls the node into view, or, when it has no layout object (e.g. display: contents),
+// the first of its flattened descendants that has one. Returns false when there is none.
+function scrollNodeIntoViewIfNeeded(node, rect) {
+  // Only Element, Text and Document have scrollRectIntoViewIfNeeded (see GeometryUtils.webidl).
+  if (node.scrollRectIntoViewIfNeeded) {
+    try {
+      node.scrollRectIntoViewIfNeeded(rect.x, rect.y, rect.width, rect.height);
+      return true;
+    } catch (e) {
+      // nsINode::ScrollRectIntoViewIfNeeded (dom/base/nsINode.cpp in bootstrap.diff)
+      // throws a NotFoundError DOMException when the node has no primary frame.
+      // Anything else is unexpected.
+      if (e.name !== 'NotFoundError')
+        throw e;
+    }
+  }
+  let flatTreeChildren = node.childNodes;
+  if (node.openOrClosedShadowRoot)
+    flatTreeChildren = node.openOrClosedShadowRoot.childNodes;
+  else if (node.localName === 'slot' && node.assignedNodes && node.assignedNodes().length)
+    flatTreeChildren = node.assignedNodes();
+  for (const child of flatTreeChildren) {
+    if (scrollNodeIntoViewIfNeeded(child, rect))
+      return true;
+  }
+  return false;
 }
 
 export class PageAgent {
@@ -97,8 +126,7 @@ export class PageAgent {
     this._eventListeners = [
       helper.addObserver(this._linkClicked.bind(this, false), 'juggler-link-click'),
       helper.addObserver(this._linkClicked.bind(this, true), 'juggler-link-click-sync'),
-      helper.addObserver(this._onWindowOpenInNewContext.bind(this), 'juggler-window-open-in-new-context'),
-      helper.addObserver(this._filePickerShown.bind(this), 'juggler-file-picker-shown'),
+      helper.addObserver(this._filePickerShown.bind(this), 'file-input-picker-opening'),
       helper.addObserver(this._onDocumentOpenLoad.bind(this), 'juggler-document-open-loaded'),
       helper.on(this._frameTree, 'frameattached', this._onFrameAttached.bind(this)),
       helper.on(this._frameTree, 'framedetached', this._onFrameDetached.bind(this)),
@@ -126,7 +154,7 @@ export class PageAgent {
         }
       }),
       helper.addObserver(this._onWindowOpen.bind(this), 'webNavigation-createdNavigationTarget-from-js'),
-      this._runtime.events.onErrorFromWorker((domWindow, message, stack) => {
+      this._runtime.events.onErrorFromWorker((domWindow, message, stack, location) => {
         const frame = this._frameTree.frameForDocShell(domWindow.docShell);
         if (!frame)
           return;
@@ -134,6 +162,7 @@ export class PageAgent {
           frameId: frame.id(),
           message,
           stack,
+          location,
         });
       }),
       this._runtime.events.onConsoleMessage(msg => this._browserPage.emit('runtimeConsole', msg)),
@@ -217,22 +246,27 @@ export class PageAgent {
   }
 
   _linkClicked(sync, anchorElement) {
-    if (anchorElement.ownerGlobal.docShell !== this._docShell)
+    if (anchorElement.documentGlobal.docShell !== this._docShell)
       return;
     this._browserPage.emit('pageLinkClicked', { phase: sync ? 'after' : 'before' });
   }
 
-  _onWindowOpenInNewContext(docShell) {
-    // TODO: unify this with _onWindowOpen if possible.
-    const frame = this._frameTree.frameForDocShell(docShell);
-    if (!frame)
-      return;
-    this._browserPage.emit('pageWillOpenNewWindowAsynchronously');
+  setInterceptFileChooserDialog(enabled) {
+    filePicker.setInterceptFileChooserDialog(this._docShell.browsingContext.browserId, enabled);
   }
 
-  _filePickerShown(inputElement) {
+  async _filePickerShown(inputElement) {
+    // Fired by HTMLInputElement::InitFilePicker right before the native picker is opened.
+    // The content-side override has already captured the interception decision in init().
     const frame = this._findFrameForNode(inputElement);
     if (!frame)
+      return;
+    const opened = filePicker.filePickerShown(frame.docShell().browsingContext);
+    if (!opened)
+      return;
+    // Let HTMLInputElement clear mPickerRunning before the client can open it again.
+    await opened;
+    if (this._findFrameForNode(inputElement) !== frame)
       return;
     this._browserPage.emit('pageFileChooserOpened', {
       executionContextId: frame.mainExecutionContext().id(),
@@ -250,9 +284,9 @@ export class PageAgent {
   onWindowEvent(event) {
     if (event.type !== 'DOMContentLoaded' && event.type !== 'load')
       return;
-    if (!event.target.ownerGlobal)
+    if (!event.target.documentGlobal)
       return;
-    const docShell = event.target.ownerGlobal.docShell;
+    const docShell = event.target.documentGlobal.docShell;
     const frame = this._frameTree.frameForDocShell(docShell);
     if (!frame)
       return;
@@ -262,16 +296,17 @@ export class PageAgent {
     });
   }
 
-  _onRuntimeError({ executionContext, message, stack }) {
+  _onRuntimeError({ executionContext, message, stack, location }) {
     this._browserPage.emit('pageUncaughtError', {
       frameId: executionContext.auxData().frameId,
       message: message.toString(),
       stack: stack.toString(),
+      location,
     });
   }
 
   _onDocumentOpenLoad(document) {
-    const docShell = document.ownerGlobal.docShell;
+    const docShell = document.documentGlobal.docShell;
     const frame = this._frameTree.frameForDocShell(docShell);
     if (!frame)
       return;
@@ -307,6 +342,9 @@ export class PageAgent {
   }
 
   _onNavigationCommitted(frame) {
+    if (frame.domWindow().document.isUncommittedInitialDocument)
+      return;
+
     this._browserPage.emit('pageNavigationCommitted', {
       frameId: frame.id(),
       navigationId: frame.lastCommittedNavigationId() || undefined,
@@ -338,6 +376,7 @@ export class PageAgent {
   }
 
   dispose() {
+    this.setInterceptFileChooserDialog(false);
     for (const workerData of this._workerData.values())
       workerData.dispose();
     this._workerData.clear();
@@ -434,9 +473,7 @@ export class PageAgent {
       throw new Error('Node is detached from document');
     if (!rect)
       rect = { x: -1, y: -1, width: -1, height: -1};
-    if (unsafeObject.scrollRectIntoViewIfNeeded)
-      unsafeObject.scrollRectIntoViewIfNeeded(rect.x, rect.y, rect.width, rect.height);
-    else
+    if (!scrollNodeIntoViewIfNeeded(unsafeObject, rect))
       throw new Error('Node does not have a layout object');
   }
 
@@ -470,38 +507,66 @@ export class PageAgent {
       repeat,
       keyCode
     });
-    if (type === 'keydown') {
-      if (text && text !== key) {
-        tip.commitCompositionWith(text, keyEvent);
-      } else {
+    const windowUtils = frame.domWindow().windowUtils;
+    const microTaskLevel = windowUtils.microTaskLevel;
+    // The actor's WebIDL callback raises the microtask level. Reset it while
+    // dispatching so checkpoints run between DOM events, as with native input.
+    windowUtils.microTaskLevel = 0;
+    try {
+      if (type === 'keydown') {
+        if (text && text !== key) {
+          tip.commitCompositionWith(text, keyEvent);
+        } else {
+          const flags = 0;
+          // On macOS, Firefox treats Option+<printable key> as text input. Empty text
+          // means no text should be inserted, so we consume keydown after the page
+          // has seen it, which prevents the keypress, same as in Chromium and WebKit.
+          const suppressTextInput = !text && [...key].length === 1 && Services.appinfo.OS === 'Darwin';
+          if (!suppressTextInput) {
+            tip.keydown(keyEvent, flags);
+          } else {
+            const dispose = helper.addEventListener(this._docShell.chromeEventHandler, 'keydown', event => {
+              if (event.altKey && !event.ctrlKey && !event.metaKey)
+                event.preventDefault();
+            }, { capture: true, mozSystemGroup: true });
+            try {
+              tip.keydown(keyEvent, flags);
+            } finally {
+              dispose();
+            }
+          }
+        }
+      } else if (type === 'keyup') {
+        if (text)
+          throw new Error(`keyup does not support text option`);
         const flags = 0;
-        tip.keydown(keyEvent, flags);
+        tip.keyup(keyEvent, flags);
+      } else {
+        throw new Error(`Unknown type ${type}`);
       }
-    } else if (type === 'keyup') {
-      if (text)
-        throw new Error(`keyup does not support text option`);
-      const flags = 0;
-      tip.keyup(keyEvent, flags);
-    } else {
-      throw new Error(`Unknown type ${type}`);
+    } finally {
+      windowUtils.microTaskLevel = microTaskLevel;
     }
   }
 
   async _dispatchTouchEvent({type, touchPoints, modifiers}) {
     const frame = this._frameTree.mainFrame();
-    const defaultPrevented = frame.domWindow().windowUtils.sendTouchEvent(
+    const defaultPrevented = frame.domWindow().synthesizeTouchEvent(
       type.toLowerCase(),
-      touchPoints.map((point, id) => id),
-      touchPoints.map(point => point.x),
-      touchPoints.map(point => point.y),
-      touchPoints.map(point => point.radiusX === undefined ? 1.0 : point.radiusX),
-      touchPoints.map(point => point.radiusY === undefined ? 1.0 : point.radiusY),
-      touchPoints.map(point => point.rotationAngle === undefined ? 0.0 : point.rotationAngle),
-      touchPoints.map(point => point.force === undefined ? 1.0 : point.force),
-      touchPoints.map(point => 0),
-      touchPoints.map(point => 0),
-      touchPoints.map(point => 0),
-      modifiers);
+      touchPoints.map((point, id) => ({
+        identifier: id,
+        offsetX: point.x,
+        offsetY: point.y,
+        radiiX: point.radiusX ?? 1.0,
+        radiiY: point.radiusY ?? 1.0,
+        rotationAngle: point.rotationAngle ?? 0.0,
+        pressure: point.force ?? 1.0,
+        tiltX: 0,
+        tiltY: 0,
+        twist: 0,
+      })),
+      modifiers
+    );
     return {defaultPrevented};
   }
 
@@ -532,7 +597,7 @@ export class PageAgent {
     return domWindow ? dragService.getCurrentSession(domWindow) : undefined;
   }
 
-  async _dispatchDragEvent({type, x, y, modifiers}) {
+  async _dispatchDragEvent({type, x, y, modifiers, identifier}) {
     const session = this._getCurrentDragSession();
     const dropEffect = session.dataTransfer.dropEffect;
 
@@ -543,6 +608,7 @@ export class PageAgent {
         x,
         y,
         {
+          identifier,
           button: 0,
           buttons: 0,
           clickCount: 0,
@@ -567,7 +633,15 @@ export class PageAgent {
 
   async _insertText({text}) {
     const frame = this._frameTree.mainFrame();
-    frame.textInputProcessor().commitCompositionWith(text);
+    const windowUtils = frame.domWindow().windowUtils;
+    const microTaskLevel = windowUtils.microTaskLevel;
+    // Reset the actor callback's microtask level, as in _dispatchKeyEvent.
+    windowUtils.microTaskLevel = 0;
+    try {
+      frame.textInputProcessor().commitCompositionWith(text);
+    } finally {
+      windowUtils.microTaskLevel = microTaskLevel;
+    }
   }
 
   async _crash() {

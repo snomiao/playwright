@@ -18,17 +18,17 @@ import fs from 'fs';
 import Module from 'module';
 import path from 'path';
 import url from 'url';
-
 import crypto from 'crypto';
-
 import sourceMapSupport from 'source-map-support';
 import { loadTsConfig } from './tsconfig-loader';
 import { libPath, packageJSON } from '../package';
 import { createFileMatcher, debugTest, fileIsModule, resolveImportSpecifierAfterMapping } from '../util';
-import { belongsToNodeModules, currentFileDepsCollector, getFromCompilationCache, installSourceMapSupport } from './compilationCache';
+import * as cc from './compilationCache';
+import * as esmLoaderSync from './esmLoaderSync';
 import { addHook } from './pirates';
+import { PortTransport } from './portTransport';
 
-import type { BabelPlugin, BabelTransformFunction } from './babelBundle';
+import type { BabelPlugin, BabelTransformFunction, JsxOptions } from './babelBundle';
 import type { Location } from '../../types/testReporter';
 import type { LoadedTsConfig } from './tsconfig-loader';
 import type { Matcher } from '../util';
@@ -40,40 +40,35 @@ type ParsedTsConfigData = {
   pathsBase?: string;
   paths: { key: string, values: string[] }[];
   allowJs: boolean;
+  jsx?: JsxOptions;
+  useDefineForClassFields?: boolean;
 };
 const cachedTSConfigs = new Map<string, ParsedTsConfigData[]>();
 
 export type TransformConfig = {
-  babelPlugins: [string, any?][];
   external: string[];
-  jsxImportSource?: string;
 };
 
 let _transformConfig: TransformConfig = {
-  babelPlugins: [],
   external: [],
 };
 
 let _externalMatcher: Matcher = () => false;
 
-export function setTransformConfig(config: TransformConfig) {
+export async function setTransformConfig(config: TransformConfig) {
   _transformConfig = config;
   _externalMatcher = createFileMatcher(_transformConfig.external);
-}
-
-export function transformConfig(): TransformConfig {
-  return _transformConfig;
+  if (loaderChannel)
+    await loaderChannel.send('setTransformConfig', { config });
 }
 
 let _singleTSConfigPath: string | undefined;
 let _singleTSConfig: ParsedTsConfigData[] | undefined;
 
-export function setSingleTSConfig(value: string | undefined) {
+export async function setSingleTSConfig(value: string | undefined) {
   _singleTSConfigPath = value;
-}
-
-export function singleTSConfig(): string | undefined {
-  return _singleTSConfigPath;
+  if (loaderChannel)
+    await loaderChannel.send('setSingleTSConfig', { tsconfig: value });
 }
 
 function validateTsConfig(tsconfig: LoadedTsConfig): ParsedTsConfigData {
@@ -85,8 +80,21 @@ function validateTsConfig(tsconfig: LoadedTsConfig): ParsedTsConfigData {
   return {
     allowJs: !!tsconfig.allowJs,
     pathsBase,
-    paths: Object.entries(tsconfig.paths?.mapping || {}).map(([key, values]) => ({ key, values })).concat(pathsFallback)
+    paths: Object.entries(tsconfig.paths?.mapping || {}).map(([key, values]) => ({ key, values })).concat(pathsFallback),
+    jsx: tsconfig.jsx ? {
+      jsx: tsconfig.jsx.toLowerCase(),
+      jsxFactory: tsconfig.jsxFactory,
+      jsxFragmentFactory: tsconfig.jsxFragmentFactory,
+      jsxImportSource: tsconfig.jsxImportSource,
+    } : undefined,
+    useDefineForClassFields: tsconfig.useDefineForClassFields ?? (tsconfig.target ? targetUsesDefineForClassFields(tsconfig.target) : undefined),
   };
+}
+
+function targetUsesDefineForClassFields(target: string): boolean {
+  const normalized = target.toLowerCase();
+  const year = normalized.match(/^es(\d{4})$/)?.[1];
+  return normalized === 'esnext' || (!!year && +year >= 2022);
 }
 
 function loadAndValidateTsconfigsForFile(file: string): ParsedTsConfigData[] {
@@ -150,7 +158,7 @@ export function resolveHook(filename: string, specifier: string): string | undef
    * https://www.typescriptlang.org/docs/handbook/modules/reference.html#paths-should-not-point-to-monorepo-packages-or-node_modules-packages
    * However, if path-mapping doesn't yield a result, TypeScript falls back to the default resolution through node_modules.
    */
-  const isTypeScript = filename.endsWith('.ts') || filename.endsWith('.tsx');
+  const isTypeScript = filename.endsWith('.ts') || filename.endsWith('.tsx') || filename.endsWith('.mts') || filename.endsWith('.cts');
   const tsconfigs = loadAndValidateTsconfigsForFile(filename);
   for (const tsconfig of tsconfigs) {
     if (!isTypeScript && !tsconfig.allowJs)
@@ -167,6 +175,8 @@ export function resolveHook(filename: string, specifier: string): string | undef
         // * <MatchedStar> denotes part of the module name between <prefix> and <suffix>.
         // * If module name can be matches with multiple patterns then pattern with the longest prefix will be picked.
         // https://github.com/microsoft/TypeScript/blob/f82d0cb3299c04093e3835bc7e29f5b40475f586/src/compiler/moduleNameResolver.ts#L1049
+        if (specifier.length < keyPrefix.length + keySuffix.length)
+          continue;
         if (keyPrefix) {
           if (!specifier.startsWith(keyPrefix))
             continue;
@@ -183,7 +193,8 @@ export function resolveHook(filename: string, specifier: string): string | undef
         matchedPartOfSpecifier = specifier;
       }
 
-      if (keyPrefix.length <= longestPrefixLength)
+      const prefixLength = key.includes('*') ? keyPrefix.length : Infinity;
+      if (prefixLength <= longestPrefixLength)
         continue;
 
       for (const value of values) {
@@ -193,8 +204,9 @@ export function resolveHook(filename: string, specifier: string): string | undef
         candidate = path.resolve(tsconfig.pathsBase!, candidate);
         const existing = resolveImportSpecifierAfterMapping(candidate, true);
         if (existing) {
-          longestPrefixLength = keyPrefix.length;
+          longestPrefixLength = prefixLength;
           pathMatchedByLongestPrefix = existing;
+          break;
         }
       }
     }
@@ -209,16 +221,24 @@ export function resolveHook(filename: string, specifier: string): string | undef
   }
 }
 
+const kStyleExtensions = ['.css', '.less', '.scss'];
+
+export function isStyleFile(filename: string): boolean {
+  return kStyleExtensions.includes(path.extname(filename));
+}
+
 export function shouldTransform(filename: string): boolean {
   if (_externalMatcher(filename))
     return false;
-  return !belongsToNodeModules(filename);
+  return !cc.belongsToNodeModules(filename);
 }
 
-let transformData: Map<string, any>;
+const kTransformedExtensions = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.mts', '.cjs', '.cts'];
 
-export function setTransformData(pluginName: string, value: any) {
-  transformData.set(pluginName, value);
+// Files with other extensions are left to Node.js and the loaders registered by the user.
+export function hasTransformedExtension(filename: string): boolean {
+  const extension = path.extname(filename);
+  return !extension || kTransformedExtensions.includes(extension);
 }
 
 export function transformHook(originalCode: string, filename: string, moduleUrl?: string): { code: string, serializedCache?: any } {
@@ -226,10 +246,13 @@ export function transformHook(originalCode: string, filename: string, moduleUrl?
     process.env.PW_TEST_SOURCE_TRANSFORM &&
     process.env.PW_TEST_SOURCE_TRANSFORM_SCOPE &&
     process.env.PW_TEST_SOURCE_TRANSFORM_SCOPE.split(pathSeparator).some(f => filename.startsWith(f));
-  const pluginsPrologue = _transformConfig.babelPlugins;
   const pluginsEpilogue = hasPreprocessor ? [[process.env.PW_TEST_SOURCE_TRANSFORM!]] as BabelPlugin[] : [];
-  const hash = calculateHash(originalCode, filename, !!moduleUrl, pluginsPrologue, pluginsEpilogue);
-  const { cachedCode, addToCache, serializedCache } = getFromCompilationCache(filename, hash, moduleUrl);
+  const tsconfigs = loadAndValidateTsconfigsForFile(filename);
+  const jsx = tsconfigs.find(tsconfig => tsconfig.jsx)?.jsx;
+  // Without "target", tsc defaults to the latest one, which defines class fields.
+  const useDefineForClassFields = tsconfigs.find(tsconfig => tsconfig.useDefineForClassFields !== undefined)?.useDefineForClassFields ?? true;
+  const hash = calculateHash(originalCode, filename, !!moduleUrl, pluginsEpilogue, useDefineForClassFields, jsx);
+  const { cachedCode, addToCache, serializedCache } = cc.getFromCompilationCache(filename, hash, moduleUrl);
   if (cachedCode !== undefined)
     return { code: cachedCode, serializedCache };
 
@@ -238,33 +261,23 @@ export function transformHook(originalCode: string, filename: string, moduleUrl?
   process.env.BROWSERSLIST_IGNORE_OLD_DATA = 'true';
 
   const { babelTransform }: { babelTransform: BabelTransformFunction } = require(libPath('transform', 'babelBundle'));
-  transformData = new Map<string, any>();
-  // Pass `setTransformData` to plugins via plugin options instead of having
-  // them import it. The bundled esmLoader inlines its own copy of this file,
-  // so an import-based approach would close over the wrong `transformData`
-  // module-level variable. The closure here always references the bundle copy
-  // currently driving the transform.
-  const setTransformDataForPlugin = (key: string, value: any) => transformData.set(key, value);
-  const wrappedPrologue: BabelPlugin[] = pluginsPrologue.map(([name, opts]) => [
-    name,
-    { ...(opts || {}), setTransformData: setTransformDataForPlugin },
-  ]);
-  const babelResult = babelTransform(originalCode, filename, !!moduleUrl, wrappedPrologue, pluginsEpilogue, _transformConfig.jsxImportSource);
+  const babelResult = babelTransform(originalCode, filename, !!moduleUrl, pluginsEpilogue, useDefineForClassFields, jsx);
   if (!babelResult?.code)
     return { code: originalCode, serializedCache };
   const { code, map } = babelResult;
-  const added = addToCache!(code, map, transformData);
+  const added = addToCache!(code, map);
   return { code, serializedCache: added.serializedCache };
 }
 
-function calculateHash(content: string, filePath: string, isModule: boolean, pluginsPrologue: BabelPlugin[], pluginsEpilogue: BabelPlugin[]): string {
+function calculateHash(content: string, filePath: string, isModule: boolean, pluginsEpilogue: BabelPlugin[], useDefineForClassFields: boolean, jsx: JsxOptions | undefined): string {
   const hash = crypto.createHash('sha1')
       .update(isModule ? 'esm' : 'no_esm')
       .update(content)
       .update(filePath)
       .update(version)
-      .update(pluginsPrologue.map(p => p[0]).join(','))
       .update(pluginsEpilogue.map(p => p[0]).join(','))
+      .update(useDefineForClassFields ? 'define' : 'assign')
+      .update(jsx ? JSON.stringify(jsx) : '')
       .digest('hex');
   return hash;
 }
@@ -276,11 +289,15 @@ export async function requireOrImport(file: string) {
     const fileName = url.pathToFileURL(file);
     const esmImport = () => eval(`import(${JSON.stringify(fileName)})`);
 
-    // For ESM imports, issue a preflight to populate the compilation cache with the
-    // source maps. This allows inline test() calls to resolve wrapFunctionWithLocation.
-    await eval(`import(${JSON.stringify(fileName + '.esm.preflight')})`)
-        .catch((error: any) => debugTest('Failed to load preflight for ' + file + ', source maps may be missing for errors thrown during loading.', error))
-        .finally(nextTask);
+    // For ESM imports handled by the asynchronous loader, issue a preflight to populate
+    // the compilation cache with the source maps. This allows inline test() calls to
+    // resolve wrapFunctionWithLocation. The synchronous loader populates the cache
+    // in-process, so no preflight is needed.
+    if (loaderChannel) {
+      await eval(`import(${JSON.stringify(fileName + '.esm.preflight')})`)
+          .catch((error: any) => debugTest('Failed to load preflight for ' + file + ', source maps may be missing for errors thrown during loading.', error))
+          .finally(nextTask);
+    }
 
     // Compilation cache, which includes source maps, is populated in a post task.
     // When importing a module results in an error, the very next access to `error.stack`
@@ -290,24 +307,55 @@ export async function requireOrImport(file: string) {
     return await esmImport().finally(nextTask);
   }
   const result = require(file);
-  const depsCollector = currentFileDepsCollector();
+  const depsCollector = cc.currentFileDepsCollector();
   if (depsCollector) {
     const module = require.cache[file];
-    if (module)
-      collectCJSDependencies(module, depsCollector);
+    if (module) {
+      // Walk the CJS module tree into a fresh set, then merge into the global
+      // collector. We can't pass `depsCollector` directly: the sync loader's
+      // resolve hook pre-populates it, and Node short-circuits that hook for
+      // already-resolved (parent_dir, request) pairs via its relativeResolveCache,
+      // so the walker would skip transitive deps the hook missed.
+      const cjsDeps = new Set<string>();
+      collectCJSDependencies(module, cjsDeps);
+      for (const dep of cjsDeps)
+        depsCollector.add(dep);
+    }
   }
   return result;
 }
 
 let transformInstalled = false;
 
-function installTransformIfNeeded() {
+export function installTransformIfNeeded() {
   if (transformInstalled)
     return;
   transformInstalled = true;
 
-  installSourceMapSupport();
+  // Transpilation in `bun` is not necessary, and trying to register a hook would cause issues.
+  // https://github.com/oven-sh/bun/issues/8222#issuecomment-3665364677
+  if ('Bun' in globalThis)
+    return;
 
+  registerESMLoader();
+  cc.installSourceMapSupport();
+
+  // Async ESM loader ony covers "import", so install CJS hooks to cover "require".
+  if (loaderChannel) {
+    installCJSHooks();
+    return;
+  }
+
+  // Sync hooks intercept `require()`, but not the `require.resolve(id, { paths })` form.
+  // The mere presence of these dummy loaders teaches the default resolver that our extensions
+  // should be considered.
+  // Hopefully, one day `registerHooks({ resolve })` will also handle `require.resolve()`.
+  const extensions = (Module as any)._extensions;
+  for (const ext of ['.ts', '.cts', '.tsx', '.jsx'])
+    extensions[ext] = extensions['.js'];
+}
+
+function installCJSHooks() {
   const originalResolveFilename = (Module as any)._resolveFilename;
   function resolveFilename(this: any, specifier: string, parent: Module, ...rest: any[]) {
     if (parent) {
@@ -319,15 +367,18 @@ function installTransformIfNeeded() {
   }
   (Module as any)._resolveFilename = resolveFilename;
 
-  // Hopefully, one day we can migrate to synchronous loader hooks instead, similar to our esmLoader...
   addHook((code, filename) => {
     return transformHook(code, filename).code;
-  }, shouldTransform, ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.mts', '.cjs', '.cts']);
+  }, shouldTransform, kTransformedExtensions);
+
+  const extensions = (Module as any)._extensions;
+  for (const ext of kStyleExtensions)
+    extensions[ext] = () => {};
 }
 
 const collectCJSDependencies = (module: Module, dependencies: Set<string>) => {
   module.children.forEach(child => {
-    if (!belongsToNodeModules(child.filename) && !dependencies.has(child.filename)) {
+    if (!cc.belongsToNodeModules(child.filename) && !dependencies.has(child.filename)) {
       dependencies.add(child.filename);
       collectCJSDependencies(child, dependencies);
     }
@@ -337,25 +388,46 @@ const collectCJSDependencies = (module: Module, dependencies: Set<string>) => {
 export function wrapFunctionWithLocation<A extends any[], R>(func: (location: Location, ...args: A) => R): (...args: A) => R {
   return (...args) => {
     const oldPrepareStackTrace = Error.prepareStackTrace;
-    Error.prepareStackTrace = (error, stackFrames) => {
-      const frame = sourceMapSupport.wrapCallSite(stackFrames[1] as any) as NodeJS.CallSite;
-      const fileName = frame.getFileName();
-      // Node error stacks for modules use file:// urls instead of paths.
-      const file = (fileName && fileName.startsWith('file://')) ? url.fileURLToPath(fileName) : fileName;
-      return {
-        file,
-        line: frame.getLineNumber(),
-        column: frame.getColumnNumber(),
-      };
-    };
     const oldStackTraceLimit = Error.stackTraceLimit;
+    Error.prepareStackTrace = bunHasZeroBasedColumns ? bunCallerLocation : nodeCallerLocation;
     Error.stackTraceLimit = 2;
     const obj: { stack: Location } = {} as any;
-    Error.captureStackTrace(obj);
-    const location = obj.stack;
-    Error.stackTraceLimit = oldStackTraceLimit;
-    Error.prepareStackTrace = oldPrepareStackTrace;
+    let location: Location;
+    try {
+      Error.captureStackTrace(obj);
+      location = obj.stack;
+    } finally {
+      Error.stackTraceLimit = oldStackTraceLimit;
+      Error.prepareStackTrace = oldPrepareStackTrace;
+    }
     return func(location, ...args);
+  };
+}
+
+function nodeCallerLocation(error: Error, stackFrames: NodeJS.CallSite[]) {
+  const frame = sourceMapSupport.wrapCallSite(stackFrames[1] as any) as NodeJS.CallSite;
+  const fileName = frame.getFileName();
+  // Node error stacks for modules use file:// urls instead of paths.
+  const file = (fileName && fileName.startsWith('file://')) ? url.fileURLToPath(fileName) : fileName;
+  return {
+    file,
+    line: frame.getLineNumber(),
+    column: frame.getColumnNumber(),
+  };
+}
+
+declare const Bun: { version: string, semver: { order(a: string, b: string): number } };
+// Bun's CallSite columns were 0-based before 1.4.4; since then they match V8.
+const bunHasZeroBasedColumns = 'Bun' in globalThis && Bun.semver.order(Bun.version, '1.4.4') < 0;
+
+function bunCallerLocation(error: Error, stackFrames: NodeJS.CallSite[]) {
+  const frame = stackFrames[1];
+  // Bun's CallSite.getColumnNumber() is 0-based, and Bun does not apply source maps of .js files.
+  const position = sourceMapSupport.mapSourcePosition({ source: frame.getFileName()!, line: frame.getLineNumber()!, column: frame.getColumnNumber()! });
+  return {
+    file: position.source,
+    line: position.line,
+    column: position.column + 1,
   };
 }
 
@@ -365,4 +437,61 @@ function isRelativeSpecifier(specifier: string) {
 
 async function nextTask() {
   return new Promise(resolve => setTimeout(resolve, 0));
+}
+
+let loaderChannel: PortTransport | undefined;
+
+function registerESMLoader() {
+  // Opt-out switch.
+  if (process.env.PW_DISABLE_TS_ESM)
+    return;
+
+  const nodeModule = require('node:module');
+
+  if (nodeModule.registerHooks && !process.env.PLAYWRIGHT_FORCE_ASYNC_LOADER) {
+    nodeModule.registerHooks({ resolve: esmLoaderSync.resolve, load: esmLoaderSync.load });
+    return;
+  }
+
+  if (!nodeModule.register)
+    return;
+
+  const { port1, port2 } = new MessageChannel();
+  // register will wait until the loader is initialized. The path is relative to
+  // the bundle output layout (lib/common/index.js → ../transform/esmLoader.js),
+  // not the source layout — esmLoader.js is its own esbuild entry point.
+  nodeModule.register(url.pathToFileURL(require.resolve('../transform/esmLoader.js')), {
+    data: { port: port2 },
+    transferList: [port2],
+  });
+  loaderChannel = new PortTransport(port1, async (method, params) => {
+    if (method === 'pushToCompilationCache')
+      cc.addToCompilationCache(params.cache);
+  });
+  // Seed the loader thread with the state accumulated so far. Subsequent updates
+  // are pushed by setSingleTSConfig() / setTransformConfig() / startCollectingFileDeps().
+  void loaderChannel.send('setSingleTSConfig', { tsconfig: _singleTSConfigPath });
+  void loaderChannel.send('setTransformConfig', { config: _transformConfig });
+  void loaderChannel.send('addToCompilationCache', { cache: cc.serializeCompilationCache() });
+}
+
+export async function startCollectingFileDeps() {
+  cc.startCollectingFileDeps();
+  if (loaderChannel)
+    await loaderChannel.send('startCollectingFileDeps', {});
+}
+
+export async function stopCollectingFileDeps(file: string) {
+  cc.stopCollectingFileDeps(file);
+  if (loaderChannel)
+    await loaderChannel.send('stopCollectingFileDeps', { file, dependencies: [...cc.dependenciesForTestFile(file)] });
+}
+
+export async function incorporateCompilationCache() {
+  if (!loaderChannel)
+    return;
+  // Gather dependency information from the esm loader that was populated by
+  // its resolve hook. We don't push this proactively during load — only at end.
+  const result = await loaderChannel.send('getCompilationCache', {});
+  cc.addToCompilationCache(result.cache);
 }

@@ -36,11 +36,13 @@ type ToMatchAriaSnapshotExpected = {
   timeout?: number;
 } | string;
 
+const kImpossibleAriaMatch = `- none "Generating new baseline"`;
+
 export async function toMatchAriaSnapshot(
   this: ExpectMatcherStateInternal,
   receiver: LocatorEx | Page,
   expectedParam?: ToMatchAriaSnapshotExpected,
-  options: { timeout?: number } = {},
+  options: { timeout?: number, signal?: AbortSignal } = {},
 ): Promise<MatcherResult<string | RegExp, string>> {
   const matcherName = 'toMatchAriaSnapshot';
   expectTypes(receiver, ['Page', 'Locator'], matcherName);
@@ -72,15 +74,15 @@ export async function toMatchAriaSnapshot(
     timeout = expectedParam?.timeout ?? this.timeout;
   }
 
-  const generateMissingBaseline = updateSnapshots === 'missing' && !expected;
-  if (generateMissingBaseline) {
-    if (this.isNot) {
-      const message = `Matchers using ".not" can't generate new baselines`;
-      return { pass: this.isNot, message: () => message, name: 'toMatchAriaSnapshot' };
-    } else {
-      // When generating new baseline, run entire pipeline against impossible match.
-      expected = `- none "Generating new baseline"`;
-    }
+  const isMissingBaseline = (updateSnapshots === 'missing' || updateSnapshots === 'default') && !expected;
+  if (isMissingBaseline && this.isNot) {
+    const message = `Matchers using ".not" can't generate new baselines`;
+    return { pass: this.isNot, message: () => message, name: 'toMatchAriaSnapshot' };
+  }
+  const generateBaseline = !this.isNot && (updateSnapshots === 'all' || isMissingBaseline);
+  if (generateBaseline) {
+    // When generating new baseline, run entire pipeline against impossible match.
+    expected = kImpossibleAriaMatch;
   }
 
   expected = unshift(expected);
@@ -89,7 +91,7 @@ export async function toMatchAriaSnapshot(
   if (globalChildren && !expected.match(/^- \/children:/m))
     expected = `- /children: ${globalChildren}\n` + expected;
 
-  const expectParams = { expectedValue: expected, isNot: this.isNot, timeout };
+  const expectParams = { expectedValue: expected, isNot: this.isNot, timeout, signal: options.signal, title: this.title };
   const { matches: pass, received, log, timedOut, errorMessage } = locator ?
     await (locator as LocatorEx)._expect('to.match.aria', expectParams) :
     await ((receiver as Page).mainFrame() as FrameEx)._expect('to.match.aria', expectParams);
@@ -128,16 +130,18 @@ export async function toMatchAriaSnapshot(
     return { pass: this.isNot, message, name: 'toMatchAriaSnapshot', expected };
 
   if (!this.isNot) {
-    if ((updateSnapshots === 'all') ||
-        (updateSnapshots === 'changed' && pass === this.isNot) ||
-        generateMissingBaseline) {
+    if (generateBaseline || (updateSnapshots === 'changed' && pass === this.isNot)) {
       if (expectedPath) {
         await fs.promises.mkdir(path.dirname(expectedPath), { recursive: true });
         await fs.promises.writeFile(expectedPath, typedReceived.regex, 'utf8');
         const relativePath = path.relative(process.cwd(), expectedPath);
-        if (updateSnapshots === 'missing') {
+        if (isMissingBaseline) {
           const message = `A snapshot doesn't exist at ${relativePath}, writing actual.`;
-          return { pass: true, message: () => '', name: 'toMatchAriaSnapshot', softError: new Error(message), shouldNotRetryTest: true };
+          if (updateSnapshots === 'default')
+            return { pass: true, message: () => '', name: 'toMatchAriaSnapshot', softError: new Error(message), shouldNotRetryTest: true };
+          /* eslint-disable no-console */
+          console.log(message);
+          return { pass: true, message: () => '', name: 'toMatchAriaSnapshot' };
         }
         const message = `A snapshot is generated at ${relativePath}.`;
         /* eslint-disable no-console */
@@ -145,7 +149,7 @@ export async function toMatchAriaSnapshot(
         return { pass: true, message: () => '', name: 'toMatchAriaSnapshot' };
       } else {
         const suggestedRebaseline = `\`\n${escapeTemplateString(indent(typedReceived.regex, '{indent}  '))}\n{indent}\``;
-        if (updateSnapshots === 'missing') {
+        if (isMissingBaseline && updateSnapshots === 'default') {
           const message = 'A snapshot is not provided, generating new baseline.';
           return { pass: true, message: () => '', name: 'toMatchAriaSnapshot', suggestedRebaseline, softError: new Error(message), shouldNotRetryTest: true };
         }

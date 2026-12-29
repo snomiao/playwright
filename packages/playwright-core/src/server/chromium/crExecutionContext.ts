@@ -16,8 +16,7 @@
  */
 
 import { assert } from '@isomorphic/assert';
-import { rewriteErrorMessage } from '@isomorphic/stackTrace';
-import { parseEvaluationResultValue } from '@isomorphic/utilityScriptSerializers';
+import { rewriteErrorMessage } from '@utils/stackTrace';
 import { getExceptionMessage, releaseObject } from './crProtocolHelper';
 import * as js from '../javascript';
 import * as dom from '../dom';
@@ -56,13 +55,12 @@ export class CRExecutionContext implements js.ExecutionContextDelegate {
     return createHandle(context, remoteObject);
   }
 
-  async evaluateWithArguments(expression: string, returnByValue: boolean, utilityScript: js.JSHandle, values: any[], handles: js.JSHandle[]): Promise<any> {
+  async callFunction(functionDeclaration: string, returnByValue: boolean, utilityScript: js.JSHandle, handles: js.JSHandle[]): Promise<any> {
     const { exceptionDetails, result: remoteObject } = await this._client.send('Runtime.callFunctionOn', {
-      functionDeclaration: expression,
+      functionDeclaration,
       objectId: utilityScript._objectId,
       arguments: [
         { objectId: utilityScript._objectId },
-        ...values.map(value => ({ value })),
         ...handles.map(handle => ({ objectId: handle._objectId! })),
       ],
       returnByValue,
@@ -71,7 +69,7 @@ export class CRExecutionContext implements js.ExecutionContextDelegate {
     }).catch(rewriteError);
     if (exceptionDetails)
       throw new js.JavaScriptErrorInEvaluate(getExceptionMessage(exceptionDetails));
-    return returnByValue ? parseEvaluationResultValue(remoteObject.value) : createHandle(utilityScript._context, remoteObject);
+    return returnByValue ? remoteObject.value : createHandle(utilityScript._context, remoteObject);
   }
 
   async getProperties(object: js.JSHandle): Promise<Map<string, js.JSHandle>> {
@@ -100,10 +98,12 @@ export class CRExecutionContext implements js.ExecutionContextDelegate {
 }
 
 function rewriteError(error: Error): Protocol.Runtime.evaluateReturnValue {
-  if (error.message.includes('Object reference chain is too long'))
+  if (error.message.includes('Object reference chain is too long') || error.message.includes('CBOR: stack limit exceeded'))
     throw new Error('Cannot serialize result: object reference chain is too long.');
   if (error.message.includes('Object couldn\'t be returned by value'))
     return { result: { type: 'undefined' } };
+  if (error.message.includes('Promise was collected'))
+    throw new Error('Resulting promise was garbage collected.');
 
   if (error instanceof TypeError && error.message.startsWith('Converting circular structure to JSON'))
     rewriteErrorMessage(error, error.message + ' Are you passing a nested JSHandle?');

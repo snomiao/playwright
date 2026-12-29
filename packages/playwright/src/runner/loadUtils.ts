@@ -17,13 +17,15 @@
 import path from 'path';
 import fs from 'fs';
 
+import { MultiMap } from '@isomorphic/multimap';
 import sourceMapSupport from 'source-map-support';
 import { toPosixPath } from '@utils/fileUtils';
 
 import { InProcessLoaderHost, OutOfProcessLoaderHost } from './loaderHost';
 import { createTitleMatcher, errorWithFile, parseLocationArg } from '../util';
 import { buildProjectsClosure, collectFilesForProject } from './projectUtils';
-import {  createTestGroups, filterForShard } from './testGroups';
+import { ReporterTestRunImpl } from './reporterTestRun';
+import { createTestGroups, filterForShard } from './testGroups';
 import { cc, config as commonConfig, FullConfigInternal, suiteUtils, test as testNs, transform } from '../common';
 
 import type { RawSourceMap } from 'source-map';
@@ -31,7 +33,6 @@ import type { TestRun } from './tasks';
 import type { TestGroup } from './testGroups';
 import type { FullConfig, Reporter, TestError } from '../../types/testReporter';
 import type { Matcher, TestCaseFilter } from '../util';
-
 
 export async function collectProjectsAndTestFiles(testRun: TestRun, doNotRunTestsOutsideProjectFilter: boolean) {
   const fsCache = new Map();
@@ -155,6 +156,7 @@ export async function createRootSuite(testRun: TestRun, errors: TestError[], sho
       rootSuite._addSuite(buildProjectSuite(project, filteredProjectSuites.get(project)!));
     }
   }
+  testRun.testCountBeforeSharding = rootSuite.allTests().length;
 
   // Complain about only.
   if (config.config.forbidOnly) {
@@ -165,8 +167,30 @@ export async function createRootSuite(testRun: TestRun, errors: TestError[], sho
     }
   }
 
+  // Temporarily prepend unfiltered dependency projects for preprocessing.
+  const dependencySuites = new Map<commonConfig.FullProjectInternal, testNs.Suite>();
+  for (const [project, type] of projectClosure) {
+    if (type !== 'dependency')
+      continue;
+    const dependencySuite = buildProjectSuite(project, projectSuites.get(project)!);
+    dependencySuites.set(project, dependencySuite);
+    rootSuite._prependSuite(dependencySuite);
+  }
+
+  const reporterTestRun = new ReporterTestRunImpl(rootSuite, new Set(dependencySuites.values()));
+  await testRun.reporter.preprocess({
+    config: config.config,
+    suite: rootSuite,
+    testRun: reporterTestRun,
+  });
+  reporterTestRun.close();
+
+  // Continue sharding and filtering pipeline with top-level projects only.
+  for (const dependencySuite of dependencySuites.values())
+    rootSuite._detach(dependencySuite);
+
   // Shard only the top-level projects.
-  if (config.config.shard) {
+  if (config.config.shard && !reporterTestRun.shouldSkipSharding()) {
     // Create test groups for top-level projects.
     const testGroups: TestGroup[] = [];
     for (const projectSuite of rootSuite.suites) {
@@ -192,20 +216,20 @@ export async function createRootSuite(testRun: TestRun, errors: TestError[], sho
     suiteUtils.filterTestsRemoveEmptySuites(rootSuite, test => testRun.postShardTestFilters.every(filter => filter(test)));
 
   const topLevelProjects = [];
-  // Now prepend dependency projects without filtration.
   {
     // Filtering 'only' and sharding might have reduced the number of top-level projects.
     // Build the project closure to only include dependencies that are still needed.
-    const projectClosure = new Map(buildProjectsClosure(rootSuite.suites.map(suite => suite._fullProject!)));
-
-    // Clone file suites for dependency projects.
-    for (const [project, level] of projectClosure.entries()) {
-      if (level === 'dependency')
-        rootSuite._prependSuite(buildProjectSuite(project, projectSuites.get(project)!));
+    const finalProjectClosure = buildProjectsClosure(rootSuite.suites.map(suite => suite._fullProject!));
+    for (const [project, type] of finalProjectClosure) {
+      if (type === 'dependency')
+        rootSuite._addSuite(dependencySuites.get(project)!);
       else
         topLevelProjects.push(project);
     }
   }
+
+  // Keep project suites in the order they are declared in the config.
+  rootSuite._entries.sort((a, b) => config.projects.indexOf((a as testNs.Suite)._fullProject!) - config.projects.indexOf((b as testNs.Suite)._fullProject!));
 
   testRun.rootSuite = rootSuite;
   testRun.topLevelProjects = topLevelProjects;
@@ -335,7 +359,8 @@ export async function loadTestList(config: FullConfigInternal, filePath: string)
   try {
     const content = await fs.promises.readFile(filePath, 'utf-8');
     const lines = content.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
-    const descriptions = lines.map(line => {
+    const descriptionsByFile = new MultiMap<string, { project?: string, titlePath: string[] }>();
+    for (const line of lines) {
       const delimiter = line.includes('›') ? '›' : '>';
       const tokens = line.split(delimiter).map(token => token.trim());
       let project: string | undefined;
@@ -345,21 +370,22 @@ export async function loadTestList(config: FullConfigInternal, filePath: string)
         project = tokens[0].substring(1, tokens[0].length - 1);
         tokens.shift();
       }
-      return { project, file: toPosixPath(parseLocationArg(tokens[0]).file), titlePath: tokens.slice(1) };
-    });
-    const testFilter = (test: testNs.TestCase) => descriptions.some(d => {
+      const file = toPosixPath(parseLocationArg(tokens[0]).file);
+      descriptionsByFile.set(file, { project, titlePath: tokens.slice(1) });
+    }
+    const testFilter = (test: testNs.TestCase) => {
+      const relativeFile = toPosixPath(path.relative(config.config.rootDir, test.location.file));
+      const descriptions = descriptionsByFile.get(relativeFile);
+      if (!descriptions.length)
+        return false;
       // Note: there is no root yet at the time of filtering.
       const [projectName, , ...titles] = test.titlePath();
-      if (d.project !== undefined && d.project !== projectName)
-        return false;
-      const relativeFile = toPosixPath(path.relative(config.config.rootDir, test.location.file));
-      if (relativeFile !== d.file)
-        return false;
-      return d.titlePath.length <= titles.length && d.titlePath.every((_, index) => titles[index] === d.titlePath[index]);
-    });
+      return descriptions.some(d => (d.project === undefined || d.project === projectName) &&
+          d.titlePath.length <= titles.length && d.titlePath.every((title, index) => titles[index] === title));
+    };
     const fileFilter = (file: string) => {
       const relativeFile = toPosixPath(path.relative(config.config.rootDir, file));
-      return descriptions.some(d => d.file === relativeFile);
+      return descriptionsByFile.has(relativeFile);
     };
     return { testFilter, fileFilter };
   } catch (e) {

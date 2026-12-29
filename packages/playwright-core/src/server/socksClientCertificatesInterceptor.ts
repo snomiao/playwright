@@ -23,16 +23,15 @@ import tls from 'tls';
 import { getProxyForUrl } from 'proxy-from-env';
 import { SocksProxy } from '@utils/socksProxy';
 import { debugLogger } from '@utils/debugLogger';
-import { createSocket } from '@utils/happyEyeballs';
 import { escapeHTML } from '@isomorphic/stringUtils';
 import { generateSelfSignedCertificate } from '@utils/crypto';
-import { rewriteErrorMessage } from '@isomorphic/stackTrace';
-import { createProxyAgent } from '@utils/network';
+import { rewriteErrorMessage } from '@utils/stackTrace';
+import { createProxyAgent, createSocket } from '@utils/network';
 import { verifyClientCertificates } from './browserContext';
 import type * as types from './types';
 import type { SocksSocketClosedPayload, SocksSocketDataPayload, SocksSocketRequestedPayload } from '@utils/socksProxy';
 import type https from 'https';
-import type { Progress } from '@protocol/progress';
+import type { Progress } from './progress';
 
 let dummyServerTlsOptions: tls.TlsOptions | undefined = undefined;
 function loadDummyServerCertsIfNeeded() {
@@ -109,7 +108,8 @@ class SocksProxyConnection {
     this.uid = uid;
     this.host = host;
     this.port = port;
-    this._serverCloseEventListener = () => {
+    this._serverCloseEventListener = async () => {
+      await this._brorwserDecrypted?.catch(() => {});
       this._browserEncrypted.destroy();
     };
     this._browserEncrypted = new stream.Duplex({
@@ -179,6 +179,7 @@ class SocksProxyConnection {
   private _establishTlsTunnel(browserEncrypted: stream.Duplex, clientHello: Buffer) {
     const browserALPNProtocols = parseALPNFromClientHello(clientHello) || ['http/1.1'];
     debugLogger.log('client-certificates', `Browser->Proxy ${this.host}:${this.port} offers ALPN ${browserALPNProtocols}`);
+    let tunnelInUse = false;
 
     const serverDecrypted = tls.connect({
       socket: this._serverEncrypted,
@@ -187,10 +188,13 @@ class SocksProxyConnection {
       rejectUnauthorized: !this.socksProxy.ignoreHTTPSErrors,
       ALPNProtocols: browserALPNProtocols,
       servername: !net.isIP(this.host) ? this.host : undefined,
-      secureContext: this.socksProxy.secureContextMap.get(new URL(`https://${this.host}:${this.port}`).origin),
+      secureContext: this.socksProxy.secureContextMap.get(normalizeOrigin(`https://${this.host}:${this.port}`)),
     }, async () => {
       const browserDecrypted = await this._upgradeToTLSIfNeeded(browserEncrypted, serverDecrypted.alpnProtocol);
       debugLogger.log('client-certificates', `Proxy->Server ${this.host}:${this.port} chooses ALPN ${browserDecrypted.alpnProtocol}`);
+      serverDecrypted.once('data', () => tunnelInUse = true);
+      if (browserDecrypted.alpnProtocol === 'h2')
+        browserDecrypted.once('data', () => tunnelInUse = true);
       browserDecrypted.pipe(serverDecrypted);
       serverDecrypted.pipe(browserDecrypted);
 
@@ -205,6 +209,12 @@ class SocksProxyConnection {
         serverDecrypted.destroy();
     });
     serverDecrypted.once('error', async (error: Error) => {
+      if (tunnelInUse) {
+        debugLogger.log('client-certificates', `connection to server lost: ${error.message.replaceAll('\n', ' ')}`);
+        this._serverEncrypted.destroy();
+        this._browserEncrypted.destroy(error);
+        return;
+      }
       debugLogger.log('client-certificates', `error when connecting to server: ${error.message.replaceAll('\n', ' ')}`);
 
       // Once we receive an error, we manually close the server connection.
@@ -220,7 +230,6 @@ class SocksProxyConnection {
       if (browserDecrypted.alpnProtocol === 'h2') {
         // This method is available only in Node.js 20+
         if ('performServerHandshake' in http2) {
-          // @ts-expect-error
           const session: http2.ServerHttp2Session = http2.performServerHandshake(browserDecrypted);
           session.on('error', error => {
             this._browserEncrypted.destroy(error);
@@ -311,10 +320,10 @@ export class ClientCertificatesProxy {
   }
 
   _getProxyAgent(host: string, port: number) {
-    const proxyFromOptions = createProxyAgent(this._proxy);
-    if (proxyFromOptions)
-      return proxyFromOptions;
-    const proxyFromEnv = getProxyForUrl(`https://${host}:${port}`);
+    const url = new URL(`https://${net.isIPv6(host) ? `[${host}]` : host}:${port}`);
+    if (this._proxy)
+      return createProxyAgent(this._proxy, url);
+    const proxyFromEnv = getProxyForUrl(url.href);
     if (proxyFromEnv)
       return createProxyAgent({ server: proxyFromEnv });
   }

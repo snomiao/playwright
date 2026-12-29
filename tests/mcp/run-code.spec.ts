@@ -38,6 +38,65 @@ test('browser_run_code_unsafe', async ({ client, server }) => {
   expect(content).toContain('[LOG] Submit');
 });
 
+test('browser_run_code_unsafe without code or filename', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44080' },
+}, async ({ client }) => {
+  expect(await client.callTool({
+    name: 'browser_run_code_unsafe',
+    arguments: {},
+  })).toHaveResponse({
+    error: 'Error: At least one of "code" or "filename" must be provided.',
+    isError: true,
+  });
+});
+
+test('browser_run_code_unsafe listener errors', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-mcp/issues/1803' },
+}, async ({ client, server }) => {
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  await client.callTool({
+    name: 'browser_run_code_unsafe',
+    arguments: {
+      code: `(page) => {
+        page.once('requestfinished', () => { throw new TypeError('page listener failed'); });
+        page.context().once('requestfinished', () => { throw new Error('context listener failed'); });
+        page.once('requestfinished', async () => { throw new TypeError('async page listener failed'); });
+        page.context().once('requestfinished', async () => { throw new Error('async context listener failed'); });
+      }`,
+    },
+  });
+
+  const listenerResponse = parseResponse(await client.callTool({
+    name: 'browser_run_code_unsafe',
+    arguments: {
+      code: `async (page) => {
+        await Promise.all([
+          page.waitForEvent('requestfinished'),
+          page.evaluate(() => fetch('/empty.html').then(response => response.text())),
+        ]);
+      }`,
+    },
+  }));
+  const listenerErrors = await consoleEntries(listenerResponse);
+  expect(listenerErrors).toContain('TypeError: page listener failed');
+  expect(listenerErrors).toContain('Error: context listener failed');
+  expect(listenerErrors).toContain('TypeError: async page listener failed');
+  expect(listenerErrors).toContain('Error: async context listener failed');
+
+  expect(await client.callTool({ name: 'browser_console_messages', arguments: { level: 'error' } })).toHaveResponse({
+    result: expect.stringContaining('Total messages: 4 (Errors: 4, Warnings: 0)'),
+  });
+  const consoleResponse = parseResponse(await client.callTool({ name: 'browser_console_messages' }));
+  expect(consoleResponse.result).toContain('TypeError: page listener failed');
+  expect(consoleResponse.result).toContain('Error: context listener failed');
+  expect(consoleResponse.result).toContain('TypeError: async page listener failed');
+  expect(consoleResponse.result).toContain('Error: async context listener failed');
+});
+
 test('browser_run_code_unsafe block', async ({ client, server }) => {
   server.setContent('/', `
     <button onclick="console.log('Submit')">Submit</button>
@@ -118,20 +177,22 @@ test('browser_run_code_unsafe route handler exception keeps server alive', async
   const code = `async (page) => {
     await page.unroute('**/*').catch(() => {});
     await page.route('**/route-throws.json', async (route) => {
-      const path = new URL(route.request().url()).pathname;
-      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ path }) });
+      throw new Error('route handler failed');
     });
     return await page.evaluate(async () => {
       const response = await fetch('/route-throws.json');
       return response.text();
     });
   }`;
+  // The request is aborted, and the handler error goes to the console messages.
   expect(await client.callTool({
     name: 'browser_run_code_unsafe',
     arguments: { code },
   })).toHaveResponse({
-    error: expect.stringContaining('ReferenceError: URL is not defined'),
     isError: true,
+  });
+  expect(await client.callTool({ name: 'browser_console_messages', arguments: { level: 'error' } })).toHaveResponse({
+    result: expect.stringContaining('Error: route handler failed'),
   });
 
   // Subsequent tool calls should still work because the transport remains alive.
@@ -140,6 +201,69 @@ test('browser_run_code_unsafe route handler exception keeps server alive', async
     arguments: { action: 'list' },
   });
   expect(followUp.isError).toBeFalsy();
+});
+
+test('browser_run_code_unsafe exposes benign globals', async ({ client, server }) => {
+  server.setContent('/', '<div>Hello</div>', 'text/html');
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const code = `async (page) => {
+    return {
+      setTimeout: typeof setTimeout,
+      URL: typeof URL,
+      fetch: typeof fetch,
+      Buffer: typeof Buffer,
+      crypto: typeof crypto,
+      AbortController: typeof AbortController,
+      TextEncoder: typeof TextEncoder,
+      require: typeof require,
+      process: typeof process,
+    };
+  }`;
+  expect(await client.callTool({
+    name: 'browser_run_code_unsafe',
+    arguments: { code },
+  })).toHaveResponse({
+    result: JSON.stringify({
+      setTimeout: 'function',
+      URL: 'function',
+      fetch: 'function',
+      Buffer: 'function',
+      crypto: 'object',
+      AbortController: 'function',
+      TextEncoder: 'function',
+      require: 'undefined',
+      process: 'undefined',
+    }),
+  });
+});
+
+test('browser_run_code_unsafe delayed route with setTimeout', async ({ client, server }) => {
+  server.setContent('/', '<div>Hello</div>', 'text/html');
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const code = `async (page) => {
+    await page.route('**/api/slow', async route => {
+      await new Promise(r => setTimeout(r, 100));
+      await route.fulfill({ body: JSON.stringify({ path: new URL(route.request().url()).pathname }) });
+    });
+    return await page.evaluate(async () => {
+      const response = await fetch('/api/slow');
+      return response.json();
+    });
+  }`;
+  expect(await client.callTool({
+    name: 'browser_run_code_unsafe',
+    arguments: { code },
+  })).toHaveResponse({
+    result: JSON.stringify({ path: '/api/slow' }),
+  });
 });
 
 test('browser_run_code_unsafe with filename', async ({ client, server }) => {
@@ -159,6 +283,7 @@ test('browser_run_code_unsafe with filename', async ({ client, server }) => {
     name: 'browser_run_code_unsafe',
     arguments: { filename: 'test-code.js' },
   }));
+  expect(response.code).toBe('// Run code from test-code.js');
   const content = await consoleEntries(response);
   expect(content).toContain('[LOG] Clicked');
 });

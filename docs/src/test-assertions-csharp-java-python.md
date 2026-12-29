@@ -3,7 +3,29 @@ id: test-assertions
 title: "Assertions"
 ---
 
-## List of assertions
+## Introduction
+
+Playwright includes web-specific assertions that automatically retry until the expected condition is met.  Consider the following example:
+
+```python
+expect(page.get_by_test_id("status")).to_have_text("Submitted")
+```
+
+```java
+assertThat(page.getByTestId("status")).hasText("Submitted");
+```
+
+```csharp
+await Expect(Page.GetByTestId("status")).ToHaveTextAsync("Submitted");
+```
+
+Playwright will re-test the element with the test ID of `status` until it has the `"Submitted"` text.  It will re-fetch the element and check it repeatedly until the condition is met or the timeout is reached.
+
+By default, the timeout for assertions is 5 seconds.
+
+## Auto-retrying assertions
+
+The following assertions will retry until the assertion passes or the assertion timeout is reached.
 
 | Assertion | Description |
 | :- | :- |
@@ -36,6 +58,41 @@ title: "Assertions"
 | [`method: PageAssertions.toHaveURL`] | Page has a URL |
 | [`method: APIResponseAssertions.toBeOK`] | Response has an OK status |
 
+## Expect.ToPassAsync
+* langs: csharp
+
+Prefer auto-retrying assertions whenever possible. For more complex checks, retry a block of code until it passes with [`method: FunctionAssertions.toPass`].
+
+```csharp
+await Expect(async () =>
+{
+    var response = await Page.APIRequest.GetAsync("https://api.example.com");
+    Assert.AreEqual(200, response.Status);
+}).ToPassAsync();
+```
+
+You can also specify custom timeout and retry intervals:
+
+```csharp
+await Expect(async () =>
+{
+    var response = await Page.APIRequest.GetAsync("https://api.example.com");
+    Assert.AreEqual(200, response.Status);
+}).ToPassAsync(new()
+{
+    // Probe, wait 1s, probe, wait 2s, probe, wait 10s, probe, wait 10s, probe
+    // ... Defaults to [100, 250, 500, 1000].
+    Intervals = [1_000, 2_000, 10_000],
+    Timeout = 60_000,
+});
+```
+
+By default, `ToPassAsync` retries for 30 seconds. `SetDefaultExpectTimeout` does not change this timeout, use `SetDefaultExpectToPassTimeout` instead:
+
+```csharp
+SetDefaultExpectToPassTimeout(60_000);
+```
+
 ## Soft assertions
 * langs: python
 
@@ -56,7 +113,7 @@ expect.soft(page.get_by_role("heading", name="Make another order")).to_be_visibl
 Note that soft assertions only work with the
 [`pytest-playwright`](https://pypi.org/project/pytest-playwright/) (or
 [`pytest-playwright-asyncio`](https://pypi.org/project/pytest-playwright-asyncio/))
-plugin, version `0.7.3` or newer.
+plugin, version `0.8.0` or newer.
 
 ## Custom Expect Message
 * langs: python, csharp
@@ -87,7 +144,7 @@ tests/test_foobar.py:22: AssertionError
 ```
 
 ```bash lang=csharp
-Microsoft.Playwright.PlaywrightException : should be logged in
+Microsoft.Playwright.PlaywrightAssertionException : should be logged in
 
 Locator expected to be visible
 Call log:
@@ -96,7 +153,7 @@ Call log:
 ```
 
 ## Setting a custom timeout
-* langs: python, csharp
+* langs: python, java, csharp
 
 You can specify a custom timeout for assertions either globally or per assertion. The default timeout is 5 seconds.
 
@@ -107,6 +164,15 @@ You can specify a custom timeout for assertions either globally or per assertion
 from playwright.sync_api import expect
 
 expect.set_options(timeout=10_000)
+```
+
+### Global timeout
+* langs: java
+
+```java
+import com.microsoft.playwright.assertions.PlaywrightAssertions;
+
+PlaywrightAssertions.setDefaultAssertionTimeout(10_000);
 ```
 
 ### Global timeout
@@ -212,6 +278,15 @@ from playwright.sync_api import expect
 
 def test_foobar(page: Page) -> None:
     expect(page.get_by_text("Name")).to_be_visible(timeout=10_000)
+```
+
+```java
+import com.microsoft.playwright.assertions.LocatorAssertions;
+
+import static com.microsoft.playwright.assertions.PlaywrightAssertions.assertThat;
+
+assertThat(page.getByText("Name")).isVisible(
+    new LocatorAssertions.IsVisibleOptions().setTimeout(10_000));
 ```
 
 ```csharp title="UnitTest1.cs"

@@ -16,9 +16,9 @@
 
 import util from 'util';
 
-import { stringifyStackFrames } from '@isomorphic/stackTrace';
+import { stringifyStackFrames } from '@utils/stackTrace';
 
-import type { StackFrame } from '@protocol/channels';
+import type { StackFrame } from '@utils/stackTrace';
 
 export type MatcherAttachment = { name: string; contentType: string; path?: string; body?: string | Buffer };
 
@@ -94,14 +94,17 @@ export const printReceivedStringContainExpectedSubstring = (
   received: string,
   start: number,
   length: number, // not end
-): string =>
-  utils.RECEIVED_COLOR(
+): string => {
+  if (start === -1)
+    return utils.printReceived(received);
+  return utils.RECEIVED_COLOR(
       '"' +
       printSubstring(received.slice(0, start)) +
       utils.INVERTED_COLOR(printSubstring(received.slice(start, start + length))) +
       printSubstring(received.slice(start + length)) +
       '"',
   );
+};
 
 export const printReceivedStringContainExpectedResult = (
   utils: InternalMatcherUtils,

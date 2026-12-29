@@ -1,7 +1,9 @@
 # class: WebSocket
 * since: v1.8
 
-The [WebSocket] class represents WebSocket connections within a page. It provides the ability to inspect and manipulate the data being transmitted and received.
+The [WebSocket] class represents WebSocket connections within a page or worker. It provides the ability to inspect the data being transmitted and received.
+
+Use [`event: Page.webSocket`] or [`event: Worker.webSocket`] to observe new connections.
 
 If you want to intercept or modify WebSocket frames, consider using [WebSocketRoute].
 
@@ -77,6 +79,24 @@ value. Will throw an error if the webSocket is closed before the event is fired.
 * langs: python
 - returns: <[EventContextManager]>
 
+**Usage**
+
+```python async
+async with ws.expect_event("framereceived") as event_info:
+    await page.get_by_text("Send message").click()
+
+payload = await event_info.value
+print(payload)
+```
+
+```python sync
+with ws.expect_event("framereceived") as event_info:
+    page.get_by_text("Send message").click()
+
+payload = event_info.value
+print(payload)
+```
+
 ### param: WebSocket.waitForEvent.event
 * since: v1.8
 - `event` <[string]>
@@ -97,15 +117,20 @@ Either a predicate that receives an event or an options object. Optional.
 
 ### option: WebSocket.waitForEvent.timeout = %%-wait-for-event-timeout-%%
 * since: v1.8
+### option: WebSocket.waitForEvent.signal = %%-wait-for-event-signal-%%
 
 ## async method: WebSocket.waitForFrameReceived
 * since: v1.10
-* langs: java
+* langs: java, csharp
+  - alias-csharp: RunAndWaitForFrameReceived
 - returns: <[WebSocketFrame]>
 
-Performs action and waits for a frame to be sent. If predicate is provided, it passes
+Performs action and waits for a frame to be received. If predicate is provided, it passes
 [WebSocketFrame] value into the `predicate` function and waits for `predicate(webSocketFrame)` to return a truthy value.
 Will throw an error if the WebSocket or Page is closed before the frame is received.
+
+### param: WebSocket.waitForFrameReceived.action = %%-csharp-wait-for-event-action-%%
+* since: v1.66
 
 ### option: WebSocket.waitForFrameReceived.predicate
 * since: v1.9
@@ -115,18 +140,23 @@ Receives the [WebSocketFrame] object and resolves to truthy value when the waiti
 
 ### option: WebSocket.waitForFrameReceived.timeout = %%-wait-for-event-timeout-%%
 * since: v1.9
+### option: WebSocket.waitForFrameReceived.signal = %%-wait-for-event-signal-%%
 
 ### param: WebSocket.waitForFrameReceived.callback = %%-java-wait-for-event-callback-%%
 * since: v1.9
 
 ## async method: WebSocket.waitForFrameSent
 * since: v1.10
-* langs: java
+* langs: java, csharp
+  - alias-csharp: RunAndWaitForFrameSent
 - returns: <[WebSocketFrame]>
 
 Performs action and waits for a frame to be sent. If predicate is provided, it passes
 [WebSocketFrame] value into the `predicate` function and waits for `predicate(webSocketFrame)` to return a truthy value.
 Will throw an error if the WebSocket or Page is closed before the frame is sent.
+
+### param: WebSocket.waitForFrameSent.action = %%-csharp-wait-for-event-action-%%
+* since: v1.66
 
 ### option: WebSocket.waitForFrameSent.predicate
 * since: v1.9
@@ -136,6 +166,7 @@ Receives the [WebSocketFrame] object and resolves to truthy value when the waiti
 
 ### option: WebSocket.waitForFrameSent.timeout = %%-wait-for-event-timeout-%%
 * since: v1.9
+### option: WebSocket.waitForFrameSent.signal = %%-wait-for-event-signal-%%
 
 ### param: WebSocket.waitForFrameSent.callback = %%-java-wait-for-event-callback-%%
 * since: v1.9
@@ -162,3 +193,4 @@ Will throw an error if the socket is closed before the `event` is fired.
 
 ### option: WebSocket.waitForEvent2.timeout = %%-wait-for-event-timeout-%%
 * since: v1.8
+### option: WebSocket.waitForEvent2.signal = %%-wait-for-event-signal-%%

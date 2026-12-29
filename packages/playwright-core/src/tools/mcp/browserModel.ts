@@ -153,8 +153,8 @@ export class BrowserModel {
     await Promise.all(tabIds.map(tabId => this._attachTab(tabId).catch(logUnhandledError)));
   }
 
-  async createTarget(url: string | undefined): Promise<{ targetId: string | undefined }> {
-    const tab = await this._sendToExtension('chrome.tabs.create', [this._background ? { url, active: false } : { url }]);
+  async createTarget(url: string | undefined, background?: boolean): Promise<{ targetId: string | undefined }> {
+    const tab = await this._sendToExtension('chrome.tabs.create', [this._background || background ? { url, active: false } : { url }]);
     if (tab?.id === undefined)
       throw new Error('Failed to create tab');
     this._knownTabs.set(tab.id, tab);

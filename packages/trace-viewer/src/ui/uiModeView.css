@@ -98,6 +98,10 @@
   text-overflow: ellipsis;
 }
 
+.status-line .status-line-failed {
+  color: var(--vscode-testing-iconFailed);
+}
+
 .ui-mode-sidebar input[type=search] {
   flex: auto;
   padding: 0 5px;
@@ -118,4 +122,10 @@
   border: none;
   color: var(--vscode-input-foreground);
   background-color: var(--vscode-input-background);
+}
+
+.ui-mode-trace-frame {
+  flex: auto;
+  border: none;
+  min-height: 0;
 }

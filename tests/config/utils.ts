@@ -19,8 +19,7 @@ import { utils, iso } from '../../packages/playwright-core/lib/coreBundle';
 
 import type { iso as isoType } from '../../packages/playwright-core/lib/coreBundle';
 import type { Locator, Frame, Page } from 'playwright-core';
-import type { StackFrame } from '../../packages/protocol/src/channels';
-import type { ActionTraceEvent, TraceEvent } from '@trace/trace';
+import type { StackFrame, ActionTraceEvent, TraceEvent } from '@isomorphic/trace/trace';
 
 const { TraceLoader, TraceModel } = iso;
 type TraceModel = InstanceType<typeof TraceModel>;
@@ -105,6 +104,18 @@ export function suppressCertificateWarning() {
   };
 }
 
+// Traces of several contexts are merged into one, each keeping its own coverage entry.
+export async function parseTraceCoverage(file: string): Promise<any | undefined> {
+  const { resources } = await parseTraceRaw(file);
+  const entries = [...resources.keys()].filter(name => name.match(/(^|-)trace\.coverage$/));
+  if (!entries.length)
+    return undefined;
+  const coverage = new Map<string, any>();
+  for (const entry of entries)
+    iso.mergeIstanbulCoverage(coverage, JSON.parse(resources.get(entry)!.toString()));
+  return iso.sortedIstanbulCoverage(coverage);
+}
+
 export async function parseTraceRaw(file: string): Promise<{ events: any[], resources: Map<string, Buffer>, actions: string[], actionObjects: ActionTraceEvent[], stacks: Map<string, StackFrame[]> }> {
   const zipFS = new utils.ZipFile(file);
   const resources = new Map<string, Buffer>();
@@ -129,11 +140,9 @@ export async function parseTraceRaw(file: string): Promise<{ events: any[], reso
           actionMap.set(event.callId, action);
         } else if (event.type === 'input') {
           const existing = actionMap.get(event.callId);
-          existing.inputSnapshot = event.inputSnapshot;
           existing.point = event.point;
         } else if (event.type === 'after') {
           const existing = actionMap.get(event.callId);
-          existing.afterSnapshot = event.afterSnapshot;
           existing.endTime = event.endTime;
           existing.error = event.error;
           existing.result = event.result;
@@ -160,7 +169,7 @@ export async function parseTraceRaw(file: string): Promise<{ events: any[], reso
   return {
     events,
     resources,
-    actions: actionObjects.map(a => iso.renderTitleForCall({ ...a, type: a.class })),
+    actions: actionObjects.map(a => iso.renderFullTitleForCall({ ...a, type: a.class })),
     actionObjects,
     stacks,
   };
@@ -207,6 +216,8 @@ export async function rafraf(target: Page | Frame, count = 1) {
 export async function ensureSomeFrames(page: Page) {
   await rafraf(page, 100);
   await page.screenshot();
+  // The screenshot forces a screencast frame. Give it time to arrive before the caller stops recording.
+  await rafraf(page);
 }
 
 export function roundBox(box: BoundingBox): BoundingBox {
@@ -231,7 +242,7 @@ export function unshift(snapshot: string): string {
   return lines.filter(t => t.trim()).map(line => line.substring(whitespacePrefixLength)).join('\n');
 }
 
-const ansiRegex = new RegExp('[\\u001B\\u009B][[\\]()#;?]*(?:(?:(?:[a-zA-Z\\d]*(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]*)*)?\\u0007)|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-ntqry=><~]))', 'g');
+const ansiRegex = new RegExp('[\\u001B\\u009B][[\\]()#?]*(?:(?:(?:[a-zA-Z\\d]*(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]*)*)?\\u0007)|(?:(?:\\d{0,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-ntqry=><~]))', 'g');
 export function stripAnsi(str: string): string {
   return str.replace(ansiRegex, '');
 }

@@ -18,14 +18,168 @@
 import { test as it, expect } from './pageTest';
 import util from 'util';
 
-it('should work @smoke', async ({ page, browserName, channel }) => {
+import type { ConsoleMessage, Page } from 'playwright-core';
+
+function countClientHandles(page: Page): number {
+  const connection = (page as Page & { _connection: { _objects: Map<string, { _type: string }> } })._connection;
+  return [...connection._objects.values()].filter(object => object._type === 'JSHandle' || object._type === 'ElementHandle').length;
+}
+
+it('CM-021 should stream console text without argument handles', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/45032' } }, async ({ page, server }) => {
+  const before = countClientHandles(page);
+  const messages: ConsoleMessage[] = [];
+  page.on('console', message => messages.push(message), { omitArgs: true });
+
+  server.setContent('/consoletext.html', `<body><script>
+    for (let i = 0; i < 300; i++)
+      console.log('message', { i }, document.body);
+  </script></body>`, 'text/html');
+  await page.goto(server.PREFIX + '/consoletext.html');
+
+  expect(messages).toHaveLength(300);
+  expect(messages[0].type()).toBe('log');
+  expect(messages[0].text()).toContain('message');
+  expect(messages[0].location()).toMatchObject({ url: server.PREFIX + '/consoletext.html', line: 2, column: expect.any(Number) });
+  expect(messages[0].timestamp()).toEqual(expect.any(Number));
+  expect(messages[0].page()).toBe(page);
+  expect(messages[0].worker()).toBe(null);
+  expect(messages[0].args()).toEqual([]);
+  expect(countClientHandles(page)).toBe(before);
+  await page.clearConsoleMessages();
+  expect(countClientHandles(page)).toBe(before);
+});
+
+it('CM-022 should keep console arguments with a console text listener', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/45032' } }, async ({ page }) => {
+  const textPromise = new Promise<ConsoleMessage>(resolve => page.once('console', resolve, { omitArgs: true }));
+  const [text, message] = await Promise.all([
+    textPromise,
+    page.context().waitForEvent('console'),
+    page.evaluate(() => console.log({ foo: 'bar' }, document.body)),
+  ]);
+
+  expect(text.text()).toBe(message.text());
+  expect(text.type()).toBe(message.type());
+  expect(text.location()).toEqual(message.location());
+  expect(text.timestamp()).toBe(message.timestamp());
+  expect(text.args()).toEqual([]);
+  expect(await message.args()[0].jsonValue()).toEqual({ foo: 'bar' });
+  expect(await message.args()[1].asElement().evaluate(element => element.tagName)).toBe('BODY');
+});
+
+it('CM-023 should stream context console text without argument handles', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/45032' } }, async ({ page }) => {
+  const before = countClientHandles(page);
+  const messagePromise = new Promise<ConsoleMessage>(resolve => page.context().once('console', resolve, { omitArgs: true }));
+  const [message] = await Promise.all([
+    messagePromise,
+    page.evaluate(() => console.log('context message', { foo: 'bar' })),
+  ]);
+
+  expect(message.text()).toContain('context message');
+  expect(message.page()).toBe(page);
+  expect(message.args()).toEqual([]);
+  expect(countClientHandles(page)).toBe(before);
+});
+
+it('CM-024 should remove console text subscriptions independently', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/45032' } }, async ({ page }) => {
+  const textMessages: ConsoleMessage[] = [];
+  const consoleMessages: ConsoleMessage[] = [];
+  const onText = message => textMessages.push(message);
+  const onConsole = message => consoleMessages.push(message);
+  page.on('console', onText, { omitArgs: true });
+  page.on('console', onConsole);
+  await page.evaluate(() => console.log({ first: true }));
+  page.removeListener('console', onText);
+  await page.evaluate(() => console.log({ second: true }));
+
+  expect(textMessages).toHaveLength(1);
+  expect(consoleMessages).toHaveLength(2);
+  expect(await consoleMessages[1].args()[0].jsonValue()).toEqual({ second: true });
+
+  page.on('console', onText, { omitArgs: true });
+  page.removeListener('console', onConsole);
+  const before = countClientHandles(page);
+  await page.evaluate(() => console.log({ third: true }));
+  expect(textMessages).toHaveLength(2);
+  expect(consoleMessages).toHaveLength(2);
+  expect(countClientHandles(page)).toBe(before);
+});
+
+it('CM-025 should omit console arguments per listener on the same page', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/45032' } }, async ({ page }) => {
+  const textMessages: ConsoleMessage[] = [];
+  const messages: ConsoleMessage[] = [];
+  page.on('console', message => textMessages.push(message), { omitArgs: true });
+  page.on('console', message => messages.push(message), { omitArgs: false });
+  await page.evaluate(() => console.log({ foo: 'bar' }));
+
+  expect(textMessages).toHaveLength(1);
+  expect(messages).toHaveLength(1);
+  expect(textMessages[0].text()).toBe(messages[0].text());
+  expect(textMessages[0].args()).toEqual([]);
+  expect(await messages[0].args()[0].jsonValue()).toEqual({ foo: 'bar' });
+});
+
+it('CM-026 should remove all console listeners with omitted arguments', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/45032' } }, async ({ page }) => {
+  const messages: ConsoleMessage[] = [];
+  const listener = (message: ConsoleMessage) => messages.push(message);
+  page.addListener('console', listener, { omitArgs: true });
+  await page.evaluate(() => console.log({ first: true }));
+  page.removeAllListeners('console');
+  const before = countClientHandles(page);
+  await page.evaluate(() => console.log({ second: true }));
+  expect(messages).toHaveLength(1);
+  expect(countClientHandles(page)).toBe(before);
+  page.prependListener('console', listener, { omitArgs: true });
+  await page.evaluate(() => console.log({ third: true }));
+  expect(messages).toHaveLength(2);
+  expect(messages[1].args()).toEqual([]);
+  expect(countClientHandles(page)).toBe(before);
+});
+
+it('CM-027 should keep console history arguments with omitted listener arguments', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/45032' } }, async ({ page }) => {
+  const messages: ConsoleMessage[] = [];
+  page.on('console', message => messages.push(message), { omitArgs: true });
+  await page.evaluate(() => console.log({ foo: 'bar' }));
+  const history = await page.consoleMessages();
+  expect(messages).toHaveLength(1);
+  expect(messages[0].args()).toEqual([]);
+  expect(history).toHaveLength(1);
+  expect(await history[0].args()[0].jsonValue()).toEqual({ foo: 'bar' });
+});
+
+it('CM-028 should call console listeners in order with omitted arguments', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/45032' } }, async ({ page }) => {
+  const calls: string[] = [];
+  page.on('console', () => calls.push('second'), { omitArgs: true });
+  page.on('console', () => calls.push('third'));
+  page.prependListener('console', () => calls.push('first'), { omitArgs: true });
+  page.context().on('console', () => calls.push('fourth'));
+  await page.evaluate(() => console.log('hello'));
+  expect(calls).toEqual(['first', 'second', 'third', 'fourth']);
+});
+
+it('CM-029 should receive all messages after consoleMessages with omitted arguments', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/45032' } }, async ({ page }) => {
+  await page.evaluate(() => {
+    let i = 0;
+    const log = () => {
+      for (let j = 0; j < 5; j++)
+        console.log('message' + i++);
+      if (i < 100)
+        setTimeout(log, 0);
+    };
+    setTimeout(log, 0);
+  });
+  const messages = await page.consoleMessages();
+  page.on('console', message => messages.push(message), { omitArgs: true });
+  await expect.poll(() => messages.map(message => message.text())).toEqual(Array.from({ length: 100 }, (_, i) => 'message' + i));
+});
+
+it('CM-001 should work @smoke', async ({ page, browserName, isBidi }) => {
   let message = null;
   page.once('console', m => message = m);
   await Promise.all([
     page.evaluate(() => console.log('hello', 5, { foo: 'bar' })),
     page.waitForEvent('console')
   ]);
-  if (browserName !== 'firefox' || channel?.startsWith('moz-firefox'))
+  if (browserName !== 'firefox' || isBidi)
     expect(message.text()).toEqual('hello 5 {foo: bar}');
   else
     expect(message.text()).toEqual('hello 5 JSHandle@object');
@@ -35,7 +189,7 @@ it('should work @smoke', async ({ page, browserName, channel }) => {
   expect(await message.args()[2].jsonValue()).toEqual({ foo: 'bar' });
 });
 
-it('should emit same log twice', async ({ page }) => {
+it('CM-002 should emit same log twice', async ({ page }) => {
   const messages = [];
   page.on('console', m => messages.push(m.text()));
   await page.evaluate(() => {
@@ -45,7 +199,7 @@ it('should emit same log twice', async ({ page }) => {
   expect(messages).toEqual(['hello', 'hello']);
 });
 
-it('should use text() for inspection', async ({ page }) => {
+it('CM-003 should use text() for inspection', async ({ page }) => {
   let text;
   const inspect = value => {
     text = util.inspect(value);
@@ -55,7 +209,7 @@ it('should use text() for inspection', async ({ page }) => {
   expect(text).toEqual('Hello world');
 });
 
-it('should work for different console API calls', async ({ page }) => {
+it('CM-004 should work for different console API calls', async ({ page }) => {
   const messages = [];
   page.on('console', msg => messages.push(msg));
   // All console events will be reported before `page.evaluate` is finished.
@@ -91,7 +245,7 @@ it('should work for different console API calls', async ({ page }) => {
   ]);
 });
 
-it('should format the message correctly with time/timeLog/timeEnd', async ({ page, browserName, isBidi }) => {
+it('CM-005 should format the message correctly with time/timeLog/timeEnd', async ({ page, browserName, isBidi }) => {
   it.fixme(browserName === 'firefox' && !isBidi, 'https://github.com/microsoft/playwright/issues/10580');
   const messages = [];
   page.on('console', msg => messages.push(msg));
@@ -117,20 +271,33 @@ it('should format the message correctly with time/timeLog/timeEnd', async ({ pag
   expect(messages[1].text()).toMatch(/foo time: \d+(.\d+)? ?ms/);
 });
 
-it('should not fail for window object', async ({ page, browserName, channel }) => {
+it('CM-006 should not fail for window object', async ({ page, browserName, isBidi }) => {
   let message = null;
   page.once('console', msg => message = msg);
   await Promise.all([
     page.evaluate(() => console.error(window)),
     page.waitForEvent('console')
   ]);
-  if (browserName !== 'firefox' || channel?.startsWith('moz-firefox'))
+  if (browserName !== 'firefox' || isBidi)
     expect(message.text()).toEqual('Window');
   else
     expect(message.text()).toEqual('JSHandle@object');
 });
 
-it('should trigger correct Log', async ({ page, server, browserName, isWindows }) => {
+it(`CM-007 should not fail for object that can't be coerced to a primitive`, async ({ page, browserName, isBidi }) => {
+  let message = null;
+  page.once('console', msg => message = msg);
+  await Promise.all([
+    page.evaluate(() => console.log({ toString() { return {}; }, valueOf() { return {}; } })),
+    page.waitForEvent('console')
+  ]);
+  if (browserName !== 'firefox' || isBidi)
+    expect(message.text()).toMatch(/\{toString: (Function)?, valueOf: (Function)?\}/);
+  else
+    expect(message.text()).toEqual('JSHandle@object');
+});
+
+it('CM-008 should trigger correct Log', async ({ page, server, browserName, isWindows }) => {
   it.skip(browserName === 'webkit' && isWindows, 'Upstream issue https://bugs.webkit.org/show_bug.cgi?id=229515');
   await page.goto('about:blank');
   const [message] = await Promise.all([
@@ -141,7 +308,7 @@ it('should trigger correct Log', async ({ page, server, browserName, isWindows }
   expect(message.type()).toEqual('error');
 });
 
-it('should have location for console API calls', async ({ page, server }) => {
+it('CM-009 should have location for console API calls', async ({ page, server }) => {
   await page.goto(server.EMPTY_PAGE);
   const [message] = await Promise.all([
     page.waitForEvent('console', m => m.text().startsWith('here:')),
@@ -157,7 +324,7 @@ it('should have location for console API calls', async ({ page, server }) => {
   });
 });
 
-it('should not throw when there are console messages in detached iframes', async ({ page, server }) => {
+it('CM-010 should not throw when there are console messages in detached iframes', async ({ page, server }) => {
   // @see https://github.com/GoogleChrome/puppeteer/issues/3865
   await page.goto(server.EMPTY_PAGE);
   const [popup] = await Promise.all([
@@ -181,20 +348,20 @@ it('should not throw when there are console messages in detached iframes', async
   expect(await popup.evaluate('1 + 1')).toBe(2);
 });
 
-it('should use object previews for arrays and objects', async ({ page, browserName, channel }) => {
+it('CM-011 should use object previews for arrays and objects', async ({ page, browserName, isBidi }) => {
   let text: string;
   page.on('console', message => {
     text = message.text();
   });
   await page.evaluate(() => console.log([1, 2, 3], { a: 1 }, window));
 
-  if (browserName !== 'firefox' || channel?.startsWith('moz-firefox'))
+  if (browserName !== 'firefox' || isBidi)
     expect(text).toEqual('[1, 2, 3] {a: 1} Window');
   else
     expect(text).toEqual('Array JSHandle@object JSHandle@object');
 });
 
-it('should use object previews for errors', async ({ page, browserName, isBidi }) => {
+it('CM-012 should use object previews for errors', async ({ page, browserName, isBidi }) => {
   let text: string;
   page.on('console', message => {
     text = message.text();
@@ -208,7 +375,7 @@ it('should use object previews for errors', async ({ page, browserName, isBidi }
     expect(text).toEqual('Error: Exception');
 });
 
-it('do not update console count on unhandled rejections', async ({ page }) => {
+it('CM-013 do not update console count on unhandled rejections', async ({ page }) => {
   const messages: string[] = [];
   const consoleEventListener = m => messages.push(m.text());
   page.addListener('console', consoleEventListener);
@@ -226,20 +393,22 @@ it('do not update console count on unhandled rejections', async ({ page }) => {
   await expect.poll(() => messages).toEqual(['begin', 'end']);
 });
 
-it('should have timestamp', async ({ page, isAndroid }) => {
+it('CM-014 should have timestamp', async ({ page, isAndroid }) => {
   it.skip(isAndroid, 'there is a time difference between android emulator and host machine');
 
-  const before = Date.now() - 1;  // Account for the rounding of fractional timestamps.
+  // Generous slack to absorb host wall-clock resolution (e.g. ~15.6ms on Windows)
+  // vs sub-millisecond browser timestamps.
+  const before = Date.now() - 100;
   const [message] = await Promise.all([
     page.waitForEvent('console'),
     page.evaluate(() => console.log('timestamp test')),
   ]);
-  const after = Date.now() + 1;  // Account for the rounding of fractional timestamps.
+  const after = Date.now() + 100;
   expect(message.timestamp()).toBeGreaterThanOrEqual(before);
   expect(message.timestamp()).toBeLessThanOrEqual(after);
 });
 
-it('should have increasing timestamps', async ({ page }) => {
+it('CM-015 should have increasing timestamps', async ({ page }) => {
   const messages = [];
   page.on('console', msg => messages.push(msg));
   await page.evaluate(() => {
@@ -252,12 +421,14 @@ it('should have increasing timestamps', async ({ page }) => {
     expect(messages[i].timestamp()).toBeGreaterThanOrEqual(messages[i - 1].timestamp());
 });
 
-it('should have timestamp in consoleMessages', async ({ page, isAndroid }) => {
+it('CM-016 should have timestamp in consoleMessages', async ({ page, isAndroid }) => {
   it.skip(isAndroid, 'there is a time difference between android emulator and host machine');
 
-  const before = Date.now() - 1;  // Account for the rounding of fractional timestamps.
+  // Generous slack to absorb host wall-clock resolution (e.g. ~15.6ms on Windows)
+  // vs sub-millisecond browser timestamps.
+  const before = Date.now() - 100;
   await page.evaluate(() => console.log('stored message'));
-  const after = Date.now() + 1;  // Account for the rounding of fractional timestamps.
+  const after = Date.now() + 100;
   const messages = await page.consoleMessages();
   expect(messages.length).toBeGreaterThanOrEqual(1);
   const last = messages[messages.length - 1];
@@ -266,7 +437,7 @@ it('should have timestamp in consoleMessages', async ({ page, isAndroid }) => {
   expect(last.timestamp()).toBeLessThanOrEqual(after);
 });
 
-it('consoleMessages should work', async ({ page }) => {
+it('CM-017 consoleMessages should work', async ({ page }) => {
   await page.evaluate(() => {
     for (let i = 0; i < 301; i++)
       console.log('message' + i);
@@ -283,7 +454,7 @@ it('consoleMessages should work', async ({ page }) => {
   expect(objects.slice(objects.length - expected.length), 'should return last messages').toEqual(expected);
 });
 
-it('clearConsoleMessages should work', async ({ page }) => {
+it('CM-018 clearConsoleMessages should work', async ({ page }) => {
   await page.evaluate(() => {
     console.log('message1');
     console.log('message2');
@@ -304,7 +475,7 @@ it('clearConsoleMessages should work', async ({ page }) => {
   expect(messages[0].text()).toBe('message3');
 });
 
-it('consoleMessages since-navigation filter should work', async ({ page, server }) => {
+it('CM-019 consoleMessages since-navigation filter should work', async ({ page, server }) => {
   await page.evaluate(() => console.log('before navigation'));
   await page.goto(server.EMPTY_PAGE);
   await page.evaluate(() => console.log('after navigation'));
@@ -319,7 +490,7 @@ it('consoleMessages since-navigation filter should work', async ({ page, server 
   expect(sinceNav.map(m => m.text())).toContain('after navigation');
 });
 
-it('pageErrors since-navigation filter should work', async ({ page, server }) => {
+it('CM-020 pageErrors since-navigation filter should work', async ({ page, server }) => {
   server.setContent('/page1', `<script>throw new Error('page1 error');</script>`, 'text/html');
   server.setContent('/page2', `<script>throw new Error('page2 error');</script>`, 'text/html');
 

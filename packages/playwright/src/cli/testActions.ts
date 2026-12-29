@@ -18,7 +18,6 @@ import fs from 'fs';
 import path from 'path';
 
 import { gracefullyProcessExitDoNotHang } from '@utils/processLauncher';
-import { startProfiling, stopProfiling } from '@utils/profiler';
 
 import { builtInReporters, configLoader, ipc } from '../common';
 import { base, projectUtils, testServer, watchMode, testRunner, runnerReporters } from '../runner';
@@ -26,8 +25,8 @@ import type { ReporterDescription } from '../../types/test';
 import type { TestRunOptions } from '../runner/tasks';
 
 export async function runTests(args: string[], opts: { [key: string]: any }) {
-  await startProfiling();
   const cliOverrides = overridesFromOptions(opts);
+  cliOverrides.argv = process.argv;
 
   const config = await configLoader.loadConfigFromFile(opts.config, cliOverrides, opts.deps === false);
   const options: TestRunOptions = {
@@ -39,6 +38,7 @@ export async function runTests(args: string[], opts: { [key: string]: any }) {
     projectFilter: opts.project || undefined,
     passWithNoTests: !!opts.passWithNoTests,
     lastFailed: !!opts.lastFailed,
+    lastFailedFile: opts.lastFailedFile,
     testList: opts.testList ? path.resolve(process.cwd(), opts.testList) : undefined,
     testListInvert: opts.testListInvert ? path.resolve(process.cwd(), opts.testListInvert) : undefined,
     shardWeights: resolveShardWeightsOption(),
@@ -60,11 +60,15 @@ export async function runTests(args: string[], opts: { [key: string]: any }) {
       project: opts.project || undefined,
       reporter: Array.isArray(opts.reporter) ? opts.reporter : opts.reporter ? [opts.reporter] : undefined,
     });
-    await stopProfiling('runner');
     const exitCode = status === 'interrupted' ? 130 : (status === 'passed' ? 0 : 1);
     gracefullyProcessExitDoNotHang(exitCode);
     return;
   }
+
+  // By default, Node.js ends the process on these signals without the 'exit' event, and the
+  // processes that we launched in their own process group, for example web servers, stay alive.
+  process.on('SIGTERM', () => gracefullyProcessExitDoNotHang(143));
+  process.on('SIGHUP', () => gracefullyProcessExitDoNotHang(129));
 
   if (process.env.PWTEST_WATCH) {
     if (opts.onlyChanged)
@@ -78,14 +82,12 @@ export async function runTests(args: string[], opts: { [key: string]: any }) {
           grep: opts.grep
         }
     );
-    await stopProfiling('runner');
     const exitCode = status === 'interrupted' ? 130 : (status === 'passed' ? 0 : 1);
     gracefullyProcessExitDoNotHang(exitCode);
     return;
   }
 
   const status = await testRunner.runAllTestsWithConfig(config, options);
-  await stopProfiling('runner');
   const exitCode = status === 'interrupted' ? 130 : (status === 'passed' ? 0 : 1);
   gracefullyProcessExitDoNotHang(exitCode);
 }
@@ -116,16 +118,17 @@ function overridesFromOptions(options: { [key: string]: any }): ipc.ConfigCLIOve
     failOnFlakyTests: options.failOnFlakyTests ? true : undefined,
     forbidOnly: options.forbidOnly ? true : undefined,
     fullyParallel: options.fullyParallel ? true : undefined,
-    globalTimeout: options.globalTimeout ? parseInt(options.globalTimeout, 10) : undefined,
-    maxFailures: options.x ? 1 : (options.maxFailures ? parseInt(options.maxFailures, 10) : undefined),
+    globalTimeout: resolveNonNegativeNumberOption('--global-timeout', options.globalTimeout),
+    maxFailures: options.x ? 1 : resolveNonNegativeNumberOption('--max-failures', options.maxFailures),
     outputDir: options.output ? path.resolve(process.cwd(), options.output) : undefined,
-    pause: !!process.env.PWPAUSE,
     quiet: options.quiet ? options.quiet : undefined,
-    repeatEach: options.repeatEach ? parseInt(options.repeatEach, 10) : undefined,
-    retries: options.retries ? parseInt(options.retries, 10) : undefined,
+    repeatEach: resolveNonNegativeNumberOption('--repeat-each', options.repeatEach),
+    retries: resolveNonNegativeNumberOption('--retries', options.retries),
     reporter: resolveReporterOption(options.reporter),
+    additionalReporters: resolveReporterOption(options.addReporter),
     shard: resolveShardOption(options.shard),
-    timeout: options.timeout ? parseInt(options.timeout, 10) : undefined,
+    shuffle: resolveShuffleOption(options.shuffle),
+    timeout: resolveNonNegativeNumberOption('--timeout', options.timeout),
     tsconfig: options.tsconfig ? path.resolve(process.cwd(), options.tsconfig) : undefined,
     ignoreSnapshots: options.ignoreSnapshots ? !!options.ignoreSnapshots : undefined,
     updateSnapshots: options.updateSnapshots,
@@ -161,10 +164,27 @@ function overridesFromOptions(options: { [key: string]: any }): ipc.ConfigCLIOve
   return overrides;
 }
 
+function resolveNonNegativeNumberOption(option: string, value: string | undefined): number | undefined {
+  if (value === undefined)
+    return undefined;
+  const result = Number(value);
+  if (!value.trim() || !Number.isFinite(result) || result < 0)
+    throw new Error(`${option} must be a non-negative number`);
+  return result;
+}
+
 function resolveReporterOption(reporter?: string): ReporterDescription[] | undefined {
   if (!reporter || !reporter.length)
     return undefined;
   return reporter.split(',').map((r: string) => [resolveReporter(r)]);
+}
+
+function resolveShuffleOption(shuffle?: string | boolean): string | undefined {
+  if (!shuffle)
+    return undefined;
+  if (shuffle === true)
+    return String(Math.floor(Math.random() * 1e9));
+  return shuffle;
 }
 
 function resolveShardOption(shard?: string): ipc.ConfigCLIOverrides['shard'] {

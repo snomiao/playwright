@@ -437,6 +437,12 @@ Matching by text always normalizes whitespace, even with exact match. For exampl
 We recommend using text locators to find non interactive elements like `div`, `span`, `p`, etc. For interactive elements like `button`, `a`, `input`, etc. use [role locators](#locate-by-role).
 :::
 
+:::note[Regular expressions use JavaScript syntax]
+* langs: python, java, csharp
+
+Playwright evaluates the pattern with the [JavaScript regular expression engine](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Regular_expressions), in all locators and assertions that accept a regular expression. Write patterns that have the same meaning in JavaScript. For example, `\d` matches only the ASCII digits `0-9`, and `\A` and `\Z` match the letters `A` and `Z`, not the start and the end of the text. Use `[0-9]`, `^` and `$` instead. Only the ignore case, multiline and dot-all flags are supported.
+:::
+
 You can also [filter by text](#filter-by-text) which can be useful when trying to find a particular item in a list.
 
 ### Locate by alt text
@@ -504,7 +510,7 @@ expect(page.get_by_title("Issues count")).to_have_text("25 issues")
 ```
 
 ```csharp
-await Expect(Page.GetByTitle("Issues count")).toHaveText("25 issues");
+await Expect(Page.GetByTitle("Issues count")).ToHaveTextAsync("25 issues");
 ```
 
 :::note[When to use title locators]
@@ -1159,27 +1165,27 @@ await product
     .ClickAsync();
 ```
 
-You can also chain two locators together, for example to find a "Save" button inside a particular dialog:
+You can also combine two locators with [`method: Locator.within`], for example to find a "Save" button inside a particular dialog:
 
 ```js
 const saveButton = page.getByRole('button', { name: 'Save' });
 // ...
 const dialog = page.getByTestId('settings-dialog');
-await dialog.locator(saveButton).click();
+await saveButton.within(dialog).click();
 ```
 
 ```python async
 save_button = page.get_by_role("button", name="Save")
 # ...
 dialog = page.get_by_test_id("settings-dialog")
-await dialog.locator(save_button).click()
+await save_button.within(dialog).click()
 ```
 
 ```python sync
 save_button = page.get_by_role("button", name="Save")
 # ...
 dialog = page.get_by_test_id("settings-dialog")
-dialog.locator(save_button).click()
+save_button.within(dialog).click()
 ```
 
 ```java
@@ -1187,14 +1193,14 @@ Locator saveButton = page.getByRole(AriaRole.BUTTON,
                                     new Page.GetByRoleOptions().setName("Save"));
 // ...
 Locator dialog = page.getByTestId("settings-dialog");
-dialog.locator(saveButton).click();
+saveButton.within(dialog).click();
 ```
 
 ```csharp
 var saveButton = page.GetByRole(AriaRole.Button, new() { Name = "Save" });
 // ...
 var dialog = page.GetByTestId("settings-dialog");
-await dialog.Locator(saveButton).ClickAsync();
+await saveButton.Within(dialog).ClickAsync();
 ```
 
 ### Matching two locators simultaneously
@@ -1310,20 +1316,22 @@ Consider a page with two buttons, the first invisible and the second [visible](.
 * This will only find a second button, because it is visible, and then click it.
 
   ```js
-  await page.locator('button').filter({ visible: true }).click();
+  await page.locator('button').visible().click();
   ```
   ```java
-  page.locator("button").filter(new Locator.FilterOptions().setVisible(true)).click();
+  page.locator("button").visible().click();
   ```
   ```python async
-  await page.locator("button").filter(visible=True).click()
+  await page.locator("button").visible.click()
   ```
   ```python sync
-  page.locator("button").filter(visible=True).click()
+  page.locator("button").visible.click()
   ```
   ```csharp
-  await page.Locator("button").Filter(new() { Visible = true }).ClickAsync();
+  await page.Locator("button").Visible.ClickAsync();
   ```
+
+To match invisible elements instead, use [`method: Locator.filter`] with the [`option: Locator.filter.visible`] option set to `false`.
 
 ## Lists
 
@@ -1528,11 +1536,11 @@ await page.GetByTestId("orange").ClickAsync();
 If you have a list of identical elements, and the only way to distinguish between them is the order, you can choose a specific element from a list with [`method: Locator.first`], [`method: Locator.last`] or [`method: Locator.nth`].
 
 ```js
-const banana = await page.getByRole('listitem').nth(1);
+const banana = page.getByRole('listitem').nth(1);
 ```
 
 ```python async
-banana = await page.get_by_role("listitem").nth(1)
+banana = page.get_by_role("listitem").nth(1)
 ```
 
 ```python sync
@@ -1544,7 +1552,7 @@ Locator banana = page.getByRole(AriaRole.LISTITEM).nth(1);
 ```
 
 ```csharp
-var banana = await page.GetByRole(AriaRole.Listitem).Nth(1);
+var banana = page.GetByRole(AriaRole.Listitem).Nth(1);
 ```
 However, use this method with caution. Often times, the page might change, and the locator will point to a completely different element from the one you expected. Instead, try to come up with a unique locator that will pass the [strictness criteria](#strictness).
 

@@ -15,22 +15,24 @@
  */
 
 import fs from 'fs';
-import dns from 'dns';
+import http from 'http';
+import path from 'path';
 
 import { ChildProcess, spawn } from 'child_process';
+import { chromium } from 'playwright';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { test as baseTest, expect, mcpServerPath, formatLog } from './fixtures';
 import { inheritAndCleanEnv } from '../config/utils';
 
 import type { Config } from '../../packages/playwright-core/src/tools/mcp/config.d';
-import { ListRootsRequestSchema } from 'playwright-core/lib/utilsBundle';
+import { ListRootsRequestSchema, PingRequestSchema } from 'playwright-core/lib/utilsBundle';
 
-const test = baseTest.extend<{ serverEndpoint: (options?: { args?: string[], noPort?: boolean }) => Promise<{ url: URL, stderr: () => string }> }>({
+const test = baseTest.extend<{ serverEndpoint: (options?: { args?: string[], noPort?: boolean, env?: Record<string, string> }) => Promise<{ url: URL, stderr: () => string }> }>({
   serverEndpoint: async ({ mcpHeadless }, use, testInfo) => {
     let cp: ChildProcess | undefined;
     const userDataDir = testInfo.outputPath('user-data-dir');
-    await use(async (options?: { args?: string[], noPort?: boolean }) => {
+    await use(async (options?: { args?: string[], noPort?: boolean, env?: Record<string, string> }) => {
       if (cp)
         throw new Error('Process already running');
 
@@ -46,6 +48,7 @@ const test = baseTest.extend<{ serverEndpoint: (options?: { args?: string[], noP
           DEBUG: 'pw:mcp:test',
           DEBUG_COLORS: '0',
           DEBUG_HIDE_DATE: '1',
+          ...options?.env,
         }),
         cwd: testInfo.outputPath(),
       });
@@ -62,19 +65,6 @@ const test = baseTest.extend<{ serverEndpoint: (options?: { args?: string[], noP
     cp?.kill('SIGTERM');
   },
 });
-
-async function resolveToIp(address: string) {
-  const resolvedIp = await new Promise<{ address: string, family: number }>((resolve, reject) => {
-    dns.lookup('localhost', (err, address, family) => {
-      if (err)
-        return reject(err);
-      resolve({ address, family }); // ::1 6  OR  127.0.0.1 4
-    });
-  });
-  if (resolvedIp.family === 6)
-    return `[${resolvedIp.address}]`;
-  return resolvedIp.address;
-}
 
 test('http transport', async ({ serverEndpoint }) => {
   const { url } = await serverEndpoint();
@@ -133,8 +123,9 @@ test('http transport browser lifecycle (isolated)', async ({ serverEndpoint, ser
   await expect.poll(() => formatLog(stderr())).toEqual({
     'create http session': 2,
     'delete http session': 2,
-    'create browser \(isolated\)': 2,
+    'create browser (isolated)': 2,
     'create context': 2,
+    'close context': 2,
     'close browser': 2,
   });
 });
@@ -150,17 +141,19 @@ test('http transport browser sigint', async ({ serverEndpoint, server }) => {
     arguments: { url: server.HELLO_WORLD },
   });
 
-  await fetch(new URL('/killkillkill', url).href, { method: 'POST', headers: { 'x-pw-mcp-kill': '1' } }).catch(() => {});
+  await fetch(new URL('/killkillkill', url).href).catch(() => {});
 
   await expect.poll(() => formatLog(stderr())).toEqual({
     'create browser (isolated)': 1,
     'create context': 1,
     'create http session': 1,
     'gracefully closing 1': 1,
+    'close context': 1,
+    'close browser': 1,
   });
 });
 
-test('http transport browser lifecycle (isolated, multiclient)', async ({ serverEndpoint, server }) => {
+test('http transport browser lifecycle (isolated, multiclient)', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/41539' } }, async ({ serverEndpoint, server }) => {
   const { url, stderr } = await serverEndpoint({ args: ['--isolated'] });
 
   const transport1 = new StreamableHTTPClientTransport(new URL('/mcp', url));
@@ -199,7 +192,176 @@ test('http transport browser lifecycle (isolated, multiclient)', async ({ server
     'delete http session': 3,
     'create context': 3,
     'create browser (isolated)': 1,
+    'close context': 3,
     'close browser': 1,
+  });
+});
+
+test('http transport browser lifecycle (isolated, concurrent clients)', {
+  annotation: [
+    { type: 'issue', description: 'https://github.com/microsoft/playwright-mcp/issues/1607' },
+    { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44720' },
+  ],
+}, async ({ serverEndpoint, server, mcpBrowser }, testInfo) => {
+  const { url, stderr } = await serverEndpoint({ args: ['--isolated', `--browser=${mcpBrowser}`] });
+
+  const clients = await Promise.all([1, 2, 3].map(async () => {
+    const transport = new StreamableHTTPClientTransport(new URL('/mcp', url));
+    const client = new Client({ name: 'test', version: '1.0.0' });
+    await client.connect(transport);
+    return { transport, client };
+  }));
+
+  for (let i = 0; i < clients.length; ++i)
+    server.setContent(`/client-${i}`, `<button>Client ${i}</button>`, 'text/html');
+  const responses = await Promise.all(clients.map(({ client }, i) => client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: `${server.PREFIX}/client-${i}` },
+  })));
+
+  const directories: string[] = [];
+  for (let i = 0; i < clients.length; ++i) {
+    const text = responses[i].content[0].text as string;
+    const snapshot = text.match(/\[Snapshot\]\(([^)]+)\)/)![1];
+    const snapshotFile = testInfo.outputPath(snapshot);
+    directories.push(path.dirname(snapshotFile));
+    expect(await fs.promises.readFile(snapshotFile, 'utf8')).toContain(`Client ${i}`);
+    expect(path.dirname(path.dirname(snapshotFile))).toBe(testInfo.outputPath('.playwright-mcp'));
+    expect(path.basename(path.dirname(snapshotFile))).toMatch(/^[0-9a-f]{6}$/);
+  }
+  expect(new Set(directories).size).toBe(clients.length);
+
+  for (const { transport, client } of clients) {
+    await transport.terminateSession();
+    await client.close();
+  }
+
+  await expect.poll(() => formatLog(stderr())).toEqual({
+    'create http session': 3,
+    'delete http session': 3,
+    'create context': 3,
+    'create browser (isolated)': 1,
+    'close context': 3,
+    'close browser': 1,
+  });
+});
+
+test('http transport should link trace files that exist', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44720' } }, async ({ serverEndpoint, server, mcpBrowser }, testInfo) => {
+  const { url } = await serverEndpoint({ args: ['--isolated', `--browser=${mcpBrowser}`, '--caps=tracing'] });
+  const transport = new StreamableHTTPClientTransport(new URL('/mcp', url));
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  await client.connect(transport);
+
+  await client.callTool({ name: 'browser_start_tracing' });
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  });
+  const response = await client.callTool({ name: 'browser_stop_tracing' });
+
+  const text = response.content[0].text as string;
+  const trace = text.match(/\[Trace\]\(([^)]+)\)/)![1];
+  expect(fs.existsSync(testInfo.outputPath(trace))).toBe(true);
+
+  await transport.terminateSession();
+  await client.close();
+});
+
+test('http transport isolated multiclient relaunches a crashed shared browser', async ({ serverEndpoint, server }, testInfo) => {
+  // The CDP port lets the test kill the browser from the outside.
+  const port = 9400 + testInfo.workerIndex;
+  const configFile = testInfo.outputPath('config.json');
+  await fs.promises.writeFile(configFile, JSON.stringify({
+    browser: { launchOptions: { args: [`--remote-debugging-port=${port}`] } },
+  }));
+  const { url, stderr } = await serverEndpoint({
+    args: ['--isolated', `--config=${configFile}`],
+    env: { DEBUG: 'pw:mcp:test,pw:mcp:backend' },
+  });
+
+  const transport1 = new StreamableHTTPClientTransport(new URL('/mcp', url));
+  const client1 = new Client({ name: 'test', version: '1.0.0' });
+  await client1.connect(transport1);
+  await client1.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  });
+
+  const transport2 = new StreamableHTTPClientTransport(new URL('/mcp', url));
+  const client2 = new Client({ name: 'test', version: '1.0.0' });
+  await client2.connect(transport2);
+  await client2.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  });
+
+  // Kill the shared browser, as if it crashed, and wait for both backends
+  // to observe the disconnect.
+  const cdpBrowser = await chromium.connectOverCDP(`http://localhost:${port}`);
+  const session = await cdpBrowser.newBrowserCDPSession();
+  await session.send('Browser.close').catch(() => {});
+  await expect.poll(() => stderr().match(/browser disconnected/g)?.length).toBe(2);
+
+  // Each client transparently migrates to a fresh shared browser on its
+  // next tool call.
+  for (const client of [client1, client2]) {
+    expect(await client.callTool({
+      name: 'browser_navigate',
+      arguments: { url: server.HELLO_WORLD },
+    })).toHaveResponse({
+      snapshot: expect.stringContaining(`Hello, world!`),
+    });
+  }
+
+  await transport1.terminateSession();
+  await client1.close();
+  await transport2.terminateSession();
+  await client2.close();
+
+  await expect.poll(() => formatLog(stderr())).toEqual(({
+    'create http session': 2,
+    'delete http session': 2,
+    'create browser (isolated)': 2,
+    'create context': 4,
+    'close browser': 2,
+    'close context': 4,
+  }));
+});
+
+test('http transport isolated closes the browser despite an earlier failed backend creation', async ({ serverEndpoint, server }, testInfo) => {
+  // A failed backend creation must not leak the client count, otherwise the
+  // browser is never closed once the last client disconnects.
+  const storageStatePath = testInfo.outputPath('storage-state.json');
+  const { url, stderr } = await serverEndpoint({ args: ['--isolated', `--storage-state=${storageStatePath}`] });
+
+  const transport = new StreamableHTTPClientTransport(new URL('/mcp', url));
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  await client.connect(transport);
+
+  // The browser launches, but context creation fails on the missing file.
+  expect((await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  })).isError).toBe(true);
+
+  await fs.promises.writeFile(storageStatePath, JSON.stringify({ origins: [] }));
+  expect(await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  })).toHaveResponse({
+    snapshot: expect.stringContaining(`Hello, world!`),
+  });
+
+  await transport.terminateSession();
+  await client.close();
+
+  await expect.poll(() => formatLog(stderr())).toEqual({
+    'create http session': 1,
+    'delete http session': 1,
+    'create browser (isolated)': 2,
+    'create context': 1,
+    'close context': 1,
+    'close browser': 2,
   });
 });
 
@@ -260,7 +422,7 @@ test('http transport browser lifecycle (persistent, multiclient)', async ({ serv
   await client2.close();
 });
 
-test('http transport shared context', async ({ serverEndpoint, server }) => {
+test('http transport shared context', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44279' } }, async ({ serverEndpoint, server }) => {
   const { url, stderr } = await serverEndpoint({ args: ['--shared-browser-context'] });
 
   // Create first client and navigate
@@ -271,11 +433,24 @@ test('http transport shared context', async ({ serverEndpoint, server }) => {
     name: 'browser_navigate',
     arguments: { url: server.HELLO_WORLD },
   });
+  expect(await client1.callTool({
+    name: 'browser_tabs',
+    arguments: { action: 'new', url: server.EMPTY_PAGE },
+  })).toHaveResponse({
+    result: expect.stringContaining(`- 1: (current) [](${server.EMPTY_PAGE})`),
+  });
 
   // Create second client - should reuse the same browser context
   const transport2 = new StreamableHTTPClientTransport(new URL('/mcp', url));
   const client2 = new Client({ name: 'test2', version: '1.0.0' });
   await client2.connect(transport2);
+
+  expect(await client2.callTool({
+    name: 'browser_tabs',
+    arguments: { action: 'select', index: 1 },
+  })).toHaveResponse({
+    result: expect.stringContaining(`- 1: (current) [](${server.EMPTY_PAGE})`),
+  });
 
   // Get tabs from second client - should see the tab created by first client
   const tabsResult = await client2.callTool({
@@ -307,6 +482,264 @@ test('http transport shared context', async ({ serverEndpoint, server }) => {
   });
 });
 
+for (const { name, args, result } of [
+  { name: 'browser_wait_for', args: { text: 'Hello, world!' }, result: 'Waited for Hello, world!' },
+  { name: 'browser_video_chapter', args: { title: 'Intro', duration: 1 }, result: "Chapter 'Intro' added." },
+  { name: 'browser_video_show_actions', args: {}, result: 'Action annotations enabled.' },
+  { name: 'browser_video_hide_actions', args: {}, result: 'Action annotations disabled.' },
+]) {
+  test(`http transport shared context initializes tabs for ${name}`, {
+    annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44869' },
+  }, async ({ serverEndpoint, server, mcpBrowser }) => {
+    const { url } = await serverEndpoint({ args: ['--shared-browser-context', '--caps=devtools', `--browser=${mcpBrowser}`] });
+    const client1 = await connectClient(url, 'test1');
+    expect(await client1.client.callTool({
+      name: 'browser_navigate',
+      arguments: { url: server.HELLO_WORLD },
+    })).toHaveResponse({
+      snapshot: expect.stringContaining('Hello, world!'),
+    });
+
+    const client2 = await connectClient(url, 'test2');
+    expect(await client2.client.callTool({
+      name,
+      arguments: args,
+    })).toHaveResponse({ result });
+
+    await client1.close();
+    await client2.close();
+  });
+}
+
+test('http transport shared context refuses browser_close', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/42363' } }, async ({ serverEndpoint, server }) => {
+  const { url, stderr } = await serverEndpoint({ args: ['--shared-browser-context'] });
+
+  const transport1 = new StreamableHTTPClientTransport(new URL('/mcp', url));
+  const client1 = new Client({ name: 'test1', version: '1.0.0' });
+  await client1.connect(transport1);
+  await client1.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  });
+
+  const transport2 = new StreamableHTTPClientTransport(new URL('/mcp', url));
+  const client2 = new Client({ name: 'test2', version: '1.0.0' });
+  await client2.connect(transport2);
+  await client2.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  });
+
+  // The context is shared with the second client, so closing it is refused.
+  expect(await client1.callTool({
+    name: 'browser_close',
+    arguments: {},
+  })).toHaveResponse({
+    error: 'Error: The browser context is shared between clients and cannot be closed.',
+    isError: true,
+  });
+
+  // The first client keeps working.
+  expect(await client1.callTool({
+    name: 'browser_tabs',
+    arguments: { action: 'new', url: server.HELLO_WORLD },
+  })).toHaveResponse({
+    snapshot: expect.stringContaining(`Hello, world!`),
+  });
+
+  // The second client is unaffected.
+  expect(await client2.callTool({
+    name: 'browser_snapshot',
+    arguments: {},
+  })).toHaveResponse({
+    inlineSnapshot: expect.stringContaining(`Hello, world!`),
+  });
+
+  await transport1.terminateSession();
+  await client1.close();
+  await transport2.terminateSession();
+  await client2.close();
+
+  await expect.poll(() => formatLog(stderr())).toEqual({
+    'create browser (persistent)': 1,
+    'create http session': 2,
+    'delete http session': 2,
+    'create context': 2,
+    'close browser': 1,
+  });
+});
+
+test('http transport shared context removes the routes of a disconnected client', async ({ serverEndpoint, server }) => {
+  server.setContent('/page', '<body>Real page</body>', 'text/html');
+  const { url } = await serverEndpoint({ args: ['--shared-browser-context', '--caps=network'] });
+
+  const client1 = await connectClient(url, 'test1');
+  await client1.client.callTool({
+    name: 'browser_route',
+    arguments: { pattern: '**/page', body: '<body>Mocked page</body>', contentType: 'text/html' },
+  });
+  expect(await client1.client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX + '/page' },
+  })).toHaveResponse({
+    snapshot: expect.stringContaining('Mocked page'),
+  });
+
+  const client2 = await connectClient(url, 'test2');
+  await client2.client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.EMPTY_PAGE },
+  });
+  await client1.close();
+
+  expect(await client2.client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX + '/page' },
+  })).toHaveResponse({
+    snapshot: expect.stringContaining('Real page'),
+  });
+  await client2.close();
+});
+
+async function connectClient(url: URL, name: string) {
+  const transport = new StreamableHTTPClientTransport(new URL('/mcp', url));
+  const client = new Client({ name, version: '1.0.0' });
+  await client.connect(transport);
+  const close = async () => {
+    await transport.terminateSession();
+    await client.close();
+  };
+  return { client, close };
+}
+
+async function keepBusy(client: Client, ms: number) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    await client.callTool({ name: 'browser_snapshot', arguments: {} });
+    await new Promise(f => setTimeout(f, 100));
+  }
+}
+
+test('http transport shared context: one idle timer across clients', async ({ serverEndpoint, server }) => {
+  const { url, stderr } = await serverEndpoint({ args: ['--shared-browser-context', '--idle-timeout=1500'] });
+  const client1 = await connectClient(url, 'test1');
+  await client1.client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  });
+
+  const client2 = await connectClient(url, 'test2');
+  await keepBusy(client2.client, 3000);
+  expect(formatLog(stderr())).toEqual({
+    'create browser (persistent)': 1,
+    'create http session': 2,
+    'create context': 2,
+  });
+  const response = await client1.client.callTool({
+    name: 'browser_snapshot',
+    arguments: {},
+  });
+  expect(response).toHaveResponse({
+    inlineSnapshot: expect.stringContaining(`Hello, world!`),
+  });
+
+  await expect.poll(() => formatLog(stderr())).toEqual({
+    'create browser (persistent)': 1,
+    'create http session': 2,
+    'create context': 2,
+    'close browser': 1,
+  });
+
+  for (const { client } of [client1, client2]) {
+    expect(await client.callTool({
+      name: 'browser_navigate',
+      arguments: { url: server.HELLO_WORLD },
+    })).toHaveResponse({
+      snapshot: expect.stringContaining(`Hello, world!`),
+    });
+  }
+  expect(formatLog(stderr())).toEqual({
+    'create browser (persistent)': 2,
+    'create http session': 2,
+    'create context': 4,
+    'close browser': 1,
+  });
+
+  await client1.close();
+  await client2.close();
+  await expect.poll(() => formatLog(stderr())).toEqual({
+    'create browser (persistent)': 2,
+    'create http session': 2,
+    'delete http session': 2,
+    'create context': 4,
+    'close browser': 2,
+  });
+});
+
+test('http transport isolated: one idle timer per client', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-mcp/issues/1795' } }, async ({ serverEndpoint, server }) => {
+  const { url, stderr } = await serverEndpoint({ args: ['--isolated', '--idle-timeout=1500'] });
+  const client1 = await connectClient(url, 'test1');
+  await client1.client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  });
+
+  // The idle client loses its context while the other client keeps the browser busy.
+  const client2 = await connectClient(url, 'test2');
+  await keepBusy(client2.client, 3000);
+  expect(formatLog(stderr())).toEqual({
+    'create browser (isolated)': 1,
+    'create http session': 2,
+    'create context': 2,
+    'close context': 1,
+  });
+
+  expect(await client1.client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  })).toHaveResponse({
+    snapshot: expect.stringContaining(`Hello, world!`),
+  });
+
+  await client1.close();
+  await client2.close();
+  await expect.poll(() => formatLog(stderr())).toEqual({
+    'create browser (isolated)': 1,
+    'create http session': 2,
+    'delete http session': 2,
+    'create context': 3,
+    'close context': 3,
+    'close browser': 1,
+  });
+});
+
+test('http transport isolated clients share one connection to the remote endpoint', async ({ serverEndpoint, server, wsEndpoint, mcpBrowser }) => {
+  test.skip(mcpBrowser !== 'chromium', 'Run only on the chromium project; the remote server connection is browser-agnostic.');
+  const { url, stderr } = await serverEndpoint({ args: ['--isolated', `--endpoint=${wsEndpoint}`] });
+
+  const client1 = await connectClient(url, 'test1');
+  const client2 = await connectClient(url, 'test2');
+  for (const { client } of [client1, client2]) {
+    expect(await client.callTool({
+      name: 'browser_navigate',
+      arguments: { url: server.HELLO_WORLD },
+    })).toHaveResponse({
+      snapshot: expect.stringContaining(`Hello, world!`),
+    });
+  }
+
+  await client1.close();
+  await client2.close();
+  await expect.poll(() => formatLog(stderr())).toEqual({
+    'create browser (remote)': 1,
+    'create http session': 2,
+    'delete http session': 2,
+    'create context': 2,
+    'close context': 2,
+    'close browser': 1,
+  });
+});
+
 test('http transport (default)', async ({ serverEndpoint }) => {
   const { url } = await serverEndpoint();
   const transport = new StreamableHTTPClientTransport(url);
@@ -320,13 +753,9 @@ test('client should receive list roots request', async ({ serverEndpoint, server
   const { url } = await serverEndpoint();
   const transport = new StreamableHTTPClientTransport(url);
   const client = new Client({ name: 'test', version: '1.0.0' }, { capabilities: { roots: {} } });
-  let rootsListedCallback;
-  const rootsListedPromise = new Promise((resolve, reject) => {
-    rootsListedCallback = resolve;
-    setTimeout(() => reject(new Error('timeout waiting for ListRootsRequestSchema')), 5_000);
-  });
+  const requests = [];
   client.setRequestHandler(ListRootsRequestSchema, async request => {
-    rootsListedCallback('success');
+    requests.push(request);
     return {
       roots: [
         {
@@ -341,15 +770,110 @@ test('client should receive list roots request', async ({ serverEndpoint, server
     name: 'browser_navigate',
     arguments: { url: server.HELLO_WORLD },
   });
-  expect(await rootsListedPromise).toBe('success');
+  await expect.poll(() => requests).toEqual([{ method: 'roots/list' }]);
 });
+
+test('should close session when heartbeat ping is not answered', async ({ serverEndpoint, server }) => {
+  const { url, stderr } = await serverEndpoint({ env: { PLAYWRIGHT_MCP_PING_TIMEOUT_MS: '500' } });
+
+  const transport = new StreamableHTTPClientTransport(new URL('/mcp', url));
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  // Never answer server-initiated pings, simulating an unresponsive client/proxy.
+  client.setRequestHandler(PingRequestSchema, () => new Promise(() => {}));
+  await client.connect(transport);
+
+  // The first tool call initializes the backend and starts the heartbeat. The session
+  // may be reaped mid-call, so don't depend on the call resolving.
+  void client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  }).catch(() => {});
+
+  await expect.poll(() => formatLog(stderr())['delete http session']).toBe(1);
+});
+
+test('should not reap session of a client without the event stream', async ({ serverEndpoint, server }) => {
+  const { url, stderr } = await serverEndpoint({ env: { PLAYWRIGHT_MCP_PING_TIMEOUT_MS: '500' } });
+
+  // A POST-only client that never opens the GET event stream (optional per spec),
+  // so server-initiated pings cannot be delivered to it.
+  // https://github.com/microsoft/playwright-mcp/issues/1710
+  const endpoint = new URL('/mcp', url);
+  let lastId = 0;
+  const post = async (body: object, sessionId?: string) => {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'accept': 'application/json, text/event-stream',
+        ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, sessionId: response.headers.get('mcp-session-id'), text: await response.text() };
+  };
+
+  const init = await post({ jsonrpc: '2.0', id: ++lastId, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'post-only', version: '1.0.0' } } });
+  expect(init.status).toBe(200);
+  const sessionId = init.sessionId!;
+  await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, sessionId);
+
+  const navigate = await post({ jsonrpc: '2.0', id: ++lastId, method: 'tools/call', params: { name: 'browser_navigate', arguments: { url: server.HELLO_WORLD } } }, sessionId);
+  expect(navigate.status).toBe(200);
+
+  // Wait long past the ping timeout, the heartbeat must not kick in.
+  await new Promise(f => setTimeout(f, 1000));
+
+  const snapshot = await post({ jsonrpc: '2.0', id: ++lastId, method: 'tools/call', params: { name: 'browser_snapshot', arguments: {} } }, sessionId);
+  expect(snapshot.status).toBe(200);
+  expect(snapshot.text).toContain('Hello, world!');
+  expect(formatLog(stderr())['delete http session']).toBeUndefined();
+});
+
+test('should not run heartbeat when timeout is non-positive', async ({ serverEndpoint, server }) => {
+  const { url, stderr } = await serverEndpoint({ env: { PLAYWRIGHT_MCP_PING_TIMEOUT_MS: '0' } });
+
+  const transport = new StreamableHTTPClientTransport(new URL('/mcp', url));
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  // Never answer server-initiated pings; with the heartbeat disabled this must not reap the session.
+  client.setRequestHandler(PingRequestSchema, () => new Promise(() => {}));
+  await client.connect(transport);
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  });
+
+  // Give a disabled heartbeat ample time to (not) fire.
+  await new Promise(f => setTimeout(f, 1000));
+
+  // The session is still alive and usable.
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.HELLO_WORLD },
+  });
+  expect(formatLog(stderr())['delete http session']).toBeUndefined();
+
+  await transport.terminateSession();
+  await client.close();
+});
+
+async function requestWithHost(url: URL, host: string | undefined): Promise<{ status: number, text: string }> {
+  return await new Promise((resolve, reject) => {
+    const req = http.request(url, { method: 'GET', setHost: false, headers: host ? { host } : {} }, res => {
+      let text = '';
+      res.on('data', chunk => text += chunk);
+      res.on('end', () => resolve({ status: res.statusCode!, text }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
 
 test('should not allow rebinding to localhost', async ({ serverEndpoint }) => {
   const { url } = await serverEndpoint();
-  const ip = await resolveToIp('localhost');
-  const response = await fetch(url.href.replace('localhost', ip));
+  const response = await requestWithHost(url, `evil.com:${url.port}`);
   expect.soft(response.status).toBe(403);
-  expect.soft(await response.text()).toContain('Access is only allowed at localhost');
+  expect.soft(response.text).toContain('Access is only allowed at localhost');
 });
 
 test('should respect allowed hosts (negative)', async ({ serverEndpoint }) => {
@@ -369,6 +893,27 @@ test('should respect allowed hosts (positive)', async ({ serverEndpoint, findFre
     ]
   });
   const response = await fetch('http://localhost:' + port);
+  // 400 is expected for the mcp fetch.
+  expect(response.status).toBe(400);
+});
+
+test('should allow only loopback hosts by default when bound to all interfaces', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/42952' } }, async ({ serverEndpoint }) => {
+  const { url } = await serverEndpoint({ args: ['--host=0.0.0.0'] });
+  expect(url.hostname).toBe('localhost');
+  // 400 is expected for the mcp fetch.
+  expect((await fetch(`http://localhost:${url.port}`)).status).toBe(400);
+  expect((await fetch(`http://127.0.0.1:${url.port}`)).status).toBe(400);
+  expect((await requestWithHost(url, undefined)).status).toBe(400);
+  const response = await requestWithHost(url, `some-container:${url.port}`);
+  expect(response.status).toBe(403);
+  expect(response.text).toContain('Access is only allowed at localhost');
+});
+
+test('should allow the bound host by default', async ({ serverEndpoint }) => {
+  test.skip(process.platform !== 'linux', 'Only Linux routes all of 127.0.0.0/8 to loopback');
+  const { url } = await serverEndpoint({ args: ['--host=127.0.0.2'] });
+  expect(url.hostname).toBe('127.0.0.2');
+  const response = await fetch(url.href);
   // 400 is expected for the mcp fetch.
   expect(response.status).toBe(400);
 });

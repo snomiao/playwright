@@ -15,7 +15,7 @@
  */
 
 import { config as loadEnv } from 'dotenv';
-loadEnv({ path: path.join(__dirname, '..', '..', '.env'), override: true });
+loadEnv({ path: path.join(__dirname, '..', '..', '.env'), override: true, quiet: true });
 process.env.PWTEST_UNDER_TEST = '1';
 
 import { type Config, type PlaywrightTestOptions, type PlaywrightWorkerOptions, type ReporterDescription } from '@playwright/test';
@@ -46,11 +46,13 @@ const reporters = () => {
     hasDebugOutput ? ['list'] : ['dot'],
     ['json', { outputFile: path.join(outputDir, 'report.json') }],
     ['blob'],
+    ['../config/parquetReporter.ts'],
     ['./csvReporter', { outputFile: path.join(outputDir, 'report.csv') }],
+    ['../config/expectationReporter', { rebase: false, expectationsDir: path.join(__dirname, 'expectations') }],
   ] : [
     ['html', { open: 'on-failure' }],
     ['./csvReporter', { outputFile: path.join(outputDir, 'report.csv') }],
-    ['./expectationReporter', { rebase: false }],
+    ['../config/expectationReporter', { rebase: false, expectationsDir: path.join(__dirname, 'expectations') }],
   ];
   return result;
 };

@@ -16,12 +16,17 @@
 
 import { test, expect } from './playwright-test-fixtures';
 
-test('should decorate', async ({ runInlineTest }) => {
+test('should decorate', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44065' },
+}, async ({ runInlineTest }) => {
   const result = await runInlineTest({
     'a.spec.ts': `
       import { test, expect } from '@playwright/test';
       test('passes', () => {
-        new POM().greet();
+        const pom = new POM();
+        expect(pom.id).toBe('decorated');
+        expect(pom.secret()).toBe('decorated');
+        pom.greet();
       });
 
       function loggedMethod(originalMethod: any, _context: any) {
@@ -34,7 +39,21 @@ test('should decorate', async ({ runInlineTest }) => {
         return replacementMethod;
       }
 
+      function initializedField(_value: undefined, _context: ClassFieldDecoratorContext) {
+        return () => 'decorated';
+      }
+
       class POM {
+        @initializedField
+        id!: string;
+
+        @initializedField
+        #secret!: string;
+
+        secret() {
+          return this.#secret;
+        }
+
         @loggedMethod
         greet() {
           console.log('%% Hello, world!');
@@ -49,4 +68,48 @@ test('should decorate', async ({ runInlineTest }) => {
     'Hello, world!',
     'Exiting method.',
   ]);
+});
+
+test('should decorate class with abstract first field', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44700' },
+}, async ({ runInlineTest }) => {
+  const result = await runInlineTest({
+    'a.spec.ts': `
+      import { test, expect } from '@playwright/test';
+
+      const log: string[] = [];
+      function mark(value: unknown, context: ClassGetterDecoratorContext) {
+        context.addInitializer(() => log.push('init ' + String(context.name)));
+      }
+      const decorators = { mark };
+
+      abstract class Base {
+        abstract readonly path: string;
+
+        @mark
+        get title() {
+          return 'hello';
+        }
+
+        @decorators.mark
+        get name() {
+          return 'world';
+        }
+      }
+
+      class Home extends Base {
+        readonly path = '/';
+      }
+
+      test('passes', () => {
+        const home = new Home();
+        expect(home.path).toBe('/');
+        expect(home.title).toBe('hello');
+        expect(home.name).toBe('world');
+        expect(log).toEqual(['init title', 'init name']);
+      });
+    `
+  });
+  expect(result.exitCode).toBe(0);
+  expect(result.passed).toBe(1);
 });

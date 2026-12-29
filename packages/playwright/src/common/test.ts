@@ -16,9 +16,10 @@
 
 import { rootTestType } from './testType';
 import { computeTestCaseOutcome } from '../isomorphic/teleReceiver';
-
+import { parseRetries, serializeRetries } from './retries';
 import type { FixturesWithLocation, FullProjectInternal } from './config';
 import type { FixturePool } from './fixtures';
+import type { RetriesEntry } from './retries';
 import type { TestTypeImpl } from './testType';
 import type { TestAnnotation } from '../../types/test';
 import type * as reporterTypes from '../../types/testReporter';
@@ -49,11 +50,12 @@ export class Suite extends Base {
   _entries: (Suite | TestCase)[] = [];
   _hooks: { type: 'beforeEach' | 'afterEach' | 'beforeAll' | 'afterAll', fn: Function, title: string, location: Location }[] = [];
   _timeout: number | undefined;
-  _retries: number | undefined;
+  _retries: RetriesEntry[] | undefined;
   // Annotations known statically before running the test, e.g. `test.describe.skip()` or `test.describe({ annotation }, body)`.
   _staticAnnotations: TestAnnotation[] = [];
   // Explicitly declared tags that are not a part of the title.
   _tags: string[] = [];
+  _locks: string[] = [];
   _modifiers: Modifier[] = [];
   _parallelMode: 'none' | 'default' | 'serial' | 'parallel' = 'none';
   _fullProject: FullProjectInternal | undefined;
@@ -94,6 +96,14 @@ export class Suite extends Base {
   _prependSuite(suite: Suite) {
     suite.parent = this;
     this._entries.unshift(suite);
+  }
+
+  _detach(child: Suite | TestCase) {
+    const idx = this._entries.indexOf(child);
+    if (idx !== -1)
+      this._entries.splice(idx, 1);
+    if (this._entries.length === 0)
+      this.parent?._detach(this);
   }
 
   allTests(): TestCase[] {
@@ -214,9 +224,10 @@ export class Suite extends Base {
       only: this._only,
       requireFile: this._requireFile,
       timeout: this._timeout,
-      retries: this._retries,
+      retries: serializeRetries(this._retries),
       staticAnnotations: this._staticAnnotations.slice(),
       tags: this._tags.slice(),
+      locks: this._locks.slice(),
       modifiers: this._modifiers.slice(),
       parallelMode: this._parallelMode,
       hooks: this._hooks.map(h => ({ type: h.type, location: h.location, title: h.title })),
@@ -230,9 +241,10 @@ export class Suite extends Base {
     suite._only = data.only;
     suite._requireFile = data.requireFile;
     suite._timeout = data.timeout;
-    suite._retries = data.retries;
+    suite._retries = parseRetries(data.retries);
     suite._staticAnnotations = data.staticAnnotations;
     suite._tags = data.tags;
+    suite._locks = data.locks;
     suite._modifiers = data.modifiers;
     suite._parallelMode = data.parallelMode;
     suite._hooks = data.hooks.map((h: any) => ({ type: h.type, location: h.location, title: h.title, fn: () => { } }));
@@ -252,6 +264,7 @@ export class Suite extends Base {
   project(): FullProject | undefined {
     return this._fullProject?.project || this.parent?.project();
   }
+
 }
 
 export class TestCase extends Base implements reporterTypes.TestCase {
@@ -265,6 +278,7 @@ export class TestCase extends Base implements reporterTypes.TestCase {
   timeout = 0;
   annotations: TestAnnotation[] = [];
   retries = 0;
+  _retries: RetriesEntry[] = [];
   repeatEachIndex = 0;
 
   _testType: TestTypeImpl;
@@ -275,6 +289,8 @@ export class TestCase extends Base implements reporterTypes.TestCase {
   _projectId = '';
   // Explicitly declared tags that are not a part of the title.
   _tags: string[] = [];
+  _locks: string[] = [];
+  _planAnnotations: TestAnnotation[] = [];
 
   constructor(title: string, fn: Function, testType: TestTypeImpl, location: Location) {
     super(title);
@@ -309,12 +325,22 @@ export class TestCase extends Base implements reporterTypes.TestCase {
     ];
   }
 
+  _applyPlanAnnotation(annotation: TestAnnotation): void {
+    this.annotations.push(annotation);
+    this._planAnnotations.push(annotation);
+    if (annotation.type === 'skip' || annotation.type === 'fixme')
+      this.expectedStatus = 'skipped';
+    else if (annotation.type === 'fail' && this.expectedStatus !== 'skipped')
+      this.expectedStatus = 'failed';
+  }
+
   _serialize(): any {
     return {
       kind: 'test',
       id: this.id,
       title: this.title,
       retries: this.retries,
+      retryEntries: serializeRetries(this._retries),
       timeout: this.timeout,
       expectedStatus: this.expectedStatus,
       location: this.location,
@@ -324,6 +350,7 @@ export class TestCase extends Base implements reporterTypes.TestCase {
       workerHash: this._workerHash,
       annotations: this.annotations.slice(),
       tags: this._tags.slice(),
+      locks: this._locks.slice(),
       projectId: this._projectId,
     };
   }
@@ -332,6 +359,7 @@ export class TestCase extends Base implements reporterTypes.TestCase {
     const test = new TestCase(data.title, () => {}, rootTestType, data.location);
     test.id = data.id;
     test.retries = data.retries;
+    test._retries = parseRetries(data.retryEntries) ?? [];
     test.timeout = data.timeout;
     test.expectedStatus = data.expectedStatus;
     test._only = data.only;
@@ -340,6 +368,7 @@ export class TestCase extends Base implements reporterTypes.TestCase {
     test._workerHash = data.workerHash;
     test.annotations = data.annotations;
     test._tags = data.tags;
+    test._locks = data.locks;
     test._projectId = data.projectId;
     return test;
   }

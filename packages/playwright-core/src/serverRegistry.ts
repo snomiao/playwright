@@ -23,6 +23,7 @@ import chokidar from 'chokidar';
 
 import { packageJSON, packageRoot } from './package';
 
+import type { FSWatcher } from 'chokidar';
 // Only client depenencies with backward compatibility guarantees should be imported here.
 import type { LaunchOptions } from '../types/types';
 
@@ -58,7 +59,7 @@ export interface ServerRegistryEvents {
 
 class ServerRegistry extends EventEmitter {
   private _descriptors = new Map<string, BrowserDescriptor>();
-  private _watcher: chokidar.FSWatcher | undefined;
+  private _watcher: FSWatcher | undefined;
   private _watcherRefs = 0;
   private _ready: Promise<void> | undefined;
 
@@ -90,36 +91,36 @@ class ServerRegistry extends EventEmitter {
   }
 
   async list(): Promise<Map<string, BrowserDescriptor[]>> {
-    const ownWatcher = !this._watcher;
-    let dispose: (() => void) | undefined;
-    if (ownWatcher)
-      dispose = this.watch();
-    try {
-      await this._ready;
-      const statuses = await Promise.all(
-          [...this._descriptors.values()].map(async descriptor => {
-            const canConnect = await canConnectTo(descriptor);
-            return { descriptor, canConnect };
-          }),
-      );
-      const result = new Map<string, BrowserDescriptor[]>();
-      for (const { descriptor, canConnect } of statuses) {
-        if (!canConnect) {
-          await fs.promises.unlink(path.join(this._browsersDir(), descriptor.browser.guid)).catch(() => {});
-          continue;
-        }
-        const key = descriptor.workspaceDir ?? '';
-        let list = result.get(key);
-        if (!list) {
-          list = [];
-          result.set(key, list);
-        }
-        list.push(descriptor);
+    // Read the registry from the disk and do not start a file watcher here.
+    // A watcher that is closed while registry files are removed can start again and keep the process alive.
+    const dir = this._browsersDir();
+    const guids = await fs.promises.readdir(dir).catch(() => [] as string[]);
+    const statuses = await Promise.all(guids.map(async guid => {
+      let descriptor: BrowserDescriptor;
+      try {
+        descriptor = JSON.parse(await fs.promises.readFile(path.join(dir, guid), 'utf-8'));
+      } catch {
+        return undefined;
       }
-      return result;
-    } finally {
-      dispose?.();
+      return { guid, descriptor, canConnect: await canConnectTo(descriptor) };
+    }));
+    const result = new Map<string, BrowserDescriptor[]>();
+    for (const status of statuses) {
+      if (!status)
+        continue;
+      if (!status.canConnect) {
+        await this.delete(status.guid);
+        continue;
+      }
+      const key = status.descriptor.workspaceDir ?? '';
+      let list = result.get(key);
+      if (!list) {
+        list = [];
+        result.set(key, list);
+      }
+      list.push(status.descriptor);
     }
+    return result;
   }
 
   async create(browser: BrowserInfo, endpoint: EndpointInfo) {
@@ -171,7 +172,7 @@ class ServerRegistry extends EventEmitter {
   }
 
   private _browsersDir() {
-    return process.env.PLAYWRIGHT_SERVER_REGISTRY || registryDirectory;
+    return process.env.PWTEST_SERVER_REGISTRY || registryDirectory();
   }
 
   private _startWatcher() {
@@ -242,7 +243,7 @@ async function canConnectTo(descriptor: BrowserDescriptor): Promise<boolean> {
   });
 }
 
-const defaultCacheDirectory = (() => {
+function computeDefaultCacheDirectory(): string {
   if (process.platform === 'linux')
     return process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
   if (process.platform === 'darwin')
@@ -250,8 +251,16 @@ const defaultCacheDirectory = (() => {
   if (process.platform === 'win32')
     return process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   throw new Error('Unsupported platform: ' + process.platform);
-})();
+}
 
-const registryDirectory = path.join(defaultCacheDirectory, 'ms-playwright', 'b');
+let _defaultCacheDirectory: string | undefined;
+
+function defaultCacheDirectory(): string {
+  return _defaultCacheDirectory ??= computeDefaultCacheDirectory();
+}
+
+function registryDirectory(): string {
+  return path.join(defaultCacheDirectory(), 'ms-playwright', 'b');
+}
 
 export const serverRegistry = new ServerRegistry();

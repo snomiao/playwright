@@ -264,7 +264,7 @@ export class OwnedTabs {
   });
   readonly ready: Promise<void>;
 
-  private _updatedListener = (tabId: number, change: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => {
+  private _updatedListener = (tabId: number, change: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab) => {
     if (change.groupId !== undefined && change.groupId !== this._bornIn.get(tabId))
       this._bornIn.delete(tabId);
     void this.ready.then(() => this._onTabUpdated(tabId, change, tab));
@@ -689,7 +689,7 @@ export class OwnedTabs {
 
   // ─── Lost sessions ───────────────────────────────────────────────────────
 
-  private _onTabUpdated(tabId: number, change: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab): void {
+  private _onTabUpdated(tabId: number, change: chrome.tabs.OnUpdatedInfo, tab: chrome.tabs.Tab): void {
     const given = this._given.get(tabId);
     // While its session is away, nobody else sees that the user takes it back.
     if (given && change.groupId !== undefined && change.groupId !== given.groupId && !given.moving && !this.projects.isLive(given.session))
@@ -738,7 +738,7 @@ export class OwnedTabs {
       const tabs = groupId === NO_GROUP ? [] : await chrome.tabs.query({ groupId });
       const others = tabs.map(t => t.id!).filter(tabId => !this._tabs.has(tabId));
       if (others.length)
-        await chrome.tabs.ungroup(others).catch(() => {});
+        await chrome.tabs.ungroup(others as [number, ...number[]]).catch(() => {});
     }
   }
 

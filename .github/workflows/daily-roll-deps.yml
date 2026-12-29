@@ -1,0 +1,89 @@
+name: "Daily: bump npm dependencies with advisories PR"
+on:
+  workflow_dispatch:
+  schedule:
+    # At 9:00am UTC (2AM PST) every day.
+    - cron: "0 9 * * *"
+jobs:
+  roll-deps:
+    name: Roll dependencies
+    runs-on: ubuntu-24.04
+    if: github.repository == 'microsoft/playwright'
+    permissions:
+      contents: read
+    env:
+      BRANCH_NAME: roll-deps
+      TITLE: "chore(deps): bump dependencies with advisories"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+      - run: npm ci
+      # The audit script finds the runtime dependencies in the bundle reports that the build writes.
+      - run: npm run build
+      # Low and moderate advisories wait until the fixed version is 7 days old.
+      # High and critical advisories do not wait.
+      - name: Roll dependencies
+        run: |
+          node .claude/skills/playwright-audit-deps/audit-deps.mjs --apply --all \
+            --severity=low --max-age-days=7 --urgent-severity=high \
+            --report="$RUNNER_TEMP/deps-report.md"
+      - name: Check for changes
+        id: changes
+        run: |
+          if [[ "$(git status --porcelain package.json package-lock.json)" == "" ]]; then
+              echo "there are no changes";
+              exit 0;
+          fi
+          git fetch origin "$BRANCH_NAME" || true
+          if git diff --quiet FETCH_HEAD -- package.json package-lock.json 2>/dev/null; then
+              echo "the branch already has these changes";
+              exit 0;
+          fi
+          echo "HAS_CHANGES=1" >> $GITHUB_OUTPUT
+      - run: npm run check-dependency-age
+        if: ${{ steps.changes.outputs.HAS_CHANGES == '1' }}
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        if: ${{ steps.changes.outputs.HAS_CHANGES == '1' }}
+        id: app-token
+        with:
+          client-id: ${{ vars.PLAYWRIGHT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PLAYWRIGHT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      # GitHub does not start PR checks for a push made with GITHUB_TOKEN, so push as the app.
+      - name: Push branch
+        if: ${{ steps.changes.outputs.HAS_CHANGES == '1' }}
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          git config --global user.name microsoft-playwright-automation[bot]
+          git config --global user.email 203992400+microsoft-playwright-automation[bot]@users.noreply.github.com
+          git checkout -b "$BRANCH_NAME"
+          git add package.json package-lock.json
+          git commit -m "$TITLE" -m "$(cat "$RUNNER_TEMP/deps-report.md")"
+          git push --force "https://x-access-token:${APP_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$BRANCH_NAME"
+      - name: Create or update Pull Request
+        if: ${{ steps.changes.outputs.HAS_CHANGES == '1' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const body = require('fs').readFileSync(`${process.env.RUNNER_TEMP}/deps-report.md`, 'utf8');
+            const params = { owner: 'microsoft', repo: 'playwright' };
+            const head = `microsoft:${process.env.BRANCH_NAME}`;
+            const { data: open } = await github.rest.pulls.list({ ...params, state: 'open', head });
+            if (open.length) {
+              await github.rest.pulls.update({ ...params, pull_number: open[0].number, body });
+              return;
+            }
+            await github.rest.pulls.create({
+              ...params,
+              head,
+              base: 'main',
+              title: process.env.TITLE,
+              body,
+            });

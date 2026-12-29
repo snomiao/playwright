@@ -16,7 +16,7 @@
 
 // @ts-check
 const path = require('path');
-const devices = require('../../packages/playwright-core/lib/server/deviceDescriptorsSource.json');
+const devices = require('../../packages/isomorphic/deviceDescriptorsSource.json');
 const md = require('../markdown');
 const docs = require('../doclint/documentation');
 const PROJECT_DIR = path.join(__dirname, '..', '..');
@@ -249,6 +249,7 @@ class TypesGenerator {
         params,
         eventName,
         comment: value.comment,
+        options: value.argsArray.find(arg => arg.name === 'options'),
       });
     }
     return descriptions;
@@ -268,12 +269,13 @@ class TypesGenerator {
     }
     const indent = exportMembersAsGlobals ? '' : '  ';
     for (const method of ['on', 'once', 'addListener', 'removeListener', 'off', 'prependListener']) {
-      for (const { eventName, params, comment } of eventDescriptions) {
+      for (const { eventName, params, comment, options } of eventDescriptions) {
         if ((method === 'on' || method === 'addListener' || method === 'prependListener') && comment)
           parts.push(this.writeComment(comment, indent));
         else
           parts.push(this.writeComment(commentForMethod[method], indent));
-        parts.push(`  ${method}(event: '${eventName}', listener: (${params}) => any): this;\n`);
+        const listenerOptions = options && !['removeListener', 'off'].includes(method) ? `, options?: ${this.stringifyComplexType(options.type, 'in', indent, [classDesc.name, eventName, 'options'])}` : '';
+        parts.push(`  ${method}(event: '${eventName}', listener: (${params}) => any${listenerOptions}): this;\n`);
       }
     }
 
@@ -288,7 +290,7 @@ class TypesGenerator {
         for (const { eventName, params, comment, type } of eventDescriptions) {
           if (comment)
             parts.push(this.writeComment(comment, indent));
-          parts.push(`  ${member.alias}(event: '${eventName}', optionsOrPredicate?: { predicate?: (${params}) => boolean | Promise<boolean>, timeout?: number } | ((${params}) => boolean | Promise<boolean>)): Promise<${type}>;\n`);
+          parts.push(`  ${member.alias}(event: '${eventName}', optionsOrPredicate?: { predicate?: (${params}) => boolean | Promise<boolean>, timeout?: number, signal?: AbortSignal } | ((${params}) => boolean | Promise<boolean>)): Promise<${type}>;\n`);
         }
 
         return parts.join('\n');
@@ -298,14 +300,19 @@ class TypesGenerator {
       let type = this.stringifyComplexType(member.type, 'out', indent, [classDesc.name, member.alias]);
       if (member.async)
         type = `Promise<${type}>`;
+      let typeParams = '';
+      if (type === 'Promise<APIResponse>') {
+        typeParams = '<T = any>';
+        type = 'Promise<APIResponse<T>>';
+      }
       // do this late, because we still want object definitions for overridden types
       if (!this.hasOwnMethod(classDesc, member))
         return '';
       if (exportMembersAsGlobals) {
-        const memberType = member.kind === 'method' ? `${args} => ${type}` : type;
+        const memberType = member.kind === 'method' ? `${typeParams}${args} => ${type}` : type;
         return `${jsdoc}${exportMembersAsGlobals ? 'export const ' : ''}${member.alias}: ${memberType};`
       }
-      return `${jsdoc}${member.alias}${member.required ? '' : '?'}${args}: ${type};`
+      return `${jsdoc}${member.alias}${member.required ? '' : '?'}${typeParams}${args}: ${type};`
     }).filter(x => x).join('\n\n'));
     return parts.join('\n') + '\n';
   }
@@ -521,6 +528,9 @@ class TypesGenerator {
       doNotGenerate: new Set([
         ...assertionClasses,
       ]),
+      ignoreMissing: new Set([
+        'ConnectOverCDPTransport',
+      ]),
     });
     let types = await generator.generateTypes(path.join(__dirname, 'overrides.d.ts'));
     const namedDevices = Object.keys(devices).map(name => `  ${JSON.stringify(name)}: DeviceDescriptor;`).join('\n');
@@ -578,7 +588,9 @@ class TypesGenerator {
         'Matchers',
         'PlaywrightWorkerArgs.playwright',
         'PlaywrightWorkerOptions.defaultBrowserType',
+        'PlaywrightWorkerOptions.reuseContext',
         'Project',
+        'Stories',
       ]),
       doNotExportClassNames: assertionClasses,
     });

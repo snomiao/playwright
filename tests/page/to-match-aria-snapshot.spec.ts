@@ -17,14 +17,14 @@
 import { stripAnsi } from '../config/utils';
 import { test, expect } from './pageTest';
 
-test('should match page', async ({ page }) => {
+test('AR-107 should match page', async ({ page }) => {
   await page.setContent(`<h1>title</h1>`);
   await expect(page).toMatchAriaSnapshot(`
     - heading "title"
   `);
 });
 
-test('should match page complex', async ({ page }) => {
+test('AR-108 should match page complex', async ({ page }) => {
   await page.setContent(`
     <h1>Microsoft</h1>
     <div>Open source projects and samples from Microsoft</div>
@@ -43,14 +43,14 @@ test('should match page complex', async ({ page }) => {
   `);
 });
 
-test('should match page with not', async ({ page }) => {
+test('AR-109 should match page with not', async ({ page }) => {
   await page.setContent(`<h1>title</h1>`);
   await expect(page).not.toMatchAriaSnapshot(`
     - heading "wrong"
   `);
 });
 
-test('should fail page with timeout', async ({ page }) => {
+test('AR-110 should fail page with timeout', async ({ page }) => {
   await page.setContent(`<h1>title</h1>`);
   const e = await expect(page).toMatchAriaSnapshot(`
     - heading "wrong"
@@ -60,14 +60,14 @@ test('should fail page with timeout', async ({ page }) => {
   expect(stripAnsi(e.message)).not.toContain('Locator');
 });
 
-test('should match', async ({ page }) => {
+test('AR-111 should match', async ({ page }) => {
   await page.setContent(`<h1>title</h1>`);
   await expect(page).toMatchAriaSnapshot(`
     - heading "title"
   `);
 });
 
-test('should match in list', async ({ page }) => {
+test('AR-112 should match in list', async ({ page }) => {
   await page.setContent(`
     <h1>title</h1>
     <h1>title 2</h1>
@@ -77,7 +77,7 @@ test('should match in list', async ({ page }) => {
   `);
 });
 
-test('should match list with accessible name', async ({ page }) => {
+test('AR-113 should match list with accessible name', async ({ page }) => {
   await page.setContent(`
     <ul aria-label="my list">
       <li>one</li>
@@ -91,7 +91,7 @@ test('should match list with accessible name', async ({ page }) => {
   `);
 });
 
-test('should match deep item', async ({ page }) => {
+test('AR-114 should match deep item', async ({ page }) => {
   await page.setContent(`
     <div>
       <h1>title</h1>
@@ -103,7 +103,7 @@ test('should match deep item', async ({ page }) => {
   `);
 });
 
-test('should match complex', async ({ page }) => {
+test('AR-115 should match complex', async ({ page }) => {
   await page.setContent(`
     <ul>
       <li>
@@ -118,7 +118,7 @@ test('should match complex', async ({ page }) => {
   `);
 });
 
-test('should match regex', async ({ page }) => {
+test('AR-116 should match regex', async ({ page }) => {
   {
     await page.setContent(`<h1>Issues 12</h1>`);
     await expect(page).toMatchAriaSnapshot(`
@@ -145,7 +145,21 @@ test('should match regex', async ({ page }) => {
   }
 });
 
-test('should allow text nodes', async ({ page }) => {
+test('AR-179 should distinguish empty and omitted accessible names', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44818' } }, async ({ page }) => {
+  await page.setContent('<button>Send</button><button></button>');
+  const named = page.getByRole('button', { name: 'Send' });
+  const unnamed = page.getByRole('button', { name: '', exact: true });
+
+  await expect(named).toMatchAriaSnapshot('- button');
+  await expect(unnamed).toMatchAriaSnapshot('- button');
+  await expect.soft(named).not.toMatchAriaSnapshot('- button ""', { timeout: 500 });
+  await expect(unnamed).toMatchAriaSnapshot('- button ""');
+  await expect.soft(unnamed).toMatchAriaSnapshot('- button /^$/', { timeout: 500 });
+  await expect(named).not.toMatchAriaSnapshot('- button /^$/');
+  await expect(unnamed).not.toMatchAriaSnapshot('- button /.+/');
+});
+
+test('AR-117 should allow text nodes', async ({ page }) => {
   await page.setContent(`
     <h1>Microsoft</h1>
     <div>Open source projects and samples from Microsoft</div>
@@ -157,7 +171,7 @@ test('should allow text nodes', async ({ page }) => {
   `);
 });
 
-test('details visibility', async ({ page }) => {
+test('AR-118 details visibility', async ({ page }) => {
   await page.setContent(`
     <details>
       <summary>Summary</summary>
@@ -170,7 +184,7 @@ test('details visibility', async ({ page }) => {
   `);
 });
 
-test('checked attribute', async ({ page }) => {
+test('AR-119 checked attribute', async ({ page }) => {
   await page.setContent(`
     <input type='checkbox' checked />
   `);
@@ -211,7 +225,20 @@ test('checked attribute', async ({ page }) => {
   }
 });
 
-test('disabled attribute', async ({ page }) => {
+test('AR-178 active attribute', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44797' } }, async ({ page }) => {
+  await page.setContent('<button>Save</button><button>Cancel</button>');
+  const save = page.getByRole('button', { name: 'Save' });
+  await save.focus();
+  await expect(save).toMatchAriaSnapshot('- button "Save" [active]');
+  await expect(save).toMatchAriaSnapshot('- button "Save" [active=true]');
+
+  await page.getByRole('button', { name: 'Cancel' }).focus();
+  await expect(save).not.toBeFocused();
+  await expect(save).toMatchAriaSnapshot('- button "Save" [active=false]');
+  await expect(save).not.toMatchAriaSnapshot('- button "Save" [active]', { timeout: 500 });
+});
+
+test('AR-120 disabled attribute', async ({ page }) => {
   await page.setContent(`
     <button disabled>Click me</button>
   `);
@@ -244,7 +271,7 @@ test('disabled attribute', async ({ page }) => {
   }
 });
 
-test('expanded attribute', async ({ page }) => {
+test('AR-121 expanded attribute', async ({ page }) => {
   await page.setContent(`
     <button aria-expanded="true">Toggle</button>
   `);
@@ -277,7 +304,7 @@ test('expanded attribute', async ({ page }) => {
   }
 });
 
-test('level attribute', async ({ page }) => {
+test('AR-122 level attribute', async ({ page }) => {
   await page.setContent(`
     <h2>Section Title</h2>
   `);
@@ -306,7 +333,7 @@ test('level attribute', async ({ page }) => {
   }
 });
 
-test('pressed attribute', async ({ page }) => {
+test('AR-123 pressed attribute', async ({ page }) => {
   await page.setContent(`
     <button aria-pressed="true">Like</button>
   `);
@@ -356,7 +383,7 @@ test('pressed attribute', async ({ page }) => {
   }
 });
 
-test('selected attribute', async ({ page }) => {
+test('AR-124 selected attribute', async ({ page }) => {
   await page.setContent(`
     <table>
       <tr aria-selected="true">
@@ -422,7 +449,7 @@ Call log:
   }
 });
 
-test('integration test', async ({ page }) => {
+test('AR-125 integration test', async ({ page }) => {
   await page.setContent(`
     <h1>Microsoft</h1>
     <div>Open source projects and samples from Microsoft</div>
@@ -467,7 +494,7 @@ test('integration test', async ({ page }) => {
   `);
 });
 
-test('integration test 2', async ({ page }) => {
+test('AR-126 integration test 2', async ({ page }) => {
   await page.setContent(`
     <div>
       <header>
@@ -481,7 +508,7 @@ test('integration test 2', async ({ page }) => {
   `);
 });
 
-test('expected formatter', async ({ page }) => {
+test('AR-127 expected formatter', async ({ page }) => {
   await page.setContent(`
     <div>
       <header>
@@ -514,7 +541,7 @@ Call log:
 `);
 });
 
-test('should unpack escaped names', async ({ page }) => {
+test('AR-128 should unpack escaped names', async ({ page }) => {
   {
     await page.setContent(`
       <button>Click: me</button>
@@ -602,39 +629,58 @@ test('should unpack escaped names', async ({ page }) => {
   }
 });
 
-test('should report error in YAML', async ({ page }) => {
+test('AR-129 should report error in YAML', async ({ page }) => {
   await page.setContent(`<h1>title</h1>`);
 
   {
     const error = await expect(page).toMatchAriaSnapshot(`
       heading "title"
     `).catch(e => e);
-    expect.soft(error.message).toBe(`expect.toMatchAriaSnapshot: Aria snapshot must be a YAML sequence, elements starting with " -"`);
+    expect.soft(stripAnsi(error.message)).toBe(`expect(page).toMatchAriaSnapshot(expected) failed
+
+Expected: "heading \\"title\\""
+Error: Aria snapshot must be a YAML sequence, elements starting with " -"
+
+Call log:
+  - Expect "toMatchAriaSnapshot" with timeout 10000ms
+`);
   }
 
   {
     const error = await expect(page).toMatchAriaSnapshot(`
       - heading: a:
     `).catch(e => e);
-    expect.soft(error.message).toBe(`expect.toMatchAriaSnapshot: Nested mappings are not allowed in compact mappings at line 1, column 12:
+    expect.soft(stripAnsi(error.message)).toBe(`expect(page).toMatchAriaSnapshot(expected) failed
+
+Expected: "- heading: a:"
+Error: Nested mappings are not allowed in compact mappings at line 1, column 12:
 
 - heading: a:
            ^
+
+Call log:
+  - Expect "toMatchAriaSnapshot" with timeout 10000ms
 `);
   }
 });
 
-test('should report error in YAML keys', async ({ page }) => {
+test('AR-130 should report error in YAML keys', async ({ page }) => {
   await page.setContent(`<h1>title</h1>`);
 
   {
     const error = await expect(page).toMatchAriaSnapshot(`
       - heading "title
     `).catch(e => e);
-    expect.soft(error.message).toBe(`expect.toMatchAriaSnapshot: Unterminated string:
+    expect.soft(stripAnsi(error.message)).toBe(`expect(page).toMatchAriaSnapshot(expected) failed
+
+Expected: "- heading \\"title"
+Error: Unterminated string:
 
 heading "title
               ^
+
+Call log:
+  - Expect "toMatchAriaSnapshot" with timeout 10000ms
 `);
   }
 
@@ -642,10 +688,16 @@ heading "title
     const error = await expect(page).toMatchAriaSnapshot(`
       - heading /title
     `).catch(e => e);
-    expect.soft(error.message).toBe(`expect.toMatchAriaSnapshot: Unterminated regex:
+    expect.soft(stripAnsi(error.message)).toBe(`expect(page).toMatchAriaSnapshot(expected) failed
+
+Expected: "- heading /title"
+Error: Unterminated regex:
 
 heading /title
               ^
+
+Call log:
+  - Expect "toMatchAriaSnapshot" with timeout 10000ms
 `);
   }
 
@@ -653,10 +705,16 @@ heading /title
     const error = await expect(page).toMatchAriaSnapshot(`
       - heading [level=a]
     `).catch(e => e);
-    expect.soft(error.message).toBe(`expect.toMatchAriaSnapshot: Value of "level" attribute must be a number:
+    expect.soft(stripAnsi(error.message)).toBe(`expect(page).toMatchAriaSnapshot(expected) failed
+
+Expected: "- heading [level=a]"
+Error: Value of "level" attribute must be a number:
 
 heading [level=a]
                ^
+
+Call log:
+  - Expect "toMatchAriaSnapshot" with timeout 10000ms
 `);
   }
 
@@ -664,10 +722,16 @@ heading [level=a]
     const error = await expect(page).toMatchAriaSnapshot(`
       - heading [expanded=FALSE]
     `).catch(e => e);
-    expect.soft(error.message).toBe(`expect.toMatchAriaSnapshot: Value of "expanded" attribute must be a boolean:
+    expect.soft(stripAnsi(error.message)).toBe(`expect(page).toMatchAriaSnapshot(expected) failed
+
+Expected: "- heading [expanded=FALSE]"
+Error: Value of "expanded" attribute must be a boolean:
 
 heading [expanded=FALSE]
                   ^
+
+Call log:
+  - Expect "toMatchAriaSnapshot" with timeout 10000ms
 `);
   }
 
@@ -675,10 +739,16 @@ heading [expanded=FALSE]
     const error = await expect(page).toMatchAriaSnapshot(`
       - heading [checked=foo]
     `).catch(e => e);
-    expect.soft(error.message).toBe(`expect.toMatchAriaSnapshot: Value of "checked" attribute must be a boolean or "mixed":
+    expect.soft(stripAnsi(error.message)).toBe(`expect(page).toMatchAriaSnapshot(expected) failed
+
+Expected: "- heading [checked=foo]"
+Error: Value of "checked" attribute must be a boolean or "mixed":
 
 heading [checked=foo]
                  ^
+
+Call log:
+  - Expect "toMatchAriaSnapshot" with timeout 10000ms
 `);
   }
 
@@ -686,10 +756,16 @@ heading [checked=foo]
     const error = await expect(page).toMatchAriaSnapshot(`
       - heading [level=]
     `).catch(e => e);
-    expect.soft(error.message).toBe(`expect.toMatchAriaSnapshot: Value of "level" attribute must be a number:
+    expect.soft(stripAnsi(error.message)).toBe(`expect(page).toMatchAriaSnapshot(expected) failed
+
+Expected: "- heading [level=]"
+Error: Value of "level" attribute must be a number:
 
 heading [level=]
                ^
+
+Call log:
+  - Expect "toMatchAriaSnapshot" with timeout 10000ms
 `);
   }
 
@@ -697,10 +773,16 @@ heading [level=]
     const error = await expect(page).toMatchAriaSnapshot(`
       - heading [bogus]
     `).catch(e => e);
-    expect.soft(error.message).toBe(`expect.toMatchAriaSnapshot: Unsupported attribute [bogus]:
+    expect.soft(stripAnsi(error.message)).toBe(`expect(page).toMatchAriaSnapshot(expected) failed
+
+Expected: "- heading [bogus]"
+Error: Unsupported attribute [bogus]:
 
 heading [bogus]
          ^
+
+Call log:
+  - Expect "toMatchAriaSnapshot" with timeout 10000ms
 `);
   }
 
@@ -708,15 +790,21 @@ heading [bogus]
     const error = await expect(page).toMatchAriaSnapshot(`
       - heading invalid
     `).catch(e => e);
-    expect.soft(error.message).toBe(`expect.toMatchAriaSnapshot: Unexpected input:
+    expect.soft(stripAnsi(error.message)).toBe(`expect(page).toMatchAriaSnapshot(expected) failed
+
+Expected: "- heading invalid"
+Error: Unexpected input:
 
 heading invalid
         ^
+
+Call log:
+  - Expect "toMatchAriaSnapshot" with timeout 10000ms
 `);
   }
 });
 
-test('call log should contain actual snapshot', async ({ page }) => {
+test('AR-131 call log should contain actual snapshot', async ({ page }) => {
   await page.setContent(`<h1>todos</h1>`);
   const error = await expect(page).toMatchAriaSnapshot(`
     - heading "wrong"
@@ -725,7 +813,7 @@ test('call log should contain actual snapshot', async ({ page }) => {
   expect(stripAnsi(error.message)).toContain(`unexpected value "- heading "todos" [level=1]"`);
 });
 
-test('should parse attributes', async ({ page }) => {
+test('AR-132 should parse attributes', async ({ page }) => {
   {
     await page.setContent(`
       <button aria-pressed="mixed">hello world</button>
@@ -745,7 +833,7 @@ test('should parse attributes', async ({ page }) => {
   }
 });
 
-test('should not unshift actual template text', async ({ page }) => {
+test('AR-133 should not unshift actual template text', async ({ page }) => {
   await page.setContent(`
     <h1>title</h1>
     <h1>title 2</h1>
@@ -759,7 +847,7 @@ test('should not unshift actual template text', async ({ page }) => {
 - heading "title 2" [level=1]`);
 });
 
-test('should not match what is not matched', async ({ page }) => {
+test('AR-134 should not match what is not matched', async ({ page }) => {
   await page.setContent(`<p>Text</p>`);
   const error = await expect(page).toMatchAriaSnapshot(`
     - paragraph:
@@ -771,7 +859,7 @@ test('should not match what is not matched', async ({ page }) => {
 + - paragraph: Text`);
 });
 
-test('should match url', async ({ page }) => {
+test('AR-135 should match url', async ({ page }) => {
   await page.setContent(`
     <a href='https://example.com'>Link</a>
   `);
@@ -782,7 +870,7 @@ test('should match url', async ({ page }) => {
   `);
 });
 
-test('should detect unexpected children: equal', async ({ page }) => {
+test('AR-136 should detect unexpected children: equal', async ({ page }) => {
   await page.setContent(`
     <ul>
       <li>One</li>
@@ -808,7 +896,7 @@ test('should detect unexpected children: equal', async ({ page }) => {
   expect(stripAnsi(e.message)).toContain('+   - listitem: Two');
 });
 
-test('should detect unexpected children: deep-equal', async ({ page }) => {
+test('AR-137 should detect unexpected children: deep-equal', async ({ page }) => {
   await page.setContent(`
     <ul>
       <li>
@@ -847,7 +935,7 @@ test('should detect unexpected children: deep-equal', async ({ page }) => {
   expect(stripAnsi(e.message)).toContain('+       - listitem: \"1.2\"');
 });
 
-test('should allow restoring contain mode inside deep-equal', async ({ page }) => {
+test('AR-138 should allow restoring contain mode inside deep-equal', async ({ page }) => {
   await page.setContent(`
     <ul>
       <li>
@@ -880,7 +968,7 @@ test('should allow restoring contain mode inside deep-equal', async ({ page }) =
   `);
 });
 
-test('top-level deep-equal', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/36456' } }, async ({ page }) => {
+test('AR-139 top-level deep-equal', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/36456' } }, async ({ page }) => {
   await page.setContent(`
     <ul>
       <li>
@@ -909,7 +997,7 @@ test('top-level deep-equal', { annotation: { type: 'issue', description: 'https:
 });
 
 
-test('generated snapshot includes text children when name is longer than text', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/40079' } }, async ({ page }) => {
+test('AR-140 generated snapshot includes text children when name is longer than text', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/40079' } }, async ({ page }) => {
   await page.setContent(`
     <section>
       <div role="progressbar" aria-label="Alpha Beta" aria-valuenow="7" aria-valuemin="0" aria-valuemax="10">
@@ -924,7 +1012,7 @@ test('generated snapshot includes text children when name is longer than text', 
   `);
 });
 
-test('treat bad regex as a string', async ({ page }) => {
+test('AR-141 treat bad regex as a string', async ({ page }) => {
   await page.setContent(`<a href="/foo">Log in</a>`);
   const error = await expect(page).toMatchAriaSnapshot(`
     - link "Log in":
@@ -933,4 +1021,72 @@ test('treat bad regex as a string', async ({ page }) => {
   expect(stripAnsi(error.message)).toContain('expect(page).toMatchAriaSnapshot(expected) failed');
   expect(stripAnsi(error.message)).toContain('-   - /url: /[a/');
   expect(stripAnsi(error.message)).toContain('+   - /url: /foo');
+});
+
+test('AR-142 invalid attribute', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/34839' } }, async ({ page }) => {
+  await page.setContent(`
+    <input type="text" aria-label="Email" aria-invalid="true" value="not-an-email">
+    <input type="text" aria-label="Name" value="Alice">
+  `);
+
+  await expect(page).toMatchAriaSnapshot(`
+    - textbox "Email" [invalid]: not-an-email
+    - textbox "Name": Alice
+  `);
+
+  await expect(page).toMatchAriaSnapshot(`
+    - textbox "Email" [invalid=true]: not-an-email
+    - textbox "Name" [invalid=false]: Alice
+  `);
+
+  // `aria-invalid="grammar"` and `aria-invalid="spelling"` surface their underlying value.
+  await page.setContent(`
+    <input type="text" aria-label="Bio" aria-invalid="grammar">
+    <input type="text" aria-label="Note" aria-invalid="spelling">
+    <input type="text" aria-label="Mixed-case grammar" aria-invalid="Grammar">
+    <input type="text" aria-label="Mixed-case spelling" aria-invalid="Spelling">
+  `);
+  await expect(page).toMatchAriaSnapshot(`
+    - textbox "Bio" [invalid=grammar]
+    - textbox "Note" [invalid=spelling]
+    - textbox "Mixed-case grammar" [invalid=grammar]
+    - textbox "Mixed-case spelling" [invalid=spelling]
+  `);
+
+  // A `grammar` value is distinct from a plain `true` invalid state.
+  const error = await expect(page).toMatchAriaSnapshot(`
+    - textbox "Bio" [invalid]
+  `, { timeout: 1 }).catch(e => e);
+  expect(stripAnsi(error.message)).toContain('[invalid=grammar]');
+
+  // Any other non-false value falls back to `true`.
+  await page.setContent(`<input type="text" aria-label="Zip" aria-invalid="garbage">`);
+  await expect(page).toMatchAriaSnapshot(`
+    - textbox "Zip" [invalid]
+  `);
+});
+
+test('AR-175 should match placeholder', async ({ page }) => {
+  await page.setContent(`<input aria-label="Email" placeholder="you@example.com">`);
+  await expect(page).toMatchAriaSnapshot(`
+    - textbox "Email":
+      - /placeholder: you@example.com
+  `);
+  await expect(page).toMatchAriaSnapshot(`
+    - textbox "Email":
+      - /placeholder: /you@.*/
+  `);
+  await expect(page).not.toMatchAriaSnapshot(`
+    - textbox "Email":
+      - /placeholder: wrong
+  `, { timeout: 1000 });
+});
+
+test('AR-176 should report unknown property', async ({ page }) => {
+  await page.setContent(`<a href="https://example.com">Link</a>`);
+  const error = await expect(page).toMatchAriaSnapshot(`
+    - link "Link":
+      - /ulr: https://example.com
+  `).catch(e => e);
+  expect(stripAnsi(error.message)).toContain(`Error: Unknown property "/ulr", expected "/url", "/placeholder" or "/children"`);
 });

@@ -23,7 +23,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { startMcpHttpServer } from './http';
 import { toMcpTool } from './tool';
 
-import type { CallToolResult, CallToolRequest, Root } from '@modelcontextprotocol/sdk/types.js';
+import type { CallToolResult, CallToolRequest, Root, Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 export type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 export type { Tool, CallToolResult, CallToolRequest, Root } from '@modelcontextprotocol/sdk/types.js';
@@ -36,34 +36,17 @@ const serverDebugResponse = debug('pw:mcp:server:response');
 export type ClientInfo = {
   cwd: string;
   clientName: string;
+  // Only for HTTP, where one server has many clients. Stdio has one client and no id.
+  clientId?: string;
 };
-
-class BackendManager {
-  private _backends = new Map<ServerBackend, ServerBackendFactory>();
-
-  async createBackend(factory: ServerBackendFactory, clientInfo: ClientInfo): Promise<ServerBackend> {
-    const backend = await factory.create(clientInfo);
-    await backend.initialize?.(clientInfo);
-    this._backends.set(backend, factory);
-    return backend;
-  }
-
-  async disposeBackend(backend: ServerBackend) {
-    const factory = this._backends.get(backend);
-    if (!factory)
-      return;
-    await backend.dispose?.();
-    await factory.disposed(backend).catch(serverDebug);
-    this._backends.delete(backend);
-  }
-}
-
-const backendManager = new BackendManager();
 
 export interface ServerBackend {
   initialize?(clientInfo: ClientInfo): Promise<void>;
-  callTool(name: string, args: CallToolRequest['params']['arguments'], signal: AbortSignal): Promise<CallToolResult & { isClose?: boolean }>;
+  callTool(name: string, args: CallToolRequest['params']['arguments'], signal: AbortSignal): Promise<CallToolResult>;
+  dynamicTools?(): Tool[];
+  on?(event: 'dynamictoolschange', listener: () => void): void;
   dispose?(): Promise<void>;
+  once(event: 'disconnected', listener: () => void): void;
 }
 
 export type ServerBackendFactory = {
@@ -71,30 +54,34 @@ export type ServerBackendFactory = {
   nameInConfig: string;
   version: string;
   toolSchemas: ToolSchema<any>[];
+  ignoreRoots?: boolean;
   create: (clientInfo: ClientInfo) => Promise<ServerBackend>;
-  disposed: (backend: ServerBackend) => Promise<void>;
 };
 
-export async function connect(factory: ServerBackendFactory, transport: Transport, runHeartbeat: boolean) {
-  const server = createServer(factory.name, factory.version, factory, runHeartbeat);
+export async function connect(factory: ServerBackendFactory, transport: Transport, transportInitialized: Promise<void>, runHeartbeat: boolean, clientId?: string) {
+  const server = createServer(factory.name, factory.version, factory, transportInitialized, runHeartbeat, clientId);
   await server.connect(transport);
 }
 
-export function createServer(name: string, version: string, factory: ServerBackendFactory, runHeartbeat: boolean): ServerType {
+export function createServer(name: string, version: string, factory: ServerBackendFactory, transportInitialized: Promise<void>, runHeartbeat: boolean, clientId?: string): ServerType {
   const server = new Server({ name, version }, {
     capabilities: {
-      tools: {},
+      tools: { listChanged: true },
     }
   });
 
+  let backendPromise: Promise<ServerBackend> | undefined;
+  let heartbeatStarted = false;
+
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     serverDebug('listTools');
-    return { tools: factory.toolSchemas.map(s => toMcpTool(s)) };
+    const tools = factory.toolSchemas.map(s => toMcpTool(s));
+    const backend = await backendPromise?.catch(() => undefined);
+    tools.push(...backend?.dynamicTools?.() ?? []);
+    return { tools };
   });
 
-  let backendPromise: Promise<ServerBackend> | undefined;
-
-  const onClose = () => backendPromise?.then(b => backendManager.disposeBackend(b)).catch(serverDebug);
+  const onClose = () => backendPromise?.then(b => b.dispose?.()).catch(serverDebug);
   addServerListener(server, 'close', onClose);
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
@@ -102,20 +89,31 @@ export function createServer(name: string, version: string, factory: ServerBacke
 
     try {
       if (!backendPromise) {
-        backendPromise = initializeServer(server, factory, runHeartbeat).catch(e => {
-          backendPromise = undefined;
+        const promise = initializeServer(server, factory, transportInitialized, clientId).then(backend => {
+          backend.on?.('dynamictoolschange', () => {
+            if (backendPromise === promise)
+              void server.sendToolListChanged().catch(serverDebug);
+          });
+          backend.once('disconnected', () => {
+            if (backendPromise === promise)
+              backendPromise = undefined;
+            void backend.dispose?.().catch(serverDebug);
+          });
+          if (runHeartbeat && !heartbeatStarted) {
+            heartbeatStarted = true;
+            void transportInitialized.then(() => startHeartbeat(server));
+          }
+          return backend;
+        }).catch(e => {
+          if (backendPromise === promise)
+            backendPromise = undefined;
           throw e;
         });
+        backendPromise = promise;
       }
 
       const backend = await backendPromise;
       const toolResult = await backend.callTool(request.params.name, request.params.arguments || {}, extra.signal);
-      if (toolResult.isClose) {
-        await backendManager.disposeBackend(backend).catch(serverDebug);
-        backendPromise = undefined;
-        delete toolResult.isClose;
-      }
-
       const mergedResult = mergeTextParts(toolResult);
       serverDebugResponse('callResult', mergedResult);
       return mergedResult;
@@ -129,10 +127,11 @@ export function createServer(name: string, version: string, factory: ServerBacke
   return server;
 }
 
-const initializeServer = async (server: ServerType, factory: ServerBackendFactory, runHeartbeat: boolean): Promise<ServerBackend> => {
+const initializeServer = async (server: ServerType, factory: ServerBackendFactory, transportInitialized: Promise<void>, clientId: string | undefined): Promise<ServerBackend> => {
   const capabilities = server.getClientCapabilities();
   let clientRoots: Root[] = [];
-  if (capabilities?.roots) {
+  if (capabilities?.roots && !factory.ignoreRoots) {
+    await Promise.race([transportInitialized, new Promise<void>(f => setTimeout(f, 5000))]);
     const { roots } = await server.listRoots().catch(e => {
       serverDebug(e);
       return { roots: [] };
@@ -143,19 +142,40 @@ const initializeServer = async (server: ServerType, factory: ServerBackendFactor
   const clientInfo: ClientInfo = {
     cwd: firstRootPath(clientRoots),
     clientName: server.getClientVersion()?.name ?? 'Playwright MCP',
+    clientId,
   };
 
-  const backend = await backendManager.createBackend(factory, clientInfo);
-  if (runHeartbeat)
-    startHeartbeat(server);
+  const backend = await factory.create(clientInfo);
+  try {
+    await backend.initialize?.(clientInfo);
+  } catch (error) {
+    await backend.dispose?.().catch(serverDebug);
+    throw error;
+  }
   return backend;
 };
 
+const defaultPingTimeout = 5000;
+
+const pingTimeout = (): number => {
+  const value = process.env.PLAYWRIGHT_MCP_PING_TIMEOUT_MS;
+  if (value === undefined)
+    return defaultPingTimeout;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed))
+    return defaultPingTimeout;
+  return parsed;
+};
+
 const startHeartbeat = (server: ServerType) => {
+  const timeout = pingTimeout();
+  if (timeout <= 0)
+    return;
+
   const beat = () => {
     Promise.race([
       server.ping(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('ping timeout')), 5000)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('ping timeout')), timeout)),
     ]).then(() => {
       setTimeout(beat, 3000);
     }).catch(() => {
@@ -177,10 +197,9 @@ function addServerListener(server: ServerType, event: 'close' | 'initialized', l
 export async function start(serverBackendFactory: ServerBackendFactory, options: { host?: string; port?: number, allowedHosts?: string[], socketPath?: string } = {}) {
   if (options.port === undefined) {
     const transport = new StdioServerTransport();
-    // The SDK's StdioServerTransport doesn't detect peer disconnect — it never listens for stdin
-    // end-of-stream. Wire it up so callTool requests can be cancelled when the client goes away.
-    process.stdin.on('end', () => void transport.close());
-    await connect(serverBackendFactory, transport, false);
+    // Do not close the transport on stdin end. The exit watchdog closes the browsers on stdin
+    // close, and closing a browser that is already closing force-kills it.
+    await connect(serverBackendFactory, transport, Promise.resolve(), false);
     return;
   }
 

@@ -19,7 +19,7 @@ import { browserTest as it, expect } from '../config/browserTest';
 import { attachFrame } from '../config/utils';
 import { chromiumVersionLessThan } from '../config/utils';
 
-it('should work', async ({ browser, server }) => {
+it('UA-001 should work', async ({ browser, server }) => {
   {
     const context = await browser.newContext();
     const page = await context.newPage();
@@ -38,7 +38,51 @@ it('should work', async ({ browser, server }) => {
   }
 });
 
-it('should work for subframes', async ({ browser, server }) => {
+it('UA-007 should preserve custom user agent in route.fetch', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/43597' },
+}, async ({ contextFactory, server }) => {
+  const context = await contextFactory({ userAgent: 'my-custom-user-agent' });
+  const page = await context.newPage();
+  await page.route('**/empty.html', async route => {
+    await route.fulfill({ response: await route.fetch() });
+  });
+  const [request, serverRequest] = await Promise.all([
+    page.waitForRequest(server.EMPTY_PAGE),
+    server.waitForRequest('/empty.html'),
+    page.goto(server.EMPTY_PAGE),
+  ]);
+  expect.soft(request.headers()['user-agent']).toBe('my-custom-user-agent');
+  expect(serverRequest.headers['user-agent']).toBe('my-custom-user-agent');
+});
+
+it('UA-008 should change user agent for existing and new pages', {
+  annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright-mcp/issues/1915' },
+}, async ({ contextFactory, browser, server }) => {
+  const context = await contextFactory({ userAgent: 'original-user-agent' });
+  const page = await context.newPage();
+  await page.goto(server.EMPTY_PAGE);
+  const defaultUserAgent = browser.userAgent();
+  await context.setUserAgent('updated-user-agent');
+  expect(await page.evaluate(() => navigator.userAgent)).toBe('updated-user-agent');
+
+  const newPage = await context.newPage();
+  for (const p of [page, newPage]) {
+    const [request] = await Promise.all([
+      server.waitForRequest('/empty.html'),
+      p.goto(server.EMPTY_PAGE),
+    ]);
+    expect(request.headers['user-agent']).toBe('updated-user-agent');
+    expect(await p.evaluate(() => navigator.userAgent)).toBe('updated-user-agent');
+  }
+  const [request] = await Promise.all([
+    server.waitForRequest('/empty.html'),
+    context.request.get(server.EMPTY_PAGE),
+  ]);
+  expect(request.headers['user-agent']).toBe('updated-user-agent');
+  expect(browser.userAgent()).toBe(defaultUserAgent);
+});
+
+it('UA-002 should work for subframes', async ({ browser, server }) => {
   {
     const context = await browser.newContext();
     const page = await context.newPage();
@@ -57,7 +101,7 @@ it('should work for subframes', async ({ browser, server }) => {
   }
 });
 
-it('should emulate device user-agent', async ({ browser, server, playwright }) => {
+it('UA-003 should emulate device user-agent', async ({ browser, server, playwright }) => {
   {
     const context = await browser.newContext();
     const page = await context.newPage();
@@ -74,7 +118,7 @@ it('should emulate device user-agent', async ({ browser, server, playwright }) =
   }
 });
 
-it('should make a copy of default options', async ({ browser, server }) => {
+it('UA-004 should make a copy of default options', async ({ browser, server }) => {
   const options = { userAgent: 'foobar' };
   const context = await browser.newContext(options);
   options.userAgent = 'wrong';
@@ -87,7 +131,7 @@ it('should make a copy of default options', async ({ browser, server }) => {
   await context.close();
 });
 
-it('custom user agent for download', async ({ server, contextFactory, browserVersion, browserName }) => {
+it('UA-005 custom user agent for download', async ({ server, contextFactory, browserVersion, browserName }) => {
   it.info().annotations.push({ type: 'issue', description: 'https://github.com/microsoft/playwright/issues/22843' });
   it.skip(browserName === 'chromium' && chromiumVersionLessThan(browserVersion, '116.0.0.0'), 'https://chromium-review.googlesource.com/c/chromium/src/+/4554578');
 
@@ -107,7 +151,7 @@ it('custom user agent for download', async ({ server, contextFactory, browserVer
   expect(req.headers['user-agent']).toBe('MyCustomUA');
 });
 
-it('should work for navigator.userAgentData and sec-ch-ua headers', async ({ playwright, browserName, browser, server }) => {
+it('UA-006 should work for navigator.userAgentData and sec-ch-ua headers', async ({ playwright, browserName, browser, server }) => {
   it.skip(browserName !== 'chromium', 'This API is Chromium-only');
 
   {

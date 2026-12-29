@@ -18,22 +18,21 @@
 import fs from 'fs';
 import { playwrightTest as test, expect } from '../config/browserTest';
 
-test('browserType.executablePath should work', async ({ browserType, channel, mode }) => {
+test('BT-001 browserType.executablePath should work', async ({ browserType, channel, mode }) => {
   test.skip(!!channel, 'We skip browser download when testing a channel');
-  test.skip(mode.startsWith('service'));
   test.skip(!!(browserType as any)._playwright._defaultLaunchOptions.executablePath, 'Skip with custom executable path');
 
   const executablePath = browserType.executablePath();
   expect(fs.existsSync(executablePath)).toBe(true);
 });
 
-test('browserType.name should work', async ({ browserType, browserName }) => {
+test('BT-002 browserType.name should work', async ({ browserType, browserName }) => {
   expect(browserType.name()).toBe(browserName);
 });
 
-test('should throw when trying to connect with not-chromium', async ({ browserType, browserName }) => {
-  test.skip(browserName === 'chromium');
+test('BT-003 should throw when trying to connect with not-chromium', async ({ browserType, browserName }) => {
+  test.skip(browserName === 'chromium' || browserName === 'webkit');
 
   const error = await browserType.connectOverCDP({ endpointURL: 'ws://foo' }).catch(e => e);
-  expect(error.message).toBe('Connecting over CDP is only supported in Chromium.');
+  expect(error.message).toBe('Connecting over CDP is only supported in Chromium and WebKit.');
 });

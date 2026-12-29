@@ -50,6 +50,9 @@ const scriptOptions = {
   wait: z.enum(['none']).optional().describe('none: return at once, without waiting for requests or a navigation that the script started.'),
 };
 
+// Minimist returns a string for a single occurrence and an array for repeated.
+const stringArrayArg = z.union([z.string(), z.array(z.string())]).transform(v => Array.isArray(v) ? v : [v]);
+
 // Navigation commands
 
 const open = declareCommand({
@@ -62,7 +65,10 @@ const open = declareCommand({
   options: z.object({
     browser: z.string().optional().describe('Browser or chrome channel to use, possible values: chrome, firefox, webkit, msedge.'),
     config: z.string().optional().describe('Path to the configuration file, defaults to .playwright/cli.config.json'),
+    device: z.string().optional().describe('Emulate a specific device, for example "iPhone 15".'),
     headed: z.boolean().optional().describe('Run browser in headed mode'),
+    ['idle-timeout']: numberArg.optional().describe('Shut the session down after this many milliseconds without a command. Defaults to one hour for headless browsers, never for headed ones. Pass 0 to disable.'),
+    mobile: z.boolean().optional().describe('Emulate a generic mobile device (Pixel 10 for Chromium, iPhone 17 for WebKit). Mobile pages are usually lighter, which saves tokens.'),
     persistent: z.boolean().optional().describe('Use persistent browser profile'),
     profile: z.string().optional().describe('Path to a persistent user data directory.'),
     ...navigationOptions,
@@ -79,11 +85,15 @@ const attach = declareCommand({
     name: z.string().optional().describe('Bound browser name to attach to'),
   }),
   options: z.object({
-    cdp: z.string().optional().describe('Connect to an existing browser via CDP endpoint URL.'),
+    cdp: z.string().optional().describe('Connect to an existing browser via CDP endpoint URL, or via a URL from "list --all", such as remote-debugging://chrome or extension://chrome.'),
     endpoint: z.string().optional().describe('Playwright browser server endpoint to attach to.'),
     extension: z.union([z.boolean(), z.string()]).optional().describe('Connect to browser extension, optionally specify browser name (e.g. --extension=chrome)'),
+    ['profile-dir-name']: z.string().optional().describe('With --extension, name of the profile directory to connect to, as shown by "list --all". Defaults to the Default profile directory.'),
     config: z.string().optional().describe('Path to the configuration file, defaults to .playwright/cli.config.json'),
-    session: z.string().optional().describe('Session name (defaults to bound browser name or "default")'),
+    session: z.string().optional().describe('Session name (defaults to bound browser name or "default"). With --extension, it is the title of the tab group.'),
+    ['session-color']: z.string().optional().describe('With --extension, color of the tab group of the session: blue, red, yellow, green, pink, purple, cyan or orange.'),
+    ['no-tab-group']: z.boolean().optional().describe('With --extension, do not put the tabs of the session into a tab group.'),
+    ['idle-timeout']: numberArg.optional().describe('Detach after this many milliseconds without a command. Attached browsers are never detached by default.'),
   }),
   toolName: 'browser_snapshot',
   toolParams: () => ({ filename: '<auto>' }),
@@ -103,6 +113,9 @@ const detach = declareCommand({
   description: 'Detach from an attached browser',
   category: 'core',
   args: z.object({}),
+  options: z.object({
+    ['close-tabs']: z.boolean().optional().describe('With --extension, close the tabs of the session before detaching.'),
+  }),
   toolName: '',
   toolParams: () => ({}),
 });
@@ -256,7 +269,7 @@ const click = declareCommand({
     button: z.string().optional().describe('Button to click, defaults to left'),
   }),
   options: z.object({
-    modifiers: z.array(z.string()).optional().describe('Modifier keys to press'),
+    modifiers: stringArrayArg.optional().describe('Modifier key to press (repeatable)'),
   }),
   toolName: 'browser_click',
   toolParams: ({ target, button, modifiers }) => ({ target, button, modifiers }),
@@ -271,7 +284,7 @@ const doubleClick = declareCommand({
     button: z.string().optional().describe('Button to click, defaults to left'),
   }),
   options: z.object({
-    modifiers: z.array(z.string()).optional().describe('Modifier keys to press'),
+    modifiers: stringArrayArg.optional().describe('Modifier key to press (repeatable)'),
   }),
   toolName: 'browser_click',
   toolParams: ({ target, button, modifiers }) => ({ target, button, modifiers, doubleClick: true }),
@@ -297,8 +310,8 @@ const drop = declareCommand({
     target: z.string().describe(elementTargetDescription),
   }),
   options: z.object({
-    path: z.union([z.string(), z.array(z.string())]).optional().transform(v => v ? (Array.isArray(v) ? v : [v]) : undefined).describe('Absolute path to a file to drop onto the element (repeatable)'),
-    data: z.union([z.string(), z.array(z.string())]).optional().transform(v => v ? (Array.isArray(v) ? v : [v]) : undefined).describe('Data to drop in "mime/type=value" format, e.g. --data "text/plain=hello" (repeatable)'),
+    path: stringArrayArg.optional().describe('Absolute path to a file to drop onto the element (repeatable)'),
+    data: stringArrayArg.optional().describe('Data to drop in "mime/type=value" format, e.g. --data "text/plain=hello" (repeatable)'),
   }),
   toolName: 'browser_drop',
   toolParams: ({ target, path, data }) => {
@@ -359,10 +372,10 @@ const fileUpload = declareCommand({
   description: 'Upload one or multiple files',
   category: 'core',
   args: z.object({
-    file: z.string().describe('The absolute paths to the files to upload'),
+    files: stringArrayArg.describe('The absolute paths to the files to upload'),
   }),
   toolName: 'browser_file_upload',
-  toolParams: ({ file }) => ({ paths: [file] }),
+  toolParams: ({ files }) => ({ paths: files }),
 });
 
 const check = declareCommand({
@@ -403,6 +416,22 @@ const snapshot = declareCommand({
   toolParams: ({ filename, target, depth, boxes }) => ({ filename, target, depth, boxes }),
 });
 
+const find = declareCommand({
+  name: 'find',
+  description: 'Search the page snapshot for text or a regexp, returning matching nodes with surrounding context (like search snippets)',
+  category: 'core',
+  args: z.object({
+    text: z.string().optional().describe('Plain text to search for in the page snapshot (case-insensitive substring match)'),
+  }),
+  options: z.object({
+    regex: z.string().optional().describe('Regular expression to search for in the page snapshot. Provide either a text argument or --regex, not both.'),
+    filename: z.string().optional().describe('Save results to a file instead of returning them in the response.'),
+    ['max-results']: numberArg.optional().describe('Maximum number of matching items to return, unlimited by default.'),
+  }),
+  toolName: 'browser_find',
+  toolParams: ({ text, regex, filename, ['max-results']: maxResults }) => ({ text, regex, filename, maxResults }),
+});
+
 const generateLocator = declareCommand({
   name: 'generate-locator',
   description: 'Generate a Playwright locator for the given element',
@@ -439,10 +468,11 @@ const evaluate = declareCommand({
   }),
   options: z.object({
     filename: z.string().optional().describe('Save evaluation result to a file instead of returning it in the response.'),
+    format: z.enum(['json', 'string', 'default']).optional().describe('Result format: json (JSON.stringify), string (String), or default (JSON for JSON-compatible values, JavaScript inspection otherwise).'),
     ...scriptOptions,
   }),
   toolName: 'browser_evaluate',
-  toolParams: ({ func, target, filename, wait }) => ({ function: func, filename, target, wait }),
+  toolParams: ({ func, target, filename, format, wait }) => ({ function: func, filename, target, format, wait }),
 });
 
 const dialogAccept = declareCommand({
@@ -475,6 +505,106 @@ const resize = declareCommand({
   }),
   toolName: 'browser_resize',
   toolParams: ({ w: width, h: height }) => ({ width, height }),
+});
+
+const setColorScheme = declareCommand({
+  name: 'set-color-scheme',
+  description: 'Emulate the light or dark color scheme',
+  category: 'emulation',
+  args: z.object({
+    scheme: z.enum(['light', 'dark']).describe('Color scheme to emulate'),
+  }),
+  toolName: 'browser_emulate_media',
+  toolParams: ({ scheme: colorScheme }) => ({ colorScheme }),
+});
+
+const setReducedMotion = declareCommand({
+  name: 'set-reduced-motion',
+  description: 'Emulate the reduced motion preference',
+  category: 'emulation',
+  args: z.object({
+    motion: z.enum(['reduce', 'no-preference']).describe('Reduced motion preference to emulate'),
+  }),
+  toolName: 'browser_emulate_media',
+  toolParams: ({ motion: reducedMotion }) => ({ reducedMotion }),
+});
+
+const setForcedColors = declareCommand({
+  name: 'set-forced-colors',
+  description: 'Emulate forced colors mode',
+  category: 'emulation',
+  args: z.object({
+    colors: z.enum(['active', 'none']).describe('Forced colors mode to emulate'),
+  }),
+  toolName: 'browser_emulate_media',
+  toolParams: ({ colors: forcedColors }) => ({ forcedColors }),
+});
+
+const setContrast = declareCommand({
+  name: 'set-contrast',
+  description: 'Emulate the preferred contrast',
+  category: 'emulation',
+  args: z.object({
+    contrast: z.enum(['more', 'no-preference']).describe('Contrast preference to emulate'),
+  }),
+  toolName: 'browser_emulate_media',
+  toolParams: ({ contrast }) => ({ contrast }),
+});
+
+const setMedia = declareCommand({
+  name: 'set-media',
+  description: 'Emulate the CSS media type',
+  category: 'emulation',
+  args: z.object({
+    media: z.enum(['screen', 'print']).describe('CSS media type to emulate'),
+  }),
+  toolName: 'browser_emulate_media',
+  toolParams: ({ media }) => ({ media }),
+});
+
+const clearColorScheme = declareCommand({
+  name: 'clear-color-scheme',
+  description: 'Clear color scheme emulation',
+  category: 'emulation',
+  args: z.object({}),
+  toolName: 'browser_emulate_media',
+  toolParams: () => ({ colorScheme: null }),
+});
+
+const clearReducedMotion = declareCommand({
+  name: 'clear-reduced-motion',
+  description: 'Clear reduced motion emulation',
+  category: 'emulation',
+  args: z.object({}),
+  toolName: 'browser_emulate_media',
+  toolParams: () => ({ reducedMotion: null }),
+});
+
+const clearForcedColors = declareCommand({
+  name: 'clear-forced-colors',
+  description: 'Clear forced colors emulation',
+  category: 'emulation',
+  args: z.object({}),
+  toolName: 'browser_emulate_media',
+  toolParams: () => ({ forcedColors: null }),
+});
+
+const clearContrast = declareCommand({
+  name: 'clear-contrast',
+  description: 'Clear preferred contrast emulation',
+  category: 'emulation',
+  args: z.object({}),
+  toolName: 'browser_emulate_media',
+  toolParams: () => ({ contrast: null }),
+});
+
+const clearMedia = declareCommand({
+  name: 'clear-media',
+  description: 'Clear CSS media type emulation',
+  category: 'emulation',
+  args: z.object({}),
+  toolName: 'browser_emulate_media',
+  toolParams: () => ({ media: null }),
 });
 
 const runCode = declareCommand({
@@ -510,8 +640,11 @@ const tabNew = declareCommand({
   args: z.object({
     url: z.string().optional().describe('The URL to navigate to in the new tab. If omitted, the new tab will be blank.'),
   }),
+  options: z.object({
+    ['isolated-context']: z.string().optional().describe('Name of an isolated browser context to create the tab in. Tabs in the same isolated context share cookies and storage.'),
+  }),
   toolName: 'browser_tabs',
-  toolParams: ({ url }) => ({ action: 'new', url }),
+  toolParams: ({ url, ['isolated-context']: isolatedContext }) => ({ action: 'new', url, isolatedContext }),
 });
 
 const tabClose = declareCommand({
@@ -610,13 +743,17 @@ const cookieSet = declareCommand({
 
 const cookieDelete = declareCommand({
   name: 'cookie-delete',
-  description: 'Delete a specific cookie',
+  description: 'Delete a specific cookie (optionally only on a given domain/path)',
   category: 'storage',
   args: z.object({
     name: z.string().describe('Cookie name'),
   }),
+  options: z.object({
+    domain: z.string().optional().describe('Only delete the cookie on this domain'),
+    path: z.string().optional().describe('Only delete the cookie on this path'),
+  }),
   toolName: 'browser_cookie_delete',
-  toolParams: ({ name }) => ({ name }),
+  toolParams: ({ name, domain, path }) => ({ name, domain, path }),
 });
 
 const cookieClear = declareCommand({
@@ -744,26 +881,36 @@ const sessionStorageClear = declareCommand({
 
 const routeMock = declareCommand({
   name: 'route',
-  description: 'Mock network requests matching a URL pattern',
+  description: 'Mock, abort or modify network requests matching a URL pattern',
   category: 'network',
   args: z.object({
     pattern: z.string().describe('URL pattern to match (e.g., "**/api/users")'),
   }),
   options: z.object({
+    ['resource-type']: z.string().optional().describe('Only handle requests of this resource type (e.g. fetch, xhr, image, script)'),
+    abort: z.union([z.boolean(), z.string()]).optional().describe('Abort matching requests, optionally with an error code (e.g. --abort=timedout)'),
     status: numberArg.optional().describe('HTTP status code (default: 200)'),
     body: z.string().optional().describe('Response body (text or JSON string)'),
+    ['body-file']: z.string().optional().describe('Path to a file with the response body, Content-Type follows the file extension'),
     ['content-type']: z.string().optional().describe('Content-Type header'),
-    header: z.union([z.string(), z.array(z.string())]).optional().transform(v => v ? (Array.isArray(v) ? v : [v]) : undefined).describe('Header to add in "Name: Value" format (repeatable)'),
+    header: stringArrayArg.optional().describe('Header to add in "Name: Value" format (repeatable)'),
     ['remove-header']: z.string().optional().describe('Comma-separated header names to remove'),
+    ['allow-origin']: z.string().optional().describe('Access-Control-Allow-Origin header to set on the response (e.g. "*")'),
+    upstream: z.string().optional().describe('URL to fetch the response from, in place of the requested URL'),
   }),
   toolName: 'browser_route',
-  toolParams: ({ pattern, status, body, ['content-type']: contentType, header: headers, ['remove-header']: removeHeaders }) => ({
+  toolParams: ({ pattern, ['resource-type']: resourceType, abort, status, body, ['body-file']: bodyFile, ['content-type']: contentType, header: headers, ['remove-header']: removeHeaders, ['allow-origin']: allowOrigin, upstream }) => ({
     pattern,
+    resourceType,
+    abort: abort === true ? 'failed' : abort || undefined,
     status,
     body,
+    bodyFile,
     contentType,
     headers,
     removeHeaders,
+    allowOrigin,
+    upstream,
   }),
 });
 
@@ -809,11 +956,14 @@ const screenshot = declareCommand({
     target: z.string().optional().describe(elementTargetDescription),
   }),
   options: z.object({
-    filename: z.string().optional().describe('File name to save the screenshot to. Defaults to `page-{timestamp}.{png|jpeg}` if not specified.'),
+    filename: z.string().optional().describe('File name to save the screenshot to. Defaults to `page-{timestamp}.{png|jpeg|webp}` if not specified.'),
+    type: z.enum(['png', 'jpeg', 'webp']).optional().describe('Image format. If unset, inferred from the filename extension, otherwise png.'),
     ['full-page']: z.boolean().optional().describe('When true, takes a screenshot of the full scrollable page, instead of the currently visible viewport.'),
+    hires: z.boolean().optional().describe('When true, captures a high-resolution screenshot using device pixels (accounts for the device pixel ratio), instead of CSS pixels.'),
+    ['omit-background']: z.boolean().optional().describe('When true, hides the default white background, so that png and webp screenshots can be transparent. Not applicable to jpeg. Not supported in Firefox.'),
   }),
   toolName: 'browser_take_screenshot',
-  toolParams: ({ target, filename, ['full-page']: fullPage }) => ({ filename, target, fullPage }),
+  toolParams: ({ target, filename, type, ['full-page']: fullPage, hires, ['omit-background']: omitBackground }) => ({ filename, target, type, fullPage, scale: hires ? 'device' : undefined, omitBackground }),
 });
 
 const pdfSave = declareCommand({
@@ -832,30 +982,32 @@ const pdfSave = declareCommand({
 
 const consoleList = declareCommand({
   name: 'console',
-  description: 'List console messages',
+  description: 'List console messages of the page and of its service workers',
   category: 'devtools',
   args: z.object({
     ['min-level']: z.string().optional().describe('Level of the console messages to return. Each level includes the messages of more severe levels. Defaults to "info".'),
   }),
   options: z.object({
+    all: z.boolean().optional().describe('Whether to return all console messages since the beginning of the session, not just since the last navigation'),
     clear: z.boolean().optional().describe('Whether to clear the console list'),
   }),
   toolName: ({ clear }) => clear ? 'browser_console_clear' : 'browser_console_messages',
-  toolParams: ({ ['min-level']: level, clear }) => clear ? ({}) : ({ level }),
+  toolParams: ({ ['min-level']: level, all, clear }) => clear ? ({}) : ({ level, all }),
 });
 
 const networkRequests = declareCommand({
   name: 'requests',
-  description: 'List all network requests since loading the page. Each request is numbered for use with the `request` command.',
+  description: 'List all network requests of the page and of its service workers since loading the page. Each request is numbered for use with the `request` command.',
   category: 'network',
   args: z.object({}),
   options: z.object({
     static: z.boolean().optional().describe('Whether to include successful static resources like images, fonts, scripts, etc. Defaults to false.'),
     filter: z.string().optional().describe('Only return requests whose URL matches this regexp (e.g. "/api/.*user").'),
+    all: z.boolean().optional().describe('Whether to return all network requests since the beginning of the session, not just since the last navigation'),
     clear: z.boolean().optional().describe('Whether to clear the network list'),
   }),
   toolName: ({ clear }) => clear ? 'browser_network_clear' : 'browser_network_requests',
-  toolParams: ({ static: s, filter, clear }) => clear ? ({}) : ({ static: s, filter }),
+  toolParams: ({ static: s, filter, all, clear }) => clear ? ({}) : ({ static: s, filter, all }),
 });
 
 const filenameOption = z.string().optional().describe('Filename to save the result to. If not provided, output is returned as text.');
@@ -934,6 +1086,22 @@ const networkResponseBody = declareCommand({
   toolParams: ({ index, filename }) => ({ index, part: 'response-body', filename }),
 });
 
+const recordingStart = declareCommand({
+  name: 'recording-start',
+  description: 'Start recording user actions',
+  category: 'devtools',
+  toolName: 'browser_start_recording',
+  toolParams: () => ({}),
+});
+
+const recordingStop = declareCommand({
+  name: 'recording-stop',
+  description: 'Stop recording user actions and print them as Playwright code',
+  category: 'devtools',
+  toolName: 'browser_stop_recording',
+  toolParams: () => ({}),
+});
+
 const tracingStart = declareCommand({
   name: 'tracing-start',
   description: 'Start trace recording',
@@ -961,11 +1129,13 @@ const videoStart = declareCommand({
   }),
   options: z.object({
     size: z.string().optional().describe('Video frame size, e.g. "800x600". If not specified, the size of the recorded video will fit 800x800.'),
+    fps: numberArg.optional().describe('Video frame rate in frames per second, defaults to 25.'),
+    cursor: z.boolean().optional().describe('Render an animated mouse cursor that travels to each action point. Paces actions by 800ms so that the cursor has time to travel.'),
   }),
   toolName: 'browser_start_video',
-  toolParams: ({ filename, size }) => {
+  toolParams: ({ filename, size, fps, cursor }) => {
     const parsedSize = size ? size.split('x').map(Number) : undefined;
-    return { filename, size: parsedSize ? { width: parsedSize[0], height: parsedSize[1] } : undefined };
+    return { filename, size: parsedSize ? { width: parsedSize[0], height: parsedSize[1] } : undefined, fps, cursor };
   }
 });
 
@@ -990,6 +1160,34 @@ const videoChapter = declareCommand({
   }),
   toolName: 'browser_video_chapter',
   toolParams: ({ title, description, duration }) => ({ title, description, duration }),
+});
+
+const actionPositionArg = z.enum(['top-left', 'top', 'top-right', 'bottom-left', 'bottom', 'bottom-right']);
+const actionCursorArg = z.enum(['none', 'pointer']);
+
+const videoShowActions = declareCommand({
+  name: 'video-show-actions',
+  description: 'Annotate subsequent CLI/MCP actions on the page with a callout that names the action and, when styled, marks the action point and highlights the target element',
+  category: 'devtools',
+  args: z.object({}),
+  options: z.object({
+    duration: numberArg.optional().describe('How long each action annotation stays on screen, in milliseconds. Defaults to 500.'),
+    position: actionPositionArg.optional().describe('Where to place the action title: top-left, top, top-right, bottom-left, bottom, bottom-right. Defaults to top-right.'),
+    cursor: actionCursorArg.optional().describe('Cursor decoration: "pointer" (default) animates a mouse pointer between action points; "none" disables it.'),
+    ['point-style']: z.string().optional().describe('CSS declarations for the zero-sized marker centered on the action point, e.g. "width: 20px; height: 20px; border-radius: 50%; background: red". Not shown when omitted.'),
+    ['highlight-style']: z.string().optional().describe('CSS declarations for the box that covers the target element, e.g. "outline: 2px solid #333". Not shown when omitted.'),
+    ['title-style']: z.string().optional().describe('CSS declarations for the action title, e.g. "font-size: 16px".'),
+  }),
+  toolName: 'browser_video_show_actions',
+  toolParams: ({ duration, position, cursor, ['point-style']: point, ['highlight-style']: highlight, ['title-style']: title }) => ({ duration, position, cursor, style: point || highlight || title ? { point, highlight, title } : undefined }),
+});
+
+const videoHideActions = declareCommand({
+  name: 'video-hide-actions',
+  description: 'Stop annotating actions performed on the page',
+  category: 'devtools',
+  toolName: 'browser_video_hide_actions',
+  toolParams: () => ({}),
 });
 
 const dashboardShow = declareCommand({
@@ -1090,7 +1288,8 @@ const install = declareCommand({
   category: 'install',
   args: z.object({}),
   options: z.object({
-    skills: z.string().optional().describe('Install skills, possible values: claude (default), agents.'),
+    skills: z.string().optional().describe('Install skills, possible values: agents (default), claude.'),
+    global: z.boolean().optional().describe('Install skills into the home directory instead of the workspace (alias: -g). Requires --skills.'),
   }),
   toolName: '',
   toolParams: () => ({}),
@@ -1124,6 +1323,46 @@ const tray = declareCommand({
   toolParams: () => ({}),
 });
 
+// WebMCP
+
+function parseWebMCPParams(params: string | undefined) {
+  if (params === undefined)
+    return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(params);
+  } catch (e) {
+    throw new Error(`error: '--params' option: expected a JSON object, received '${params}'`);
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
+    throw new Error(`error: '--params' option: expected a JSON object, received '${params}'`);
+  return parsed as Record<string, unknown>;
+}
+
+const webmcpList = declareCommand({
+  name: 'webmcp-list',
+  description: 'List the WebMCP tools registered by the page',
+  category: 'webmcp',
+  args: z.object({}),
+  toolName: 'browser_webmcp_list',
+  toolParams: () => ({}),
+});
+
+const webmcpCall = declareCommand({
+  name: 'webmcp-call',
+  description: 'Call a WebMCP tool registered by the page',
+  category: 'webmcp',
+  args: z.object({
+    name: z.string().describe('Name of the WebMCP tool to call'),
+  }),
+  options: z.object({
+    params: z.string().optional().describe('Tool input parameters as a JSON object, for example \'{"query":"cats"}\''),
+    frame: z.string().optional().describe('Frame that registered the tool, as reported by webmcp-list, when the tool name is ambiguous'),
+  }),
+  toolName: 'browser_webmcp_call',
+  toolParams: ({ name, params, frame }) => ({ name, params: parseWebMCPParams(params), frame }),
+});
+
 const commandsArray: AnyCommandSchema[] = [
   // core category
   open,
@@ -1143,6 +1382,7 @@ const commandsArray: AnyCommandSchema[] = [
   check,
   uncheck,
   snapshot,
+  find,
   evaluate,
   consoleList,
   dialogAccept,
@@ -1196,6 +1436,18 @@ const commandsArray: AnyCommandSchema[] = [
   sessionStorageDelete,
   sessionStorageClear,
 
+  // emulation category
+  setColorScheme,
+  setReducedMotion,
+  setForcedColors,
+  setContrast,
+  setMedia,
+  clearColorScheme,
+  clearReducedMotion,
+  clearForcedColors,
+  clearContrast,
+  clearMedia,
+
   // network category
   networkRequests,
   networkRequest,
@@ -1216,11 +1468,15 @@ const commandsArray: AnyCommandSchema[] = [
   installBrowser,
 
   // devtools category
+  recordingStart,
+  recordingStop,
   tracingStart,
   tracingStop,
   videoStart,
   videoStop,
   videoChapter,
+  videoShowActions,
+  videoHideActions,
   dashboardShow,
   pauseAt,
   resume,
@@ -1232,6 +1488,10 @@ const commandsArray: AnyCommandSchema[] = [
   sessionList,
   sessionCloseAll,
   killAll,
+
+  // webmcp category
+  webmcpList,
+  webmcpCall,
 
   // Hidden commands
   tray,

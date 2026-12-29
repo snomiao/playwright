@@ -23,13 +23,12 @@ Metadata:
         column: int?
     title: string?
     internal: boolean?
-    # Test runner step id.
-    stepId: string?
+    timeout: float?
 
 ClientSideCallMetadata:
   type: object
   properties:
-    id: int
+    id: string
     stack:
       type: array?
       items: StackFrame
@@ -50,25 +49,16 @@ Disposable:
     dispose:
       internal: true
 
-EventTarget:
-  type: interface
-
-  commands:
-    waitForEventInfo:
-      title: Wait for event "{info.event}"
-      parameters:
-        info:
-          type: object
-          properties:
-            waitId: string
-            phase:
-              type: enum
-              literals:
-              - before
-              - after
-              - log
-            event: string?
-            message: string?
-            error: string?
-      flags:
-        snapshot: true
+WaitInfo:
+  type: object
+  properties:
+    waitId: string
+    phase:
+      type: enum
+      literals:
+      - before
+      - after
+      - log
+    event: string?
+    message: string?
+    error: string?

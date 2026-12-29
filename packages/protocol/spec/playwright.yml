@@ -21,6 +21,9 @@ Root:
       internal: true
       parameters:
         sdkLanguage: SDKLanguage
+        # Whether the client JSON parser accepts strings with lone surrogates.
+        # When it does not, the driver replaces them with U+FFFD.
+        supportsLoneSurrogates: boolean?
       returns:
         playwright: Playwright
 
@@ -32,6 +35,7 @@ Playwright:
     firefox: BrowserType
     webkit: BrowserType
     android: Android
+    electron: Electron
     utils: LocalUtils?
     # Only present when connecting remotely via BrowserType.connect() method.
     preLaunchedBrowser: Browser?
@@ -63,16 +67,8 @@ Playwright:
               pfx: binary?
         maxRedirects: int?
         httpCredentials:
-          type: object?
-          properties:
-            username: string
-            password: string
-            origin: string?
-            send:
-              type: enum?
-              literals:
-              - always
-              - unauthorized
+          type: array?
+          items: HttpCredentials
         proxy:
           type: object?
           properties:
@@ -336,6 +332,17 @@ IndexedDBDatabase:
                 multiEntry: boolean
                 unique: boolean
 
+OPFSEntry:
+  type: object
+  properties:
+    path: string
+    type:
+      type: enum
+      literals:
+      - file
+      - directory
+    base64: string?
+
 SetOriginStorage:
   type: object
   properties:
@@ -346,6 +353,9 @@ SetOriginStorage:
     indexedDB:
       type: array?
       items: IndexedDBDatabase
+    opfs:
+      type: array?
+      items: OPFSEntry
 
 OriginStorage:
   type: object
@@ -357,6 +367,9 @@ OriginStorage:
     indexedDB:
       type: array?
       items: IndexedDBDatabase
+    opfs:
+      type: array?
+      items: OPFSEntry
 
 RecordHarOptions:
   type: object
@@ -377,6 +390,7 @@ RecordHarOptions:
     urlRegexFlags: string?
     harPath: string?
     resourcesDir: string?
+    recordOnRoute: boolean?
 
 CDPSession:
   type: interface
@@ -430,8 +444,6 @@ BindingCall:
 Debugger:
   type: interface
 
-  extends: EventTarget
-
   commands:
 
     requestPause:
@@ -457,6 +469,9 @@ Debugger:
             line: int?
             column: int?
 
+    enable:
+      internal: true
+
   events:
 
     pausedStateChanged:
@@ -473,6 +488,33 @@ Debugger:
             title: string
             stack: string?
 
+    apiCallsUpdated:
+      parameters:
+        apiCalls:
+          type: array
+          items:
+            type: object
+            properties:
+              id: string
+              title: string
+              location:
+                type: object?
+                properties:
+                  file: string
+                  line: int?
+                  column: int?
+              newLogEntries:
+                type: array
+                items: string
+              actionPoint: Point?
+              status:
+                type: enum
+                literals:
+                - running
+                - success
+                - error
+              error: string?
+
 Dialog:
   type: interface
 
@@ -486,6 +528,8 @@ Dialog:
 
     accept:
       title: Accept dialog
+      renderParams:
+      - promptText
       parameters:
         promptText: string?
 

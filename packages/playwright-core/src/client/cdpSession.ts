@@ -15,10 +15,11 @@
  */
 
 import { ChannelOwner } from './channelOwner';
+import { kNoTimeout } from './timeoutSettings';
 
 import type * as api from '../../types/types';
 import type { Protocol } from '../server/chromium/protocol';
-import type * as channels from '@protocol/channels';
+import type * as channels from './channels';
 
 export class CDPSession extends ChannelOwner<channels.CDPSessionChannel> implements api.CDPSession {
   static from(cdpSession: channels.CDPSessionChannel): CDPSession {
@@ -46,13 +47,14 @@ export class CDPSession extends ChannelOwner<channels.CDPSessionChannel> impleme
 
   async send<T extends keyof Protocol.CommandParameters>(
     method: T,
-    params?: Protocol.CommandParameters[T]
+    params?: Protocol.CommandParameters[T],
+    options: { timeout?: number, signal?: AbortSignal } = {}
   ): Promise<Protocol.CommandReturnValues[T]> {
-    const result = await this._channel.send({ method, params });
+    const result = await this._channel.send({ method, params }, { signal: options.signal, timeout: options.timeout ?? 0 });
     return result.result as Protocol.CommandReturnValues[T];
   }
 
   async detach() {
-    return await this._channel.detach();
+    return await this._channel.detach({}, kNoTimeout);
   }
 }

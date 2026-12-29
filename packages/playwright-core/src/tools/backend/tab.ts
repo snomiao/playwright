@@ -15,6 +15,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { types } from 'util';
 import debug from 'debug';
 import { asLocator } from '@isomorphic/locatorGenerators';
 import { locatorOrSelectorAsSelector } from '@isomorphic/locatorParser';
@@ -23,6 +24,7 @@ import { monotonicTime } from '@isomorphic/time';
 import { raceAgainstDeadline } from '@isomorphic/timeoutRunner';
 import { eventsHelper } from '@utils/eventsHelper';
 import { disposeAll } from '@isomorphic/disposable';
+import { renderAriaSnapshotAsYaml } from '@isomorphic/ariaSnapshotRenderer';
 import { newCommand, selectorFor } from './ariaRefs';
 import { waitForCompletion, eventWaiter } from './utils';
 import { LogFile } from './logFile';
@@ -30,9 +32,13 @@ import { ModalState } from './tool';
 import { handleDialog } from './dialogs';
 import { extras, targetIdOf, toServer, traitsOf } from './extensionAway';
 import { uploadFile } from './files';
+import { listWebMCPTools } from './webmcp';
+import { diffAriaSnapshots } from './snapshotDiff';
 
+import type { AriaSnapshotJSON } from '@isomorphic/ariaSnapshot';
 import type { Disposable } from '@isomorphic/disposable';
 import type { Context, ContextConfig } from './context';
+import type { WebMCPListing } from './webmcp';
 import type * as playwright from '../../..';
 
 export type NavigateOptions = {
@@ -81,17 +87,53 @@ type RequestLogEntry = {
 
 type EventEntry = ConsoleLogEntry | DownloadStartLogEntry | DownloadFinishLogEntry | RequestLogEntry;
 
+type RequestEntry = {
+  index: number;
+  request: playwright.Request;
+};
+
+type PendingNavigation = {
+  request: playwright.Request;
+  requestIndex: number;
+  extraMessageIndex: number;
+};
+
+type ExtraMessageEntry = {
+  index: number;
+  message: ConsoleMessage;
+};
+
+// Avoid unbounded memory growth.
+const kMaxRequests = 1000;
+const kMaxRecentEventEntries = 1000;
+const kMaxEarlierNavigationRequests = 200;
+const kMaxExtraMessages = 200;
+
 
 export type TabHeader = {
   title: string;
   url: string;
   current: boolean;
   crashed: boolean;
+  mainDocumentStatus?: { status: number, statusText: string };
   console: { total: number, warnings: number, errors: number };
+  webmcpToolCount?: number;
+  isolatedContext?: string;
+};
+
+type PageSnapshot = {
+  revision: number;
+  snapshot: AriaSnapshotJSON;
+  boxes: boolean;
 };
 
 type TabSnapshot = {
   ariaSnapshot: string;
+  ariaSnapshotJSON?: AriaSnapshotJSON;
+  // Set for snapshots of the whole page. The changes are relative to the previous revision.
+  revision?: number;
+  previousRevision?: number;
+  changes?: string[];
   modalStates: ModalState[];
   events: EventEntry[];
   consoleLink?: string;
@@ -101,14 +143,25 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   readonly context: Context;
   // rechrome: another one after a reload of the extension, see goOnWith().
   page: playwright.Page;
+  readonly isolatedContext: string | undefined;
   private _lastHeader: TabHeader = { title: 'about:blank', url: 'about:blank', current: false, crashed: false, console: { total: 0, warnings: 0, errors: 0 } };
   private _downloads: Download[] = [];
-  private _requests: playwright.Request[] = [];
+  private _requests: RequestEntry[] = [];
+  private _lastRequestIndex = 0;
+  private _navigationRequestIndex = 0;
+  private _pendingNavigation: PendingNavigation | undefined;
+  private _navigating = false;
+  private _extraMessages: ExtraMessageEntry[] = [];
+  private _lastExtraMessageIndex = 0;
+  private _navigationExtraMessageIndex = 0;
+  private _mainDocumentStatus: { status: number, statusText: string } | undefined;
   private _onPageClose: (tab: Tab) => void;
   crashed = false;
   private _modalStates: ModalState[] = [];
   private _initializedPromise: Promise<void>;
   private _recentEventEntries: EventEntry[] = [];
+  private _webmcpTools: WebMCPListing | undefined;
+  private _lastPageSnapshot: PageSnapshot | undefined;
   private _consoleLog: LogFile;
   private _disposables: Disposable[] = [];
   // rechrome: which of Chrome's tabs this is.
@@ -120,10 +173,11 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   readonly navigationTimeoutOptions: { timeout?: number; };
   readonly expectTimeoutOptions: { timeout?: number; };
 
-  constructor(context: Context, page: playwright.Page, onPageClose: (tab: Tab) => void) {
+  constructor(context: Context, page: playwright.Page, isolatedContext: string | undefined, onPageClose: (tab: Tab) => void) {
     super();
     this.context = context;
     this.page = page;
+    this.isolatedContext = isolatedContext;
     this._onPageClose = onPageClose;
     this.targetId = targetIdOf(page);
     this._listen();
@@ -138,8 +192,9 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   private _listen() {
     const p = this.page;
     this._disposables = [
-      eventsHelper.addEventListener(p, 'console', event => this._handleConsoleMessage(messageToConsoleMessage(event))),
+      eventsHelper.addEventListener(p, 'console', (message: playwright.ConsoleMessage) => this._handlePageConsoleMessage(message)),
       eventsHelper.addEventListener(p, 'pageerror', error => this._handleConsoleMessage(pageErrorToConsoleMessage(error))),
+      eventsHelper.addEventListener(p, 'error', error => this.logError(error)),
       eventsHelper.addEventListener(p, 'request', request => this._handleRequest(request)),
       eventsHelper.addEventListener(p, 'response', response => this._handleResponse(response)),
       eventsHelper.addEventListener(p, 'requestfailed', request => this._handleRequestFailed(request)),
@@ -153,9 +208,21 @@ export class Tab extends EventEmitter<TabEventsInterface> {
           clearedBy: { tool: uploadFile.schema.name, skill: 'upload' }
         });
       }),
+      eventsHelper.addEventListener(p, 'framenavigated', frame => {
+        if (frame === p.mainFrame()) {
+          this._modalStates = [];
+          const navigation = this._pendingNavigation;
+          this._pendingNavigation = undefined;
+          if (navigation?.request.url().split('#')[0] === frame.url().split('#')[0])
+            this._clearCollectedArtifacts(navigation);
+          else if (this._navigating)
+            this._clearCollectedArtifacts();
+        }
+      }),
       eventsHelper.addEventListener(p, 'dialog', dialog => this._dialogShown(dialog)),
+      eventsHelper.addEventListener(p, 'dialogclosed', dialog => this._dialogClosed(dialog)),
       eventsHelper.addEventListener(p, 'download', download => {
-        void this._downloadStarted(download);
+        this._downloadStarted(download).catch(e => debug('pw:tools:error')(e));
       }),
     ];
     // eslint-disable-next-line no-restricted-syntax
@@ -174,6 +241,10 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     this.page = page;
     this._listen();
     this._initializedPromise = this._hearWhatWasSaid();
+    // They are about the frames and refs of the former page.
+    this._pendingNavigation = undefined;
+    this._webmcpTools = undefined;
+    this._lastPageSnapshot = undefined;
     this.crashed = false;
     this.isAway = false;
   }
@@ -203,6 +274,10 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     this._consoleLog.stop();
   }
 
+  async waitForInitialized() {
+    await this._initializedPromise;
+  }
+
   static forPage(page: playwright.Page): Tab | undefined {
     // eslint-disable-next-line no-restricted-syntax
     return (page as any)[tabSymbol];
@@ -223,8 +298,9 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     for (const message of await Tab.collectConsoleMessages(this.page))
       this._handleConsoleMessage(message);
     const requests = await this.page.requests().catch(() => []);
-    for (const request of requests.filter(r => r.existingResponse() || r.failure()))
-      this._requests.push(request);
+    const existingRequests = new Set(this._requests.map(entry => entry.request));
+    for (const request of requests.filter(r => !existingRequests.has(r) && (r.existingResponse() || r.failure())))
+      this._addRequest(request);
     for (const initPage of this.context.config.browser?.initPage || []) {
       try {
         const { default: func } = require(initPage);
@@ -258,9 +334,15 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     });
   }
 
+  private _dialogClosed(dialog: playwright.Dialog) {
+    const modalState = this._modalStates.find(state => state.type === 'dialog' && state.dialog === dialog);
+    if (modalState)
+      this.clearModalState(modalState);
+  }
+
   private async _downloadStarted(download: playwright.Download) {
     // Do not trust web names.
-    const outputFile = await this.context.outputFile({ suggestedFilename: sanitizeForFilePath(download.suggestedFilename()), prefix: 'download', ext: 'bin' }, { origin: 'code' });
+    const outputFile = await this.context.outputFile({ suggestedFilename: sanitizeForFilePath(download.suggestedFilename()), prefix: 'download', ext: 'bin', ordinal: true }, { origin: 'code' });
     const entry = {
       download,
       finished: false,
@@ -282,9 +364,13 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     this._addLogEntry({ type: 'download-finish', wallTime: Date.now(), download: entry });
   }
 
-  private _clearCollectedArtifacts() {
+  private _clearCollectedArtifacts(navigation?: PendingNavigation) {
+    this._webmcpTools = undefined;
     this._downloads.length = 0;
-    this._requests.length = 0;
+    this._markRequestsNavigation(navigation?.requestIndex ?? this._lastRequestIndex);
+    this._navigationExtraMessageIndex = navigation?.extraMessageIndex ?? this._lastExtraMessageIndex;
+    const response = navigation?.request.existingResponse();
+    this._mainDocumentStatus = response ? { status: response.status(), statusText: response.statusText() } : undefined;
     this._recentEventEntries.length = 0;
     this._resetLogs();
   }
@@ -295,8 +381,58 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     this._consoleLog = new LogFile(this.context, wallTime, 'console', 'Console');
   }
 
+  private _addRequest(request: playwright.Request) {
+    this._requests.push({ index: ++this._lastRequestIndex, request });
+    if (this._requests.length > kMaxRequests)
+      this._requests.shift();
+  }
+
+  private _markRequestsNavigation(requestIndex: number) {
+    const earlierRequestCount = this._requests.filter(entry => entry.index <= requestIndex).length;
+    if (earlierRequestCount > kMaxEarlierNavigationRequests)
+      this._requests.splice(0, earlierRequestCount - kMaxEarlierNavigationRequests);
+    this._navigationRequestIndex = requestIndex;
+  }
+
+  // The client sends service worker console messages to the pages under the worker script directory. Requests follow the same rule.
+  addServiceWorkerRequest(request: playwright.Request) {
+    if (this.page.url().startsWith(new URL('.', request.serviceWorker()!.url()).href))
+      this._addRequest(request);
+  }
+
+  private _handlePageConsoleMessage(message: playwright.ConsoleMessage) {
+    const consoleMessage = messageToConsoleMessage(message);
+    // page.consoleMessages() does not keep service worker messages.
+    if (!message.page())
+      this._addExtraMessage(consoleMessage);
+    this._handleConsoleMessage(consoleMessage);
+  }
+
+  private _addExtraMessage(message: ConsoleMessage) {
+    this._extraMessages.push({ index: ++this._lastExtraMessageIndex, message });
+    if (this._extraMessages.length > kMaxExtraMessages)
+      this._extraMessages.shift();
+  }
+
+  private _extraConsoleMessages(all?: boolean): ConsoleMessage[] {
+    return this._extraMessages
+        .filter(entry => all || entry.index > this._navigationExtraMessageIndex)
+        .map(entry => entry.message);
+  }
+
   private _handleRequest(request: playwright.Request) {
-    this._requests.push(request);
+    if (request.isNavigationRequest() && request.frame() === this.page.mainFrame()) {
+      if (request.redirectedFrom() && this._pendingNavigation) {
+        this._pendingNavigation.request = request;
+      } else {
+        this._pendingNavigation = {
+          request,
+          requestIndex: this._lastRequestIndex,
+          extraMessageIndex: this._lastExtraMessageIndex,
+        };
+      }
+    }
+    this._addRequest(request);
     // TODO: request start time is not available for fetch() before the
     // response is received, so we use Date.now() as a fallback.
     const wallTime = request.timing().startTime || Date.now();
@@ -304,13 +440,15 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   }
 
   private _handleResponse(response: playwright.Response) {
-    const timing = response.request().timing();
+    const request = response.request();
+    const timing = request.timing();
     const wallTime = timing.responseStart + timing.startTime;
-    this._addLogEntry({ type: 'request', wallTime, request: response.request() });
+    this._addLogEntry({ type: 'request', wallTime, request });
   }
 
   private _handleRequestFailed(request: playwright.Request) {
-    this._requests.push(request);
+    if (this._pendingNavigation?.request === request)
+      this._pendingNavigation = undefined;
     const timing = request.timing();
     const wallTime = timing.responseEnd + timing.startTime;
     this._addLogEntry({ type: 'request', wallTime, request });
@@ -327,8 +465,19 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     this._handleConsoleMessage(pageErrorToConsoleMessage(new Error(text)));
   }
 
+  logError(error: unknown) {
+    const message = pageErrorToConsoleMessage(error);
+    this._addExtraMessage(message);
+    this._handleConsoleMessage(message);
+    // rechrome: a script that runs now may have failed by itself, and then the console says so. No other command does that.
+    if (!this.context.isRunningScript())
+      this.context.addLeftoverFailure(error);
+  }
+
   private _addLogEntry(entry: EventEntry) {
     this._recentEventEntries.push(entry);
+    if (this._recentEventEntries.length > kMaxRecentEventEntries)
+      this._recentEventEntries.shift();
   }
 
   private _onClose() {
@@ -346,7 +495,7 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     let title: string | undefined;
     let consoleCounts = { total: 0, errors: 0, warnings: 0 };
     if (!this.crashed) {
-      await this._raceAgainstModalStates(async () => {
+      await this.raceAgainstModalStates(async () => {
         // rechrome: every answer has the titles of all tabs, and a busy page can't say its own.
         const answer = await raceAgainstDeadline(() => this.page.title(), monotonicTime() + (this.isCurrentTab() ? 5000 : 1000));
         if (!answer.timedOut)
@@ -361,7 +510,10 @@ export class Tab extends EventEmitter<TabEventsInterface> {
       url: this.page.url(),
       current: this.isCurrentTab(),
       crashed: this.crashed,
+      mainDocumentStatus: this._mainDocumentStatus,
       console: consoleCounts,
+      webmcpToolCount: this._webmcpTools?.tools.length,
+      isolatedContext: this.isolatedContext,
     };
 
     if (!tabHeaderEquals(this._lastHeader, newHeader)) {
@@ -381,10 +533,10 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   }
 
   async checkUrlAndNavigate(url: string, options?: NavigateOptions): Promise<string> {
-    try {
-      new URL(url);
-    } catch (e) {
-      if (url.startsWith('localhost'))
+    // rechrome: without view-source, it would be taken for the name of a host. rech's relay says why it doesn't open such a page.
+    const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url) || /^(about|data|blob|javascript|view-source):/i.test(url);
+    if (!hasScheme) {
+      if (url.startsWith('localhost') || url.startsWith('127.0.0.1') || url.startsWith('0.0.0.0') || url.startsWith('[::1]'))
         url = 'http://' + url;
       else
         url = 'https://' + url;
@@ -402,8 +554,6 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   async navigate(url: string, options?: NavigateOptions) {
     await this._initializedPromise;
 
-    this._clearCollectedArtifacts();
-
     // Bounded, caller-controllable wait. Default stays `domcontentloaded` (NOT
     // networkidle) so a page whose network never idles (SSE/websocket/poll) opens
     // promptly. `none` == `commit`: resolve as soon as navigation commits and skip
@@ -415,28 +565,22 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     const { promise: downloadEvent, abort: abortDownloadEvent } = eventWaiter<playwright.Download>(this.page, 'download', 3000);
     let modalStates: ModalState[];
     try {
-      const go = async () => {
-        await this.page.goto(url, { waitUntil, ...timeoutOptions });
-      };
-      // A dialog or file chooser that is open already keeps nobody from leaving the page.
-      if (this.modalStates().length) {
-        await go();
-        modalStates = [];
-      } else {
-        modalStates = await this._raceAgainstModalStates(go);
-      }
+      modalStates = await this.raceAgainstNewModalState(async () => {
+        this._navigating = true;
+        try {
+          await this.page.goto(url, { waitUntil, ...timeoutOptions });
+        } finally {
+          this._navigating = false;
+        }
+      });
       abortDownloadEvent();
     } catch (_e: unknown) {
       const e = _e as Error;
-      const mightBeDownload =
-        e.message.includes('net::ERR_ABORTED') // chromium
-        || e.message.includes('Download is starting'); // firefox + webkit
-      if (!mightBeDownload) {
+      if (!e.message.includes('Download is starting')) {
         abortDownloadEvent();
         await this.leaveStartPage();
         throw e;
       }
-      // on chromium, the download event is fired *after* page.goto rejects, so we wait a lil bit
       const download = await downloadEvent;
       await this.leaveStartPage();
       if (!download)
@@ -445,7 +589,6 @@ export class Tab extends EventEmitter<TabEventsInterface> {
       await new Promise(resolve => setTimeout(resolve, 500));
       return;
     }
-
     if (modalStates.length)
       return;
 
@@ -467,7 +610,7 @@ export class Tab extends EventEmitter<TabEventsInterface> {
 
   async reload() {
     await this._initializedPromise;
-    await this._raceAgainstModalStates(async () => {
+    await this.raceAgainstModalStates(async () => {
       await this.page.reload(this.navigationTimeoutOptions);
     });
   }
@@ -483,56 +626,57 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   // rechrome: with 'commit', as upstream has it, a page that Chrome has to load again would still be empty in the snapshot.
   private async _goInHistory(go: (options: { waitUntil: 'domcontentloaded', timeout?: number }) => Promise<unknown>) {
     await this._initializedPromise;
-    const modalStates = await this._raceAgainstModalStates(async () => {
+    const modalStates = await this.raceAgainstModalStates(async () => {
       await go({ waitUntil: 'domcontentloaded', ...this.navigationTimeoutOptions });
     });
     if (!modalStates.length)
       await this.waitForLoadState('load', { timeout: 5000 });
   }
 
-  async consoleMessageCount(): Promise<{ total: number, errors: number, warnings: number }> {
-    await this._initializedPromise;
-    const messages = await this.page.consoleMessages({ filter: 'since-navigation' });
-    const pageErrors = await this.page.pageErrors({ filter: 'since-navigation' });
-    let errors = pageErrors.length;
-    let warnings = 0;
-    for (const message of messages) {
-      if (message.type() === 'error')
-        errors++;
-      else if (message.type() === 'warning')
-        warnings++;
-    }
-    return { total: messages.length + pageErrors.length, errors, warnings };
+  async consoleMessageCount(all?: boolean): Promise<{ total: number, errors: number, warnings: number }> {
+    return (await this.consoleMessages('debug', all)).count;
   }
 
-  async consoleMessages(level: ConsoleMessageLevel, all?: boolean): Promise<ConsoleMessage[]> {
+  async consoleMessages(level: ConsoleMessageLevel, all?: boolean): Promise<{ messages: ConsoleMessage[], count: { total: number, errors: number, warnings: number } }> {
     await this._initializedPromise;
-    const result: ConsoleMessage[] = [];
-    const messages = await this.page.consoleMessages({ filter: all ? 'all' : 'since-navigation' });
+    const filter = all ? 'all' : 'since-navigation';
+    const messages = [...(await this.page.consoleMessages({ filter })).map(messageToConsoleMessage), ...this._extraConsoleMessages(all)]
+        .sort((a, b) => a.timestamp - b.timestamp);
+    const pageErrors = await this.page.pageErrors({ filter });
+    messages.push(...pageErrors.map(pageErrorToConsoleMessage));
+    let errors = 0;
+    let warnings = 0;
     for (const message of messages) {
-      const cm = messageToConsoleMessage(message);
-      if (shouldIncludeMessage(level, cm.type))
-        result.push(cm);
+      if (message.type === 'error')
+        errors++;
+      else if (message.type === 'warning')
+        warnings++;
     }
-    if (shouldIncludeMessage(level, 'error')) {
-      const errors = await this.page.pageErrors({ filter: all ? 'all' : 'since-navigation' });
-      for (const error of errors)
-        result.push(pageErrorToConsoleMessage(error));
-    }
-    return result;
+    return {
+      messages: messages.filter(message => shouldIncludeMessage(level, message.type)),
+      count: { total: messages.length, errors, warnings },
+    };
   }
 
   async clearConsoleMessages() {
     await this._initializedPromise;
+    this._extraMessages.length = 0;
     await Promise.all([
       this.page.clearConsoleMessages(),
       this.page.clearPageErrors()
     ]);
   }
 
-  async requests(): Promise<playwright.Request[]> {
+  async requests(all?: boolean): Promise<RequestEntry[]> {
     await this._initializedPromise;
-    return this._requests;
+    if (all)
+      return this._requests;
+    return this._requests.filter(entry => entry.index > this._navigationRequestIndex);
+  }
+
+  async request(index: number): Promise<playwright.Request | undefined> {
+    await this._initializedPromise;
+    return this._requests.find(entry => entry.index === index)?.request;
   }
 
   async clearRequests() {
@@ -540,44 +684,96 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     this._requests.length = 0;
   }
 
-  // rechrome: `withoutAria` is for an answer that doesn't show the page. Reading a big page takes seconds, and the page
-  // stands still meanwhile.
-  async captureSnapshot(root: playwright.Locator | undefined, depth: number | undefined, boxes: boolean | undefined, relativeTo: string | undefined, withoutAria?: boolean): Promise<TabSnapshot> {
+  async captureSnapshot(root: playwright.Locator | undefined, depth: number | undefined, boxes: boolean | undefined, relativeTo: string | undefined, ariaFormat: 'none' | 'text' | 'json' = 'text', updateWebMCP: boolean = false): Promise<TabSnapshot> {
     await this._initializedPromise;
+    // Kick the WebMCP refresh off next to the aria snapshot so its latency hides behind the tree walk.
+    const webmcpPromise = updateWebMCP ? this.updateWebMCPTools() : undefined;
     let tabSnapshot: TabSnapshot | undefined;
-    const modalStates = await this._raceAgainstModalStates(async () => {
-      const ariaSnapshot = withoutAria ? '' : root
-        ? await root.ariaSnapshot({ mode: 'ai', depth, boxes })
-        : await this.page.ariaSnapshot({ mode: 'ai', depth, boxes });
-      tabSnapshot = {
-        ariaSnapshot,
-        modalStates: [],
-        events: [],
-      };
-    });
+    let pageSnapshot: AriaSnapshotJSON | undefined;
+    let modalStates: ModalState[] = [];
+    if (ariaFormat !== 'none') {
+      modalStates = await this.raceAgainstModalStates(async () => {
+        const ariaSnapshotJSON = root
+          ? await root.ariaSnapshotJSON({ mode: 'ai', depth, boxes })
+          : await this.page.ariaSnapshotJSON({ mode: 'ai', depth, boxes });
+        if (!root && depth === undefined)
+          pageSnapshot = ariaSnapshotJSON;
+        tabSnapshot = {
+          ariaSnapshot: ariaFormat === 'json' ? '' : renderAriaSnapshotAsYaml(ariaSnapshotJSON),
+          ariaSnapshotJSON: ariaFormat === 'json' ? ariaSnapshotJSON : undefined,
+          modalStates: [],
+          events: [],
+        };
+      });
+    } else if (this.modalStates().length) {
+      // Matches the aria path's modal fallback below, without the race: there
+      // is no tree walk for a modal to interrupt.
+      modalStates = this.modalStates();
+    } else {
+      // The caller will not render the aria snapshot, so skip the accessibility
+      // tree walk, which dominates response latency on heavy pages. Console and
+      // events are still reported via the shared tail below.
+      tabSnapshot = { ariaSnapshot: '', modalStates: [], events: [] };
+    }
     if (tabSnapshot) {
+      // A snapshot that lost the race against a modal state is not returned, so it must not become the baseline.
+      if (pageSnapshot)
+        Object.assign(tabSnapshot, this._trackPageSnapshot(pageSnapshot, !!boxes));
       tabSnapshot.consoleLink = await this._consoleLog.take(relativeTo);
       tabSnapshot.events = this._recentEventEntries;
       this._recentEventEntries = [];
     }
 
-    return tabSnapshot ?? {
+    const result = tabSnapshot ?? {
       ariaSnapshot: '',
       modalStates,
       events: [],
     };
+    if (webmcpPromise)
+      await this.raceAgainstModalStates(() => webmcpPromise);
+    return result;
+  }
+
+  private _trackPageSnapshot(snapshot: AriaSnapshotJSON, boxes: boolean): Pick<TabSnapshot, 'revision' | 'previousRevision' | 'changes'> {
+    const previous = this._lastPageSnapshot?.boxes === boxes ? this._lastPageSnapshot : undefined;
+    const changes = previous ? diffAriaSnapshots(previous.snapshot, snapshot) : undefined;
+    const revision = changes?.length === 0 ? previous!.revision : this.context.nextSnapshotRevision();
+    this._lastPageSnapshot = { revision, snapshot, boxes };
+    return { revision, previousRevision: previous?.revision, changes };
+  }
+
+  webmcpTools(): WebMCPListing | undefined {
+    return this._webmcpTools;
+  }
+
+  async updateWebMCPTools(): Promise<void> {
+    if (this.context.config.webmcp === false)
+      return;
+    if (this._javaScriptBlocked())
+      return;
+    const listing = await listWebMCPTools(this);
+    // A dialog that opened while probing produces the same empty listing as a page
+    // with no tools, so keep what we had rather than clobbering the cache with it.
+    if (this._javaScriptBlocked())
+      return;
+    this._webmcpTools = listing;
+    this.context.maybeNotifyWebMCPToolsChanged();
   }
 
   private _javaScriptBlocked(): boolean {
     return this._modalStates.some(state => state.type === 'dialog');
   }
 
-  private async _raceAgainstModalStates(action: () => Promise<void>): Promise<ModalState[]> {
+  async raceAgainstModalStates(action: () => Promise<void>): Promise<ModalState[]> {
     if (this.modalStates().length)
       return this.modalStates();
+    return await this.raceAgainstNewModalState(action);
+  }
 
+  async raceAgainstNewModalState(action: () => Promise<void>): Promise<ModalState[]> {
     const promise = new ManualPromise<ModalState[]>();
-    const listener = (modalState: ModalState) => promise.resolve([modalState]);
+    // rechrome: a command whose element wasn't found yet has done nothing, and fails (targetLocators). That has to be heard first.
+    const listener = (modalState: ModalState) => setImmediate(() => promise.resolve([modalState]));
     this.once(TabEvents.modalState, listener);
 
     try {
@@ -590,36 +786,42 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   // rechrome: with `wait: 'none'`, without waiting for what the callback set off.
   async waitForCompletion(callback: () => Promise<void>, wait?: 'none') {
     await this._initializedPromise;
-    await this._raceAgainstModalStates(() => wait === 'none' ? callback() : waitForCompletion(this, callback));
+    await (wait === 'none' ? callback() : waitForCompletion(this, callback));
   }
 
-  async targetLocator(params: { element?: string, target: string }): Promise<{ locator: playwright.Locator, resolved: string }> {
+  async targetLocator(params: { element?: string, target: string }): Promise<{ locator: playwright.Locator, resolved: string, selector: string }> {
     await this._initializedPromise;
     return (await this.targetLocators([params]))[0];
   }
 
-  async targetLocators(params: { element?: string, target: string }[]): Promise<{ locator: playwright.Locator, resolved: string }[]> {
+  async targetLocators(params: { element?: string, target: string }[]): Promise<{ locator: playwright.Locator, resolved: string, selector: string }[]> {
     await this._initializedPromise;
     const command = newCommand();
     const locators = Promise.all(params.map(async param => {
       if (!param.target.match(/^(f\d+)?e\d+$/)) {
-        const selector = locatorOrSelectorAsSelector('javascript', param.target, this.context.config.testIdAttribute || 'data-testid');
-        const handle = await this.page.$(selectorFor('', selector));
+        const selector = targetAsSelector(param.target, this.context.config.testIdAttribute || 'data-testid');
+        const handle = selector ? await this.page.$(selectorFor('', selector)) : null;
         if (!handle)
-          throw new Error(`"${param.target}" does not match any elements.`);
+          throw new Error(targetErrorMessage(param.target, !!selector));
         handle.dispose().catch(() => {});
-        return { locator: this.page.locator(selectorFor(command, selector)), resolved: asLocator('javascript', selector) };
+        return { locator: this.page.locator(selectorFor(command, selector)), resolved: asLocator('javascript', selector), selector };
       } else {
         let locator = this.page.locator(`aria-ref=${command}:${param.target}`);
         if (param.element)
           locator = locator.describe(param.element);
         // rechrome: a drag may change its target before it gets there.
         const resolved = await this._resolveRef(param.target, params.length > 1 ? command : '');
-        return { locator, resolved: resolved.toString() };
+        return { locator, resolved: resolved.toString(), selector: locatorSelector(resolved) };
       }
     }));
     // rechrome: a page that has opened a dialog meanwhile doesn't answer.
-    await this._raceAgainstModalStates(() => locators.then(() => {}, () => {}));
+    const dialogOpened = new ManualPromise<void>();
+    const listener = (modalState: ModalState) => modalState.type === 'dialog' && dialogOpened.resolve();
+    this.on(TabEvents.modalState, listener);
+    if (this._javaScriptBlocked())
+      dialogOpened.resolve();
+    await Promise.race([locators.then(() => {}, () => {}), dialogOpened]);
+    this.off(TabEvents.modalState, listener);
     if (this._javaScriptBlocked())
       throw new Error('The page has opened a dialog. Answer it first.');
     return await locators;
@@ -648,12 +850,7 @@ export class Tab extends EventEmitter<TabEventsInterface> {
   }
 
   async waitForTimeout(time: number) {
-    if (this._javaScriptBlocked()) {
-      await new Promise(f => setTimeout(f, time));
-      return;
-    }
-
-    await this.page.evaluate(() => new Promise(f => setTimeout(f, 1000))).catch(() => {});
+    await new Promise(f => setTimeout(f, time));
   }
 }
 
@@ -664,17 +861,41 @@ export type ConsoleMessage = {
   toString(): string;
 };
 
+export function locatorSelector(locator: playwright.Locator): string {
+  return (locator as unknown as { selectorForQuery(): string }).selectorForQuery();
+}
+
+// Accepts a selector or a locator in any language, e.g. `getByRole('button')` or `get_by_role("button")`.
+function targetAsSelector(target: string, testIdAttributeName: string): string {
+  for (const language of ['javascript', 'python', 'java', 'csharp'] as const) {
+    const selector = locatorOrSelectorAsSelector(language, target, testIdAttributeName);
+    if (selector)
+      return selector;
+  }
+  return '';
+}
+
+function targetErrorMessage(target: string, isSelector: boolean): string {
+  const message = isSelector ? `"${target}" does not match any elements.` : `"${target}" is not a valid target.`;
+  const ref = target.match(/\[ref=((?:f\d+)?e\d+)\]/)?.[1];
+  if (ref)
+    return `${message} To use the element with [ref=${ref}] from the page snapshot, pass "${ref}" as the target.`;
+  if (!isSelector)
+    return `${message} Use a ref from the page snapshot (e.g. "e5"), a CSS selector, or a locator (e.g. "getByRole('button', { name: 'Submit' })").`;
+  return message;
+}
+
 function messageToConsoleMessage(message: playwright.ConsoleMessage): ConsoleMessage {
   return {
     type: message.type(),
     timestamp: message.timestamp(),
     text: message.text(),
-    toString: () => `[${message.type().toUpperCase()}] ${message.text()} @ ${message.location().url}:${message.location().lineNumber}`,
+    toString: () => `[${message.type().toUpperCase()}] ${message.text()} @ ${message.location().url}:${message.location().lineNumber + 1}`,
   };
 }
 
-function pageErrorToConsoleMessage(errorOrValue: Error | any): ConsoleMessage {
-  if (errorOrValue instanceof Error) {
+function pageErrorToConsoleMessage(errorOrValue: unknown): ConsoleMessage {
+  if (types.isNativeError(errorOrValue)) {
     return {
       type: 'error',
       timestamp: Date.now(),
@@ -753,7 +974,11 @@ function tabHeaderEquals(a: TabHeader, b: TabHeader): boolean {
       a.url === b.url &&
       a.current === b.current &&
       a.crashed === b.crashed &&
+      a.mainDocumentStatus?.status === b.mainDocumentStatus?.status &&
+      a.mainDocumentStatus?.statusText === b.mainDocumentStatus?.statusText &&
       a.console.errors === b.console.errors &&
       a.console.warnings === b.console.warnings &&
-      a.console.total === b.console.total;
+      a.console.total === b.console.total &&
+      a.webmcpToolCount === b.webmcpToolCount &&
+      a.isolatedContext === b.isolatedContext;
 }
