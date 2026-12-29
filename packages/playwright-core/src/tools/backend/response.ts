@@ -134,7 +134,7 @@ export class Response {
     }
   }
 
-  private async _writeFile(resolvedFile: ResolvedFile, data: Buffer | string | null) {
+  async writeFile(resolvedFile: ResolvedFile, data: Buffer | string | null) {
     if (typeof data === 'string')
       await fs.promises.writeFile(resolvedFile.fileName, this._context.redactSecrets(data), 'utf-8');
     else if (data)
@@ -163,7 +163,7 @@ export class Response {
   }
 
   async addFileResult(resolvedFile: ResolvedFile, data: Buffer | string | null) {
-    await this._writeFile(resolvedFile, data);
+    await this.writeFile(resolvedFile, data);
     this.addTextResult(resolvedFile.printableLink);
   }
 
@@ -380,7 +380,7 @@ export class Response {
           let resolvedFile: ResolvedFile;
           if (suggestedFilename) {
             resolvedFile = await this.resolveClientOutputFile({ prefix: 'page', ext: 'yml', suggestedFilename }, 'Snapshot');
-            await this._writeFile(resolvedFile, ariaSnapshot);
+            await this.writeFile(resolvedFile, ariaSnapshot);
           } else {
             resolvedFile = await this._writeOwnFile({ prefix: 'page', ext: 'yml' }, 'Snapshot', ariaSnapshot);
           }
