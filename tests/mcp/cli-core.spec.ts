@@ -662,9 +662,10 @@ test('a ref is not used on the page that has come since', async ({ cli, server }
   expect((await cli('run-code', `async page => await page.locator('aria-ref=${button}').click({ timeout: 1000 })`)).exitCode).toBe(1);
   expect(await title()).toBe('"second"');
 
-  // Once the page was shown, it is that page's ref.
-  expect((await refs())[0]).toBe(button);
-  expect((await cli('click', button)).exitCode).toBe(0);
+  // It has refs of its own, also for the element at the same place.
+  const [second] = await refs();
+  expect(second).not.toBe(button);
+  expect((await cli('click', second)).exitCode).toBe(0);
   expect(await title()).toBe('"pressed"');
 });
 

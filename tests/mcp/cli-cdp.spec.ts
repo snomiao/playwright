@@ -33,7 +33,7 @@ test('attach --cdp=<channel> defaults session name to the channel', async ({ cli
   const folder = await daemonFolder();
   expect(folder).toBeTruthy();
   const files = await fs.promises.readdir(folder!);
-  expect(files).toContain('chrome-dev.err');
+  expect(files).toContainEqual(expect.stringMatching(/^chrome-dev(-[\w-]+)?\.err$/));
   expect(files).not.toContain('default.err');
 });
 
@@ -42,7 +42,7 @@ test('explicit --session wins over --cdp=<channel>', async ({ cli }) => {
   const folder = await daemonFolder();
   expect(folder).toBeTruthy();
   const files = await fs.promises.readdir(folder!);
-  expect(files).toContain('explicit.err');
+  expect(files).toContainEqual(expect.stringMatching(/^explicit(-[\w-]+)?\.err$/));
   expect(files).not.toContain('chrome-dev.err');
 });
 

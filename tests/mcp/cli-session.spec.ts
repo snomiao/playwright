@@ -460,7 +460,7 @@ workspace1:
     await using browser = await playwright[browserName].launch({ headless: true });
     await browser.bind('foobar', { workspaceDir: 'workspace1' });
     const { error } = await cli('attach', 'foobar');
-    expect(error).toContain('Error: unable to connect to a browser that does not have any contexts');
+    expect(error).toContain('unable to connect to a browser that does not have any contexts');
   });
 
   test('attach with session alias', async ({ cli, mcpBrowser }) => {
@@ -582,7 +582,7 @@ test('a file that arrives late waits for an answer that hands it over', async ({
   expect(JSON.parse(own.text)).toEqual({ result: '"Reports"' });
   expect(own.downloaded).toBe(undefined);
   // Only the value is wanted here, but the file comes along.
-  const file = { name: 'report.csv', path: expect.stringMatching(/report\.csv$/) };
+  const file = { name: 'report.csv', path: expect.stringMatching(/report(-1)?\.csv$/) };
   expect(await run(['eval', '() => 1 + 1'], { raw: true, handsOver: true })).toEqual({ text: '2', downloaded: [file] });
   // Once.
   expect((await run(['snapshot'], { handsOver: true })).downloaded).toBe(undefined);

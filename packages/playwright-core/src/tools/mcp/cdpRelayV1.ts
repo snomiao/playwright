@@ -19,6 +19,8 @@
  * attachment and forwards CDP events/commands through a thin wrapper.
  */
 
+import { SIGNS_OUT_EVERYWHERE } from './cdpRelayHandler';
+
 import type { ExtensionProtocolHandler, SendCommand, SendToCDPClient } from './cdpRelayHandler';
 import type { ExtensionEventsV1 } from './protocol';
 
@@ -82,6 +84,11 @@ export class ExtensionProtocolV1 implements ExtensionProtocolHandler {
       case 'Target.createTarget': {
         throw new Error('Tab creation is not supported yet.');
       }
+      // rechrome: see cdpRelayV2.ts.
+      case 'Storage.clearCookies':
+        if (sessionId)
+          return undefined;
+        throw new Error(SIGNS_OUT_EVERYWHERE);
     }
     return undefined;
   }

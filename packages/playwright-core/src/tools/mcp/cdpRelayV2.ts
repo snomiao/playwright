@@ -30,6 +30,7 @@ import { ManualPromise } from '@isomorphic/manualPromise';
 
 import { logUnhandledError } from './log';
 import { BrowserModel } from './browserModel';
+import { SIGNS_OUT_EVERYWHERE } from './cdpRelayHandler';
 import { Downloads } from './downloads';
 
 import type { ExtensionProtocolHandler, SendCommand, SendToCDPClient } from './cdpRelayHandler';
@@ -154,11 +155,11 @@ export class ExtensionProtocolV2 implements ExtensionProtocolHandler {
           throw new Error(`${method}: no tab is attached yet; open a page first`);
         return { result: await this._model.sendCommand(tabSessionId, method, params) };
       }
-      // rechrome: upstream passes this on too. But the profile is the user's own.
+      // rechrome: see there.
       case 'Storage.clearCookies':
         if (sessionId)
           return undefined;
-        throw new Error(`This would sign the user out everywhere: it deletes all cookies of the browser profile. Delete single ones by their name.`);
+        throw new Error(SIGNS_OUT_EVERYWHERE);
     }
     return undefined;
   }

@@ -26,6 +26,9 @@ export type CDPMessage = {
 export type SendCommand = (method: string, params: any) => Promise<any>;
 export type SendToCDPClient = (message: CDPMessage) => void;
 
+// rechrome: why a session may not delete all cookies at once. Upstream passes it on, but the profile is the user's own.
+export const SIGNS_OUT_EVERYWHERE = 'This would sign the user out everywhere: it deletes all cookies of the browser profile. Delete single ones by their name.';
+
 export interface ExtensionProtocolHandler {
   // Handle an event from the extension. Sends CDP events to Playwright as needed.
   handleExtensionEvent(method: string, params: any): void;

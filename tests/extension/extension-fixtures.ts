@@ -121,6 +121,14 @@ export const test = base.extend<TestFixtures, WorkerFixtures & ExtensionTestOpti
         if (!browserContext.serviceWorkers().length)
           await browserContext.waitForEvent('serviceworker');
 
+        if (mode === 'cdp-unpacked') {
+          // As for anyone who loaded it by hand. Without it, newer versions (159) turn the extension off when it reloads.
+          const page = await browserContext.newPage();
+          await page.goto('chrome://extensions/');
+          await page.evaluate(() => (window as any).chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }));
+          await page.close();
+        }
+
         return browserContext;
       }
     });

@@ -6,6 +6,7 @@
 // Commands for the whole browser, which Playwright sends without a session: a tab has to take them.
 import { expect, test } from 'bun:test';
 
+import { ExtensionProtocolV1 } from '../../packages/playwright-core/src/tools/mcp/cdpRelayV1';
 import { ExtensionProtocolV2 } from '../../packages/playwright-core/src/tools/mcp/cdpRelayV2';
 
 async function start({ tabs = 1 } = {}) {
@@ -44,4 +45,10 @@ test('clearCookies() doesn\'t delete all cookies of the user\'s profile', async 
   const { relay, sent } = await start();
   await expect(relay.handleCDPCommand('Storage.clearCookies', {}, undefined)).rejects.toThrow('sign the user out everywhere');
   expect(sent).toEqual([]);
+});
+
+test('nor over the first protocol', async () => {
+  const relay = new ExtensionProtocolV1(async () => ({}));
+  await expect(relay.handleCDPCommand('Storage.clearCookies', {}, undefined)).rejects.toThrow('sign the user out everywhere');
+  expect(await relay.handleCDPCommand('Storage.getCookies', {}, undefined)).toBeUndefined();
 });

@@ -132,7 +132,7 @@ test('what a script left behind fails no later command', async ({ cli, server })
   server.setContent('/api', 'this is not JSON', 'text/plain');
   await cli('goto', server.PREFIX + '/page');
   await cli('run-code', `async page => { await page.route('**/api', async route => { await (await route.fetch()).json(); }); }`);
-  const click = await cli('click', 'e2');
+  const click = await cli('click', 'button');
   expect(click.output).toContain('- Something that an earlier script left behind has failed: SyntaxError');
   expect(click.output).not.toContain('### Error');
   expect(click.exitCode).toBe(0);
