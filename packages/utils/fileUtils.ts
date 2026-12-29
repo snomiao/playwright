@@ -168,13 +168,14 @@ const UNIX_SOCKET_PATH_MAX = 103;
 
 export function makeSocketPath(domain: string, name: string): string {
   const userNameHash = calculateSha1(process.env.USERNAME || process.env.USER || 'default').slice(0, 8);
+  // rechrome: the second is its name from before 1.67. Whoever sets it looks for the sockets there.
+  const socketsDir = process.env.PWTEST_SOCKETS_DIR || process.env.PLAYWRIGHT_SOCKETS_DIR;
   if (process.platform === 'win32') {
-    const socketsDir = process.env.PWTEST_SOCKETS_DIR;
     const suffix = socketsDir ? `-${calculateSha1(socketsDir).slice(0, 8)}` : '';
     return `\\\\.\\pipe\\pw-${userNameHash}-${domain}-${name}${suffix}`;
   }
-  if (process.env.PWTEST_SOCKETS_DIR)
-    return makeSocketPathIn(process.env.PWTEST_SOCKETS_DIR, domain, name);
+  if (socketsDir)
+    return makeSocketPathIn(socketsDir, domain, name);
   // Unlike a shared /tmp, the runtime directory is private to the user.
   const runtimeDir = process.env.XDG_RUNTIME_DIR;
   if (runtimeDir && path.isAbsolute(runtimeDir)) {
@@ -189,7 +190,9 @@ export function makeSocketPath(domain: string, name: string): string {
 
 function makeSocketPathIn(baseDir: string, domain: string, name: string): string {
   const dir = path.join(baseDir, domain);
-  let result = path.join(dir, sanitizeForFilePath(name) + '.sock');
+  // rechrome: not sanitizeForFilePath(), which makes a_b and a.b the same as a-b. Two sessions would share a socket then,
+  // and the second would end the first. rechrome also reads a session's name from here.
+  let result = path.join(dir, name.replace(/[\x00-\x2C\x2F\x3A-\x40\x5B-\x5E\x60\x7B-\x7F]+/g, '-') + '.sock');
   if (Buffer.byteLength(result) > UNIX_SOCKET_PATH_MAX)
     result = path.join(dir, calculateSha1(name).slice(0, 16) + '.sock');
   if (Buffer.byteLength(result) > UNIX_SOCKET_PATH_MAX)
