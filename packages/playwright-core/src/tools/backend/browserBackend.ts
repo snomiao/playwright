@@ -181,12 +181,12 @@ export class BrowserBackend extends EventEmitter<{ disconnected: [], dynamictool
 
     const cwd = rawArguments._meta?.cwd;
     const raw = !!rawArguments._meta?.raw;
-    const { handsOver, aside } = rawArguments._meta ?? {};
+    const { handsOver, aside, wake } = rawArguments._meta ?? {};
     const refusal = await this._extensionAway?.beforeCommand(signal, !!aside);
     if (refusal)
       return formatError(refusal);
     const timesAway = this._extensionAway?.count ?? 0;
-    const response = new Response(context, name, parsedArguments, { relativeTo: cwd, raw, json, commandName, handsOver, aside });
+    const response = new Response(context, name, parsedArguments, { relativeTo: cwd, raw, json, commandName, handsOver, aside, wake });
     // rechrome: a promise that an earlier script didn't wait for. Listeners and route handlers that fail go to Tab.logError().
     const keepFailures = () => {
       for (const reason of context.drainPendingUnhandledRejections().slice(-5))

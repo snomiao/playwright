@@ -142,7 +142,7 @@ export async function startCliDaemonServer(
           await exit({ cause: 'command', detail: 'closed by command' }, async () => connection.send({ id, result: 'ok' }).catch(() => {}));
         } else if (method === 'run') {
           const { toolName, toolParams } = parseCliCommand(params.args);
-          toolParams._meta = { cwd: params.cwd, raw: params.raw || params.json, json: !!params.json, commandName: params.args._[0], handsOver: params.handsOver, aside: params.aside };
+          toolParams._meta = { cwd: params.cwd, raw: params.raw || params.json, json: !!params.json, commandName: params.args._[0], handsOver: params.handsOver, aside: params.aside, wake: params.wake };
           // rechrome: rech's own scripts wait for nothing. As an option in `args`, a session from before it would refuse them.
           if (params.wait)
             toolParams.wait = params.wait;

@@ -51,7 +51,9 @@ export class Session {
     const { socket } = await this._connect();
     if (!socket)
       throw new Error(`Browser '${this.name}' is not open. Run\n\n  playwright-cli${this.name !== 'default' ? ` -s=${this.name}` : ''} open\n\nto start the browser session.`);
-    return await SocketConnectionClient.sendAndClose(socket, 'run', { args, cwd: process.cwd(), raw: options?.raw, json: options?.json });
+    // Keep the hint on this request. The daemon that 'open' starts outlives this caller.
+    const wake = process.env.PLAYWRIGHT_CLI_WAKE === '1' ? { wake: true } : {};
+    return await SocketConnectionClient.sendAndClose(socket, 'run', { args, cwd: process.cwd(), raw: options?.raw, json: options?.json, ...wake });
   }
 
   async stop(options: { closeTabs?: boolean } = {}): Promise<{ wasOpen: boolean }> {
