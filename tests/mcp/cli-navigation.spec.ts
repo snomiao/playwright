@@ -152,6 +152,26 @@ test('open --wait none returns without waiting for the page to settle', async ({
   expect(output).not.toContain('Timeout');
 });
 
+for (const command of ['open', 'tab-new']) {
+  test(`wake with ${command} captures the ready document before a slow image loads`, async ({ cli, server }) => {
+    server.setRoute('/slow', (_, res) => {
+      const timer = setTimeout(() => res.end(), 2500);
+      res.on('close', () => clearTimeout(timer));
+    });
+    server.setContent('/', `<img src="/slow"><h1>Parsing</h1><script>
+      document.addEventListener('DOMContentLoaded', () => document.querySelector('h1').textContent = 'Ready');
+      window.onload = () => document.querySelector('h1').textContent = 'Loaded';
+    </script>`, 'text/html');
+    if (command === 'tab-new')
+      await cli('open');
+    const { snapshot } = await cli(command, server.PREFIX, { env: { PLAYWRIGHT_CLI_WAKE: '1' } });
+    expect(snapshot).toContain('heading "Ready"');
+    // The session started by wake must still wait as usual on the next command.
+    const next = await cli('goto', server.PREFIX);
+    expect(next.snapshot).toContain('heading "Loaded"');
+  });
+}
+
 test('goto --wait networkidle --timeout fails fast without tearing down the session', async ({ cli, server }) => {
   neverIdle(server);
   await cli('open', server.PREFIX);

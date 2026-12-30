@@ -45,7 +45,7 @@ const browserTabs = defineTool({
       case 'new': {
         const tab = await context.newTab(params.isolatedContext);
         if (params.url) {
-          const url = await tab.checkUrlAndNavigate(params.url);
+          const url = await tab.checkUrlAndNavigate(params.url, { wake: response.wake });
           response.setIncludeSnapshot();
           response.addAction({ name: 'navigate', url });
         }

@@ -70,6 +70,7 @@ export class Response {
   readonly toolName: string;
   readonly toolArgs: Record<string, any>;
   readonly commandName: string | undefined;
+  readonly wake: boolean;
   private _clientWorkspace: string;
   private _imageResults: { data: Buffer, imageType: 'png' | 'jpeg' | 'webp' }[] = [];
   private _raw: boolean;
@@ -82,11 +83,12 @@ export class Response {
   // rechrome: rech asks for itself, and nobody sees the answer. What is new stays for the next command.
   private _aside: boolean;
 
-  constructor(context: Context, toolName: string, toolArgs: Record<string, any>, options?: { relativeTo?: string, raw?: boolean, json?: boolean, commandName?: string, handsOver?: boolean, aside?: boolean }) {
+  constructor(context: Context, toolName: string, toolArgs: Record<string, any>, options?: { relativeTo?: string, raw?: boolean, json?: boolean, commandName?: string, handsOver?: boolean, aside?: boolean, wake?: boolean }) {
     this._context = context;
     this.toolName = toolName;
     this.toolArgs = toolArgs;
     this.commandName = options?.commandName;
+    this.wake = options?.wake === true;
     this._clientWorkspace = options?.relativeTo ?? context.options.cwd;
     this._json = options?.json ?? false;
     this._raw = this._json || (options?.raw ?? false);

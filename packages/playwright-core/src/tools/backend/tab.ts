@@ -45,6 +45,7 @@ export type NavigateOptions = {
   // 'none' is an alias for 'commit' (resolve as soon as the navigation commits).
   waitUntil?: 'none' | 'commit' | 'domcontentloaded' | 'load' | 'networkidle';
   timeout?: number;
+  wake?: boolean;
 };
 
 const TabEvents = {
@@ -594,9 +595,9 @@ export class Tab extends EventEmitter<TabEventsInterface> {
     if (modalStates.length)
       return;
 
-    // For the fast/no-wait modes we deliberately do NOT block on `load` — the caller
-    // asked to return as soon as the navigation committed.
-    if (requested === 'none' || requested === 'commit')
+    // For rech wake, goto has already waited for DOMContentLoaded. Take the
+    // snapshot now, even if an image keeps the load event from firing.
+    if (requested === 'none' || requested === 'commit' || options?.wake)
       return;
 
     // Cap load event to 5 seconds, the page is operational at this point.

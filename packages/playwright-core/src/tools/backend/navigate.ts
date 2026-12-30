@@ -34,7 +34,7 @@ const navigate = defineTool({
 
   handle: async (context, params, response) => {
     const tab = await context.ensureTab();
-    const url = await tab.checkUrlAndNavigate(params.url, { waitUntil: params.waitUntil, timeout: params.timeout });
+    const url = await tab.checkUrlAndNavigate(params.url, { waitUntil: params.waitUntil, timeout: params.timeout, wake: response.wake });
 
     response.setIncludeSnapshot();
     response.addAction({ name: 'navigate', url });
